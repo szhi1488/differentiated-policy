@@ -1,4 +1,4 @@
-import { request } from './request'
+import { request, RequestError } from './request'
 import { notifySubsidyUpdate } from './subsidy-timeline'
 
 const path = '/api/policies'
@@ -35,8 +35,30 @@ export function previewPolicyTimeAdjustments(endAdjustments, signal) {
   return write(path + '/time-adjustments/preview', 'POST', { endAdjustments }, {}, signal)
 }
 
-export async function applyPolicyTimeAdjustments(body, key) {
-  const result = await write(path + '/time-adjustments', 'POST', body, { 'Idempotency-Key': key })
+export async function applyPolicyTimeAdjustments(body, key, signal) {
+  const result = await write(
+    path + '/time-adjustments',
+    'POST',
+    body,
+    { 'Idempotency-Key': key },
+    signal,
+  )
+  if (
+    !Array.isArray(result) ||
+    result.length !== body.endAdjustments.length ||
+    !body.endAdjustments.every(({ target }) =>
+      result.some(
+        (row) =>
+          row?.id === target.policyId &&
+          row.status === 'APPROVED' &&
+          row.recordVersion === target.recordVersion + 1 &&
+          Number.isInteger(row.submissionVersion) &&
+          row.submissionVersion > 0,
+      ),
+    )
+  ) {
+    throw new RequestError('调整回执不完整。', 'parse')
+  }
   notifySubsidyUpdate()
   return result
 }
@@ -58,6 +80,10 @@ export function previewPolicyAdjustments(id, recordVersion, endAdjustments, sign
 
 export function submitPolicy(id, body, signal) {
   return write(`${itemPath(id)}/submit`, 'POST', body, {}, signal)
+}
+
+export function withdrawPolicy(id, body, signal) {
+  return write(`${itemPath(id)}/withdraw`, 'POST', body, {}, signal)
 }
 
 export function readPolicy(id, signal) {
@@ -88,6 +114,8 @@ export const listSharedPolicies = (filters, signal) => listPolicies('shared', fi
 export const readSharedPolicy = (id, signal) =>
   request(path + '/shared/' + encodeURIComponent(id), { signal })
 export const readMemberPlatforms = (signal) => request(path + '/platforms?usage=READ', { signal })
+export const readSharedPolicyPlatforms = (signal) =>
+  request(path + '/platforms?usage=SHARED', { signal })
 export const sharedPolicyAttachmentUrl = (id, version, fileId) =>
   path +
   '/shared/' +

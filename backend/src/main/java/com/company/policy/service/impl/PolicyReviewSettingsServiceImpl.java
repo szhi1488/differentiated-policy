@@ -58,10 +58,15 @@ public class PolicyReviewSettingsServiceImpl implements PolicyReviewSettingsServ
                 settings.brands(tenant).stream()
                         .map(b -> brandResponse(b, series.getOrDefault(b.id(), List.of())))
                         .toList();
+        var recipient = lateRecipient(tenant);
         return new PolicyReviewSettings(
                 Objects.requireNonNullElse(settings.version(tenant), 0),
                 brands,
-                StringUtils.hasText(feishu.getPolicyChatId()));
+                StringUtils.hasText(feishu.getPolicyChatId()),
+                recipient == null
+                        ? null
+                        : candidate(
+                                recipient.getId(), recipient.getName(), recipient.getDepartment()));
     }
 
     private static PolicyReviewSettings.Brand brandResponse(
@@ -101,10 +106,7 @@ public class PolicyReviewSettingsServiceImpl implements PolicyReviewSettingsServ
         String tenant = admin.getTenantKey();
         if (update == null || update.expectedVersion() == null || update.brands() == null)
             throw invalid("请提供已读版本和品牌分工。");
-        int version = lockVersion(tenant);
-        if (version != update.expectedVersion())
-            throw new ApiException(
-                    HttpStatus.CONFLICT, "POLICY_REVIEW_SETTINGS_CONFLICT", "审核设置已变化，请重新读取。");
+        int version = lockExpectedVersion(tenant, update.expectedVersion());
         var catalog =
                 settings.brands(tenant).stream()
                         .collect(
@@ -182,6 +184,40 @@ public class PolicyReviewSettingsServiceImpl implements PolicyReviewSettingsServ
         return settings.lockVersion(tenant);
     }
 
+    private int lockExpectedVersion(String tenant, int expectedVersion) {
+        int version = lockVersion(tenant);
+        if (version != expectedVersion)
+            throw new ApiException(
+                    HttpStatus.CONFLICT, "POLICY_REVIEW_SETTINGS_CONFLICT", "审核设置已变化，请重新读取。");
+        return version;
+    }
+
+    @Override
+    public UserInfo lateRecipient(String tenantKey) {
+        return settings.lateRecipient(tenantKey);
+    }
+
+    @Override
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public PolicyReviewSettings saveLateRecipient(
+            CurrentUserResponse session, PolicyReviewSettingsUpdate.LateRecipient update) {
+        var admin = access.requirePermission(session, "review.manage");
+        String tenant = admin.getTenantKey();
+        int version = lockExpectedVersion(tenant, update.expectedVersion());
+        Long userId = update.userId() == null ? null : id(update.userId());
+        var accounts =
+                lockUsers(
+                        settings,
+                        tenant,
+                        userId == null ? List.of(admin.getId()) : List.of(admin.getId(), userId));
+        access.requirePermission(session, "review.manage");
+        if (userId != null && !eligible(accounts.get(userId), "ADMIN"))
+            throw invalid("请从本企业已启用且已绑定飞书的管理员中选择运营统筹人。");
+        if (settings.updateLateRecipient(tenant, userId, admin.getId(), version) != 1)
+            throw new IllegalStateException("无法保存补提通知收件人。");
+        return response(tenant);
+    }
+
     private record Preset(long purchaseId, String productMode, Long productId) {}
 
     private Preset preset(String tenant, long brand, long series) {
@@ -199,6 +235,8 @@ public class PolicyReviewSettingsServiceImpl implements PolicyReviewSettingsServ
         int version = lockVersion(tenant);
         var ids = new TreeSet<Long>();
         ids.add(applicantId);
+        Long recipientId = settings.lateRecipientId(tenant);
+        if (recipientId != null) ids.add(recipientId);
         var owners = brandId == null || seriesId == null ? null : preset(tenant, brandId, seriesId);
         if (owners != null) {
             ids.add(owners.purchaseId());

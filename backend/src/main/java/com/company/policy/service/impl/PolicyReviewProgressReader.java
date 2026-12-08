@@ -1,6 +1,6 @@
 package com.company.policy.service.impl;
 
-import static com.company.policy.service.impl.PolicyApplyServiceImpl.formatTime;
+import static com.company.policy.support.policy.PolicyTimes.formatTime;
 
 import com.company.policy.mapper.PolicyReviewRoundMapper;
 import com.company.policy.mapper.PolicyReviewRoundMapper.ProgressRow;
@@ -43,7 +43,10 @@ class PolicyReviewProgressReader {
                 formatTime(row.submittedAt()),
                 row.requiresProductReview(),
                 members(members, "PRODUCT"),
-                members(members, "PURCHASE"));
+                members(members, "PURCHASE"),
+                row.withdrawnByName(),
+                formatTime(row.withdrawnAt()),
+                row.withdrawReason());
     }
 
     private static List<Member> members(List<PolicyReviewRoundMapper.Member> all, String group) {

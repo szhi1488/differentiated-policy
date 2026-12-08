@@ -6,12 +6,10 @@ final class ReviewPermissions {
 
     private static final String START = RoleAccessMapper.PERMISSION_START;
     private static final String END = RoleAccessMapper.PERMISSION_END;
-    private static final String ACTIVE_ROLE =
-            """
-            EXISTS (SELECT 1 FROM sys_user_role ur JOIN sys_role r ON r.id=ur.role_id AND r.tenant_key=ur.tenant_key
-                    WHERE ur.user_id=u.id AND ur.tenant_key=u.tenant_key AND r.is_enabled=1 AND r.role_code=
-            """;
+    private static final String ACTIVE_ROLE = RoleAccessMapper.ACTIVE_ROLE;
     static final String PURCHASE_PERMISSION = START + "'policy.purchase.decide_assigned'" + END;
+    // 补提统筹人须有启用的管理员岗位和可用于私聊的飞书身份。
+    static final String LATE_RECIPIENT = ACTIVE_ROLE + "'ADMIN') AND LENGTH(TRIM(u.open_id)) > 0";
     // 办理审核须兼有该节点的启用岗位和决定权限。单据查阅仍按原数据权限核验。
     static final String PURCHASE = ACTIVE_ROLE + "'PURCHASE') AND " + PURCHASE_PERMISSION;
     static final String PRODUCT =
@@ -21,6 +19,8 @@ final class ReviewPermissions {
                     + PRODUCT
                     + "</when><when test=\"group == 'PURCHASE'\">"
                     + PURCHASE
+                    + "</when><when test=\"group == 'ADMIN'\">"
+                    + LATE_RECIPIENT
                     + "</when><otherwise>FALSE</otherwise></choose>";
     static final String HISTORY = START + "'policy.product.read_own_decisions'" + END;
     static final String COMPANY = START + "'policy.read.company_submitted'" + END;

@@ -1,6 +1,5 @@
 package com.company.policy.service.impl;
 
-import static com.company.policy.service.impl.PolicyApplyServiceImpl.now;
 import static com.company.policy.support.policy.PolicyFormValidation.invalid;
 
 import com.company.policy.common.exception.ApiException;
@@ -17,14 +16,18 @@ import com.company.policy.service.AttachmentService;
 import com.company.policy.service.CatalogAccess;
 import com.company.policy.service.ExecutionNotices;
 import com.company.policy.service.PolicyCoverageService;
+import com.company.policy.service.PolicyExecutionAccess;
 import com.company.policy.service.PolicyTimeAdjustments;
 import com.company.policy.support.policy.PolicyBatchExtensions;
 import com.company.policy.support.policy.PolicyConfirmation;
 import com.company.policy.support.policy.PolicyEndTimes;
 import com.company.policy.support.policy.PolicyFormValidation;
+import com.company.policy.support.policy.PolicyNumber;
+import com.company.policy.support.policy.PolicyTimes;
 import com.company.policy.vo.CurrentUserResponse;
 import com.company.policy.vo.PolicyApplicability.AdjustmentOption;
 import com.company.policy.vo.PolicyResponse;
+import com.company.policy.vo.PolicyResponse.TimeAdjustmentPreview;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -49,21 +52,24 @@ class PolicyTimeAdjustmentsImpl implements PolicyTimeAdjustments {
     private final AttachmentService attachments;
     private final ExecutionNotices notices;
     private final ObjectMapper json;
+    private final PolicyTimes policyTimes;
+    private final PolicyExecutionAccess executionAccess;
+    private final FinancePolicyDetails finance;
 
     @Override
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public List<AdjustmentOption> options(CurrentUserResponse session) {
         var actor = access.requireApplicant(session);
-        var at = now();
+        var at = policyTimes.now();
         return coverage.adjustableFor(applicant(actor), at);
     }
 
     @Override
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public Preview preview(CurrentUserResponse session, List<EndAdjustment> changes) {
+    public TimeAdjustmentPreview preview(CurrentUserResponse session, List<EndAdjustment> changes) {
         var actor = access.requireApplicant(session);
         validateTargets(changes);
-        return prepare(applicant(actor), changes, session, now()).preview();
+        return prepare(applicant(actor), changes, session, policyTimes.now()).preview();
     }
 
     @Override
@@ -85,13 +91,14 @@ class PolicyTimeAdjustmentsImpl implements PolicyTimeAdjustments {
                                 changes,
                                 confirmationToken,
                                 decisions == null ? List.of() : decisions));
+        executionAccess.lockAssignments(actor);
         if (platforms.lockApplicant(actor.getTenantKey(), actor.getId()) == null)
             throw new ApiException(HttpStatus.FORBIDDEN, "POLICY_PLATFORM_FORBIDDEN", "当前账号无申请权限。");
         var replay = replay(actor, requestKey, requestHash, changes.size());
         if (!replay.isEmpty()) return replay;
         var applicant = applicant(actor);
         coverage.lockAdjustmentScope(applicant, changes);
-        var at = now();
+        var at = policyTimes.now();
         var batch = prepare(applicant, changes, session, at);
         if (!confirmationToken.equals(batch.preview().confirmationToken())) {
             throw new ApiException(
@@ -102,10 +109,14 @@ class PolicyTimeAdjustmentsImpl implements PolicyTimeAdjustments {
                 adjustments.saveApproved(
                         applicant, batch.changes(), confirmed, actor, at, requestKey, requestHash);
         saved.forEach(notices::timeAdjusted);
+        finance.refresh(
+                actor.getTenantKey(),
+                saved.stream().map(PolicyTimeChange::getPolicyId).toList(),
+                at);
         return saved.stream().map(PolicyTimeAdjustmentsImpl::response).toList();
     }
 
-    private record Batch(Preview preview, List<EndAdjustment> changes) {}
+    private record Batch(TimeAdjustmentPreview preview, List<EndAdjustment> changes) {}
 
     private Batch prepare(
             PolicyApply applicant,
@@ -126,6 +137,12 @@ class PolicyTimeAdjustmentsImpl implements PolicyTimeAdjustments {
                             attachments.resolveChangeFiles(item.attachmentInfo(), session)));
         }
         PolicyEndTimes.validate(changes, options);
+        for (var change : changes) {
+            if (!PolicyEndTimes.isExtension(change)
+                    && (change.endTime().equals(options.get(change.target()).earliestEnd())
+                            || !PolicyFormValidation.time(change.endTime()).isAfter(at)))
+                throw PolicyBatchExtensions.managementConfirmation();
+        }
         var extensions =
                 adjustments.extensionProposals(
                         applicant, new PolicyConsent(4, List.of(), List.of(), changes));
@@ -141,7 +158,7 @@ class PolicyTimeAdjustmentsImpl implements PolicyTimeAdjustments {
                                 scope.status(),
                                 PolicyConfirmation.comparedRounds(scope),
                                 PolicyConfirmation.tokenRanges(scope)));
-        return new Batch(new Preview(token, scope), changes);
+        return new Batch(new TimeAdjustmentPreview(token, scope), changes);
     }
 
     /** 即使这张政策又被调整过，重试也返回本次成功时的版本。 */
@@ -156,7 +173,7 @@ class PolicyTimeAdjustmentsImpl implements PolicyTimeAdjustments {
     private static PolicyResponse response(PolicyTimeChange item) {
         return new PolicyResponse(
                 item.getPolicyId().toString(),
-                PolicyApplyServiceImpl.policyNumber(item.getPolicyId()),
+                PolicyNumber.format(item.getPolicyId()),
                 "APPROVED",
                 item.getAfterRecordVersion(),
                 item.getPolicyVersion(),

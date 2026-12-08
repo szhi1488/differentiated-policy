@@ -139,7 +139,6 @@ public class CatalogCleaningWorkerImpl implements CatalogCleaningWorker {
                                 List.of(),
                                 null,
                                 null,
-                                null,
                                 "CLEAN_EXECUTION_FAILED",
                                 "清洗执行失败，可以重试。",
                                 "RETRY",
@@ -163,18 +162,26 @@ public class CatalogCleaningWorkerImpl implements CatalogCleaningWorker {
                     candidate.explanation());
             return Status.EXCLUDED;
         }
-        if (candidate.code() != null) {
-            return saveReview(job, source, candidate);
-        }
         Mapping mapping;
         try {
+            if (candidate.code() != null) {
+                if ("REVIEW".equals(candidate.suggestedAction())) {
+                    writer.checkReviewSeries(source, candidate);
+                }
+                return saveReview(job, source, candidate);
+            }
             mapping = writer.resolve(source, candidate, "AUTO");
         } catch (MappingConflict conflict) {
             return saveReview(
                     job,
                     source,
                     CatalogCleaningRule.issue(
-                            candidate, conflict.getCode(), conflict.getMessage(), "REVIEW"));
+                            candidate,
+                            conflict.getCode(),
+                            conflict.getMessage(),
+                            CatalogCleaningResultWriter.SERIES_CONFLICT.equals(conflict.getCode())
+                                    ? CatalogCleaningRule.CORRECT_SOURCE
+                                    : "REVIEW"));
         }
         boolean manual = "MANUAL".equals(source.getMappingOrigin());
         var status = manual ? Status.MANUAL_PASSED : Status.AUTO_PASSED;

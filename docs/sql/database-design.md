@@ -1,524 +1,197 @@
-# 数据库设计与字段字典
+# MySQL 数据字典与建表入口
 
-本项目使用 MySQL 8.0.16 及以上版本，当前空库基线包含 **29 张表**。新增角色授权、平台团队及按品牌和系列预设的审核负责人。商品目录由公司共用。业务关联与提交案例见[角色、平台和审核分工设计](role-platform-review-design.md)。
+## 业务场景与目标
 
-前后端按本基线读写。首次飞书登录初始化内置岗位、权限和渠道平台，同时建立运营账号。首位管理员授权后，从工作台配置平台团队和品牌、系列审核负责人。
+目标 MySQL 由用户在 Navicat 操作。初始化 ERP 时，新建并选中 MySQL 8.0.16+ 空数据库，完整执行一次 [schema.sql](schema.sql)。
 
-## 1. 在 Navicat 建表
+执行后刷新表列表，应有 34 张 InnoDB 空表，含财经明细表 `policy_subsidy_detail`、平台替班表 `platform_delegation`、普通改期表 `policy_time_change`、撤销终止表 `policy_execution_closure` 和已批政策修改表 `policy_amendment`。建表连接使用 `utf8mb4` 和北京时间 `+08:00`。[V1__create_policy_tables.sql](V1__create_policy_tables.sql) 是同一份建表定义。
 
-项目由用户在 Navicat 建表，后端启动时不会自动创建或更新目标库结构。
+两份空库基线任选一份。只需创建财经表时使用[财经明细单表脚本](add_finance_policy_detail.sql)。已建 20 列且仍为空表的 ERP 库，使用[品牌、系列、型号加列脚本](add_finance_product_dimensions.sql)。已有当前版审批及改期结构的开发库，可在 Navicat 单独执行[新增管理员修改记录及验证](add_policy_amendment.sql)。
 
-1. 在 Navicat 中创建或选中目标空数据库，核对连接、数据库名、MySQL 版本及现有表数为 0。
-2. 对该库运行 [schema.sql](schema.sql) 或 [V1__create_policy_tables.sql](V1__create_policy_tables.sql) **其中一份一次**。两者内容相同，已按外键依赖顺序排列。
-3. 刷新“表”，按[29 表清单](#2-二十九表清单和约束)核对表名。预期得到 29 张空表。MySQL DDL 会隐式提交，如中途报错，记录失败的语句和已建表名再定位。
+若应用报 `Unknown column 't.terminal_version'`，先核对实际运行的后端版本和 `DB_URL`。现行后端从 `policy_execution_closure` 查询撤销与终止记录。切换库时将 `DB_URL` 指向按同版基线建好的空库，并重启后端。
 
-两份基线只创建结构。首次登录后，将核验过的本地账号通过 `sys_user_role` 授予管理员。管理员配置其他人员和具体品牌、系列的审核分工。仓库中的 [drop_all_tables.sql](drop_all_tables.sql) 仅适用于旧 23 表，本次空库建表无需使用。
+### 其他数据库工具
 
-<a id="2-二十三表清单和约束"></a>
-
-## 2. 二十九表清单和约束
-
-| 表 | 职责 | 关键关联 |
-| --- | --- | --- |
-| user_info | 飞书身份、启停与授权版本 | tenant_key + open_id 唯一，停用身份仍占唯一键 |
-| sys_role | 本企业的岗位角色 | 企业内角色编码唯一 |
-| sys_user_role | 账号担任的岗位 | 企业、用户、角色联合主键，两端均核对所属企业 |
-| sys_role_permission | 岗位可用的权限项 | 企业、角色、权限编码联合主键 |
-| platform_team | 渠道平台团队及分工版本 | 企业、渠道、平台联合主键，零售和百亿同名平台分别配置 |
-| user_platform_assignment | 平台负责成员与指定提交人 | 同平台同人只一行，可以有多位共同成员，数据库保证最多一名提交人 |
-| brand | 公司品牌字典 | 名称直接对应吉客云 brandName，名称唯一 |
-| series | 品牌下的标准系列 | 同品牌下系列名称唯一 |
-| spu | 标准机型及版本 | 同品牌下机型名称 + 版本唯一 |
-| color_dict | 独立颜色表 | 颜色名称唯一，可由多个机型商品引用 |
-| goods | 每条已通过来源独立对应的标准商品，或手工商品 | 原始 SKU 非空唯一，来源 goods_id 一对一；同配置同颜色可有多个原始 SKU |
-| goods_sync_job | 每次单品牌导入任务与最新续拉进度 | 发起人关联用户，同账套仅一个活动槽，幂等键唯一 |
-| catalog_clean_job | 手动发起的清洗任务，保存选择范围、任务状态和执行租约 | 发起人关联用户，账套活动槽及请求键唯一，进度由任务明细统计 |
-| catalog_clean_job_item | 本轮选中的源商品、确认时的来源版本及本轮结果 | `job_id` 关联清洗任务，`source_id` 关联本地源商品，两列构成主键 |
-| source_goods_item | 当前 SKU 来源及内联映射 | sku_id 唯一，非空 goods_id 唯一，任务须匹配来源账套及品牌，标准商品须匹配来源品牌 |
-| catalog_operation_log | 源商品变更前后值、导入任务操作和建档日命中记录 | `entity_type` 区分对象，`entity_id` 保存对应的本地主键 |
-| policy_apply | 政策申请与当前编辑表单 | 申请人与政策同租户 |
-| policy_audit_log | 每轮完整提交快照和审核结果 | 每单每轮唯一，冻结渠道、唯一品牌及系列，审核人与政策同企业 |
-| policy_round_platform | 本轮正式勾选的平台 | 每单、轮次、平台唯一，渠道与该轮快照和平台团队一致 |
-| policy_time_change | 已生效的原单改期流水 | 关联原单获批轮次、实际办理人和可选的发起轮次，按版本与幂等标识唯一 |
-| policy_goods_detail | 逐轮、逐平台的实际选中商品 | 品牌、系列与正式轮次和机型一致，平台属于该轮，商品 ID 与机型配置匹配 |
-| policy_review_settings | 企业审核分工的配置版本及修改者 | 一企业一行 |
-| policy_review_brand_owner | 品牌唯一终审采购及初审方式 | 按品牌初审时记录产品运营，按系列初审时关联系列分工 |
-| policy_review_series_owner | 系列唯一初审产品运营 | 关联已配置的品牌及其标准系列、同企业产品运营 |
-| policy_review_round | 本轮阶段与路由快照 | 关联当轮审核及同企业申请 |
-| policy_review_member | 节点成员及个人任务 | 本轮每个审核节点最多一名有效指派人，提交时冻结负责人，办理后留存结办状态 |
-| policy_review_decision | 节点实际决定 | 每单每轮每组最多一条 |
-| policy_review_reassignment | 已停用的在途改派表 | 保留既有表结构和历史数据，当前流程不读写 |
-| policy_review_delivery | 审核投递及执行期、平台交接和商品导入异常暂停提醒 | 审核按轮次、事件、动作和收件方去重，独立提醒按企业与 notice_key 去重 |
-
-完整关联图及业务见 [确认方案](../architecture/catalog-admin-design.md)。来源到标准商品的关联保存在来源表。
-
-### 2026-11-15 原始 SKU 一对一调整
-
-用户确认：吉客云每条源商品通过清洗或人工审核后，单独对应一条标准商品，`goods.sku_id` 延续该来源的原始 SKU。不同源 SKU 的相同规格、颜色不再归并。`goods.id` 继续作为政策引用主键，品牌、系列、机型及颜色字典仍可共用。
-
-流程验收按以下结果核对：
-
-1. 导入仅保存源商品原文与原始 `sku_id`，等待管理员发起清洗；导入成功本身不生成 `goods`。
-2. 某条来源自动清洗或人工审核通过后，来源 `goods_id` 指向自身商品，且 `goods.sku_id = source_goods_item.sku_id`，两侧均使用字符串。
-3. 两条不同原始 SKU 即使机型版本、RAM、ROM、颜色相同，也保存两条商品；重复处理同一来源则复用自身商品，不重复建档。
-4. 手工新增没有原始来源，`sku_id` 留空；政策继续按实际选中的 `goods.id` 引用商品。
-
-原始 SKU 约束已包含在两份建表脚本中。[Navicat 建表步骤](#1-在-navicat-建表)
-
-预期 `goods.sku_id` 为可空 VARCHAR(19) ASCII，唯一键为 `uk_goods_sku`；来源 `goods_id` 由 `uk_source_goods` 保证一对一。规格组合使用普通索引 `idx_goods_spu_specs`。目标 MySQL 建表与并发验证由用户执行，本地 H2 仅验证应用逻辑。
-
-### 商品表关联示例
-
-以下用一条源商品说明从导入到建档的写入路径。示例 ID 和日期仅用于说明。
-
-| 步骤 | 表 | 示例 |
-| --- | --- | --- |
-| 发起导入 | `goods_sync_job` | 任务 `20` 导入一加手机，记录导入状态和续拉断点。 |
-| 保存当前原文 | `source_goods_item` | 吉客云 `skuId=123` 匹配本地源商品 `id=501`。源名称变化时更新原行并保留本地 ID。 |
-| 记录导入事件 | `catalog_operation_log` | 管理员发起任务时记录 `SYNC_JOB / 20 / START`。名称变化时记录 `SOURCE_GOODS_ITEM / 501 / UPDATE`，保存变更前后的值。按建档日命中时可记录 `SOURCE_GOODS_ITEM / 501 / CREATE`，`batch_key` 例如 `CREATED-DATE-2026-11-12`。 |
-| 发起清洗 | `catalog_clean_job` | 任务 `42` 保存品牌和建档日范围。 |
-| 处理任务成员 | `catalog_clean_job_item` | `(job_id=42, source_id=501, source_version=3)` 表示该任务选中了本地源商品 `501`。结果先是 `PENDING`，通过后更新为 `AUTO_PASSED`。 |
-| 确认标准商品 | `goods`、`source_goods_item` | 创建该来源独立的标准商品 `goods.id=801, sku_id=123`，在源商品 `501` 上回填 `goods_id=801`。 |
-
-`source_goods_item.clean_status` 表示源商品当前的清洗状态，`catalog_clean_job_item.outcome` 表示该商品在某一轮任务中的结果。任务进度按本轮明细统计。吉客云业务字段未变时，本次导入不会新增 `UPDATE` 变更记录。按建档日导入仍可补齐日期证据。
-
-## 3. 关键存储规则
-
-### 来源与标准目录
-
-吉客云来源保存原始七字段及 skuId、cateFullName、gmtModified、goodsGmtModified、isBlockup、isPackageGood。brand_name 来自校验后的查询分区。原始层先落库，系列、型号、配置、颜色经过规则校验后写入标准层，异常才人工审核。
-
-来源字段保留 NULL 与空字符串原意，不自动清洗覆盖原文。VARCHAR 长度是当前工程上限，联调需核对；超长输入明确拒绝，不隐式截断。SKU ID 按 ASCII 十进制字符串保存，接口同样返回字符串，防止浏览器丢失精度。
-
-`source_goods_item.sku_id` 是源商品库唯一键。第一次看到 SKU 时插入，有变化时按相同 SKU 更新原行并保留本地 ID。比较吉客云两类修改时间及实际来源字段，旧响应保留已有内容。同一 SKU 如出现在不同账套或品牌，进入冲突处理，避免覆盖或重复插入。来源内容、状态和时间均未变时，只推进任务和维护必要的任务引用、建档日证据，商品内容、更新时间和清洗状态保持原值。仅上游时间前进时更新来源时间，业务字段或状态变化时才按现有规则标记待清洗。导入在这一阶段只处理来源表。
-
-来源列表的 `createdDate` 使用本地来源 ID 的建档日证据，审计的 `batch_key` 为 `CREATED-DATE-YYYY-MM-DD`。同一 SKU 按日重新导入可补齐建档日。缺少证据时返回 null。
-
-`gmt_modified` 和 `goods_gmt_modified` 分别保存吉客云规格和货品的 Unix 毫秒，独立于本系统的 DATETIME 以及任务的 `sync_date`。前端使用北京时间显示两个修改时间，并保留非零毫秒。
-
-标准目录按品牌 → 系列 → 机型版本 → 配置 → 颜色查询。品牌 `name` 直接对应清洗确认的吉客云 `brandName`。独立颜色表 `color_dict` 只保存颜色 ID 和名称。商品通过 `color_id` 引用颜色，某配置实际可选颜色由其有效商品行决定。
-
-自动清洗或人工审核通过时，`goods_name`、`policy_name` 分别保存来源 `goodsName`、`goodsField1` 原文。手工新增使用管理员填写的商品名称，政策名为 NULL。品牌通过 `brand_id` 关联。`product_no` 对应来源 `goodsNo`，可为空、可重复。商品 `sku_id` 保存其对应源商品的原始 SKU 字符串；`uk_goods_sku` 保证非空值唯一，`uk_source_goods` 保证同一个标准商品最多关联一条来源。同一规格和颜色的不同源 SKU 分别建档，`idx_goods_spu_specs` 仅用于查询，不再去重。来源重处理按自身映射或自身原始 SKU 找回商品，更新商品名称和政策名，保留货号和明确的销售状态。手工新增没有原始来源，`sku_id` 为 NULL，以 `goods.id` 标识；服务端仍拒绝手工重复创建现存配置与颜色；来源商品编辑可与其他 SKU 同规格，无来源手工商品修改规格时仍校验重复。
-
-规格身份使用 `(spu_id, ram, rom)`，容量统一为正整数 GB，按 1 TB = 1024 GB 规范化。机型身份以品牌、规范机型名和版本区分。已存在的机型归属不同系列或版本证据不明时转人工核对。被引用的机型、配置和颜色身份应保持稳定，纠错创建或选择正确目标。
-
-标准商品编辑使用现有表结构。服务端在事务内锁定 `goods` 行，以当前商品字段和 `updated_at` 生成的 `editVersion` 核对提交版本，并检查 `source_goods_item` 的品牌绑定及政策的商品引用。Mapper 查询 `policy_goods_detail`，按具体 `goods_id` 保护商品。提交与商品变更使用同一商品行锁。允许的修改写回同一商品行，继续使用原主键和原始 SKU。修改机型版本时，按已有唯一键复用或创建 `spu`，再更新商品的关联。[商品编辑接口](../api/catalog-api.md#商品编辑)
-
-系列的引用状态根据下属 `spu` 是否被 `goods.spu_id` 或政策商品明细的 `spu_id` 引用判断。永久删除商品后，机型记录会保留到管理员确认删除系列。删除系列时，服务端锁定系列和下属机型，核对商品与政策明细引用，在同一事务先移除无引用机型再移除系列。系列的机型引用检查读取 `policy_goods_detail`。[商品数据字典](../api/catalog-api.md#商品数据字典)
-
-`source_goods_item` 保留候选、异常原因、尝试次数、最近清洗任务和审核信息。已映射必须有 `catalog_brand_id`、`goods_id` 和 AUTO/MANUAL 来源。复合外键同时校验吉客云分区对应的品牌和商品归属。自动通过需要候选、任务和完成时间。人工通过或人工排除需要审核人、时间和结果。自动排除需要任务、候选证据、原因和清洗时间，人工审核字段均为空。重算时可保留旧映射，人工结果受保护。
-
-清洗和人工审核通过时，按该来源自身映射或原始 SKU 创建或复用对应标准商品，机型版本、RAM、ROM 和颜色用于校验目标规格，不用于跨来源归并。`goods.status` 表示销售状态，1 在售、2 待上架、3 已下架、4 已停产、NULL 未知。清洗或人工审核通过时，新建标准商品及复用时销售状态为空的标准商品由应用写入在售。已有明确销售状态予以保留。
-
-### 政策三表
-
-- `policy_apply` 按申请保存基本字段、整单平台和当前草稿。草稿可缺时间或商品。商品卡 JSON 保留稳定的卡片和方案标识、普通卡及指定卡选中的具体商品 ID、是否跟随整单平台、方案参数、各平台分配及指定商品数量。百亿的零售专属字段为空。档案附件存文件 ID 或外部链接，文件正文由附件存储管理。已实现 FILE 引用的上传者校验和服务端名称回填，物理删除检查当前 JSON 和所有提交快照引用，绑定与删除使用上传者用户行锁。
-- `policy_audit_log` 每次提交或重提插入一行，内容快照含完整基础信息、商品卡、方案分配、标准 ID、服务端生成的品牌系列型号版本配置与颜色显示值、数量、时间、备注和附件引用。审核只更新这一轮的结果、审核人、意见和时间。
-- `policy_round_platform` 冻结该轮正式勾选的平台。`policy_goods_detail` 按实际平台和所选商品展开，外键将每条明细绑定到本轮已勾选的平台及唯一品牌、系列。普通卡和指定卡均保存 `goods_id`，以 `(goods_id, spu_id, ram, rom)` 校验商品归属。补贴、数量及历史展示字段从同轮快照读取。
-- 提交时后端从同一份已校验表单生成快照与明细，按版本更新申请并在同一事务中写入。每次业务写入递增 `record_version`，每次正式提交递增 `current_version`。审核按当前待审轮次条件更新。详细流程见 [状态机](../business/status-machine.md)。
-
-本人未提交草稿允许物理删除 `policy_apply`，条件为 `DRAFT`、`current_version=0`、本人归属、`is_deleted=0` 和当前记录版本，并排除已有 `policy_audit_log`、`policy_goods_detail` 引用。删除与保存、提交采用同一主表行的条件写入。其他状态的申请及历史继续保留，磁盘附件独立处理。
-
-#### 在 Navicat 核对逐段采用决定
-
-从 `policy_apply.id` 找到申请，再按 `policy_audit_log.policy_id` 和 `version` 打开对应提交轮次，展开 `snapshot_data.consent`。正式提交成功时，后端把决定与本轮快照、商品明细一起写入同一事务。只在预览窗口勾选或点「返回核对」时，选择仍在页面中。
-
-| 快照字段 | 可以核对的内容 |
+| 目标库 | 文件与预期结果 |
 | --- | --- |
-| `comparedRounds` | 当时参与对照的旧申请 ID、提交轮次和审核日志 ID |
-| `decisions[].scope` | 本段适用的平台，以及零售的具体商品或百亿的机型版本、RAM 和 ROM |
-| `decisions[].from`、`through` | 本段开始与结束的北京时间，包含首尾秒 |
-| `decisions[].groups`、`eligiblePolicyIds`、`selectedPolicyIds` | 该段的分组、候选申请 ID 和实际选中的申请 ID |
+| 已有平台分工的开发库增加限时替班 | 暂停分工与提报写入。先核对平台和账号外键、旧成员约束和人数，再创建空的替班记录表并扩展成员类别，最后核对原成员计数、唯一席位、并发与执行计划。[平台限时替班增量脚本](add_platform_delegation.sql) |
+| 已有开发库核对内容场和零售「无」场景 | 在 Navicat 查看 `SHOW CREATE TABLE policy_apply`。应有可空列 `is_content_scene` 和约束 `ck_apply_content_scene`，`ck_apply_scene_types` 应允许零售保存空数组 `[]`。[现行建表定义](schema.sql) |
+| 已有开发库核对云联通 | 在 Navicat 分别查看 `platform_team` 和 `policy_goods_detail` 的建表定义。`ck_platform_team_channel` 只在零售允许 `YUN_UNICOM`，`ck_policy_goods_platform` 也须包含该编码。当前仓库仅提供上述零售变更的空库基线。 |
+| 财经 BI 的独立演示库 | 在单独的空演示库执行 [finance_policy_init.sql](finance_policy_init.sql) 第 1、2 节，以 5 个配置和 11 个真实商品名生成 52 行逐单样例、9,940 行条款组合。第 3 至 5 节按品牌、系列、型号、时点及 37 笔示例业务核对叠加、场景与逐单封顶后的金额。第 6 节提供 ERP 真实明细只读查询。[只读分类演示查询](finance_policy_scenarios.sql)含同名不同型号的订单对照。 |
+| 已按旧脚本建库且仍有 `spu.edition` | 在 Navicat 的目标 ERP 库暂停写入，在同一窗口执行 [remove_spu_edition.sql](remove_spu_edition.sql) 全文。已有普通机型可直接保留。旧版本列全空、同品牌完整机型名无重复时，脚本删列并改唯一键。最后一行显示实际结果、仍含旧版本值的机型数及重名组数。成功时列存在标记为 0，唯一键为 `brand_id,name`。 |
+| 已建 ERP 库缺少导入暂存表 | 在 Navicat 分段执行 [add_goods_sync_stage_item.sql](add_goods_sync_stage_item.sql)。先检查当前库、任务状态及表是否存在，再新建一张空的暂存表。该脚本含结构、索引与整批取消验收步骤。 |
+| 已有 29 表且缺补提通知收件人字段 | [add_policy_late_recipient.sql](add_policy_late_recipient.sql) 给 `policy_review_settings` 增加可空的 `late_recipient_user_id` 及同企业外键。先核对列和约束，空库基线已包含此变更。 |
+| 已按旧基线建库，随单终止仍要求 `effective_at = changed_at` | 在 Navicat 暂停旧版终审，逐段核对已有关闭记录、替换并复查 `ck_closure_direction`。预检若列出旧记录，保留原行并停在预检。新版空库基线已包含该约束。[随单终止截止约束脚本](update_policy_closure_cutoff.sql) |
+| 确认重建的上线前 ERP 开发库 | 在 Navicat 分段执行 [drop_all_tables.sql](drop_all_tables.sql)。核对所选 ERP 开发库、连接和现有表，停止写入并备份需保留的数据，再删除基线列出的 34 张表及其数据。最后的查询应返回 0 行。财经独立演示库有同名明细表，需要空库时另建验证库。 |
 
-例如两单重叠，第一段只用 A，第二段 A、B 叠加，两段分别保存自己的起止和选中名单。无交叉且无随单调整的普通申请也保存规则版本和空的 `decisions`。生效查询重放已批准轮次时要求 `consent` 存在且规则版本为 2、3 或 4，遇到缺失或无法识别的版本会报错。[审核与生效查询](../api/admin-api.md#覆盖预览与有效政策)
+## 数据模型与接口定义
 
-机型补贴查询结合已通过轮次的快照及查询时已生效的改期流水，逐段计算实际采用、未采用和后续安排。再次查询时，左侧原单有效期读取原开始时间与最新获批的实际截止。右侧所选阶段取该段实际或计划执行的开始和结束时间。[机型补贴查询契约](../api/page-api-plan.md#查询补贴历史)
+以下按业务动作定位表。完整列类型、可空性、生成列、唯一键及外键直接查[带字段注释的建表脚本](schema.sql)。
 
-<a id="在-navicat-核对整单提前结束记录"></a>
-
-#### 在 Navicat 按发起单或原单核对时间调整
-
-获批原单的 `policy_apply.end_time` 始终是当前实际截止，首次截止从原获批 `policy_audit_log.snapshot_data.form.endTime` 读取。每次独立调整或随单终审生效时，在同一事务内条件更新原单截止和 `record_version`，追加一条 `policy_time_change`，再登记该记录唯一的调整群通知。原审批轮次和原有商品明细继续沿用。
-
-| 流水字段 | 含义 |
+| 业务动作 | 表与关键关联 |
 | --- | --- |
-| `id` | 本次调整的唯一编号，对应群通知中该次改期事件 |
-| `policy_id, tenant_key, policy_version, audit_log_id, after_record_version` | 原政策、企业、获批轮次和审核行、完成本次变更后的主表版本 |
-| `direction, previous_end, requested_end, actual_end` | 延期或提前结束、变更前实际截止、申请截止、变更后实际截止 |
-| `changed_at, effective_at` | 办理时间与执行区间受影响的第一秒，均为北京时间。延期从原截止下一秒和办理时刻中的较晚者接续，提前结束从实际截止下一秒退出 |
-| `actor_id, actor_name, reason, attachment_json` | 实际办理人、当时姓名、原因、可选证明 |
-| `request_key, request_hash` | 独立提交按操作人、批次键和目标原单防重，重放先比对原请求摘要 |
-| `source_policy_id, source_version` | 随单调整的发起单和轮次，该轮对同一原单仅可批准一次 |
-| `consent_json` | 使用真实原政策 ID 保存本次新增时段的范围、候选和采用选择，对外仍显示原政策编号 |
+| 修改已批政策 | `policy_amendment` 关联原单、原获批轮次和同企业管理员。按 `after_record_version` 定位每次覆盖，`changes_json` 保存差异，`snapshot_data` 保存执行条款。改时间还保存核对时段、`segments_json` 逐段结果及 `consent_json` 采用依据。请求键防重，主表并发更新与修改记录同一事务提交。 |
+| 登录及分配权限 | `user_info` 的 `(tenant_key, open_id)` 唯一，`auth_version` 记录授权变更。`sys_role` 定义岗位，`sys_user_role` 关联用户与岗位，`sys_role_permission` 关联岗位与权限编码。 |
+| 分配渠道平台 | `platform_team` 的主键是 `(tenant_key, perspective, platform_code)`。`user_platform_assignment.member_kind` 取 `MEMBER`（共同成员）、`BACKUP`（备班候选）或 `SUBMITTER`（日常主办）。`submitter_slot` 和唯一键保证同组最多一名日常主办。 |
+| 办理限时替班 | `platform_delegation` 关联平台、主办、备班和办理人，保存实际姓名及北京时间。`uk_delegation_open` 保证同组至多有一条尚未登记结束的记录。查当前权限还须核对起止秒和人员资格。自然失效时刻取计划截止的下一秒。提前结束记实际时刻、原因和办理人。 |
+| 选标准商品 | `brand → series → spu → goods`，`goods.color_id → color_dict.id`。`spu(brand_id,name)` 唯一，`name` 保存完整机型，如「一加Ace5 至尊版」。来源政策名末尾带大写 `A` 时，入库机型带全角标记，如「Find X9s Pro（A）」。同一品牌内该机型归属一个系列。来源商品用原始字符串 `goods.sku_id`，手工商品该列可空。政策用 `goods.id` 标识选中的商品，明细外键同时核对机型、RAM、ROM 及品牌、系列。 |
+| 导入与清洗 | `goods_sync_job` 存品牌、阶段、`last_max_id` 与租约。`source_goods_item.sku_id` 唯一，非空的 `goods_id` 也唯一。`catalog_operation_log` 存来源变更、建档日命中及导入操作。`catalog_clean_job` 存清洗范围，`catalog_clean_job_item(job_id, source_id)` 存确认时的 `source_version` 和本轮 `outcome`。 |
+| 导入暂存 | `goods_sync_stage_item(job_id,page_no,row_no)` 按上游返回顺序保存本批已读取的白名单原文。索引 `(job_id,sku_id)` 支持跨页、跨阶段去重计数。整批成功时，更新正式来源、登记建档日、删除本批暂存和标记任务成功在同一事务提交。取消只丢弃该任务的暂存。 |
+| 草稿、提交、审核 | `policy_apply` 存当前表单、`status`、`record_version`、`current_version` 和 `end_time`。`policy_audit_log(policy_id, version)` 唯一，`snapshot_data` 冻结当轮。运营撤回时主表与当轮审核结果均记为 `WITHDRAWN`。撤回、驳回和通过分别留痕，已提交快照保持冻结。撤回人、姓名、时间及可选原因保存在 `withdrawn_by, withdrawn_by_name, withdrawn_at, withdraw_reason`。 |
+| 是否为内容场 | `policy_apply.is_content_scene` 保存本次编辑值，零售选「是」记 1，选「否」记 0。零售草稿可留空，百亿须为 SQL `NULL`。正式提交时将零售所选布尔值写入当轮 `snapshot_data.form.contentScene`。 |
+| 涉及场景 | 零售选「无」或清空国补、地补、自补时，`policy_apply.scene_types` 保存 JSON 空数组 `[]`，当轮快照的 `form.sceneTypes` 同样为 `[]`。百亿及零售尚未填写的草稿可用 SQL `NULL`。 |
+| 已选平台和商品 | `policy_round_platform` 冻结该轮渠道平台。`policy_goods_detail` 以 `(policy_id, version, platform_code, goods_id)` 去重，关联同轮平台和实际商品配置。数量和补贴从对应轮次快照读。 |
+| 延期或普通缩短 | `policy_time_change.direction` 取 `EXTEND / SHORTEN`。每笔按原单及 `after_record_version` 唯一留痕，保存改前、申请和实际截止、业务生效时点、实际办理时点、原因、证明及分段采用决定。随单延期获批时，新增时段从 `previous_end` 的下一秒接续，记入 `effective_at`。`changed_at` 记录真实终审时刻。 |
+| 撤销或终止已批政策 | `policy_execution_closure.direction` 取 `CANCEL / TERMINATE`。`(policy_id, policy_version)` 唯一，每个获批轮次至多关闭一次。原单审批结果保持 `APPROVED`，原单的当前截止和版本与关闭记录同事务更新。两类记录均要求 `actual_end = requested_end`，停止采用首秒 `effective_at` 为该截止的下一秒。`changed_at` 记录真实办理时间。 |
+| 区分整轮撤销与随单终止 | 独立撤销写 `CANCEL`，`effective_at` 为本轮实际起效首秒，可在自然到期后办理。随单缩到实际起点前一秒时，起效前办理写 `CANCEL`，到达或跨过起点后办理写 `TERMINATE`，两者都自原起点停止采用。原单已起效且拟截止不晚于终审时刻时，随单写 `TERMINATE`。终审可在拟截止或改前截止的当秒办理，超过改前截止即失去缩期资格。 |
+| 预设负责人 | `policy_review_settings` 存企业的 `version`、`late_recipient_user_id`。`policy_review_brand_owner` 存品牌终审采购，`policy_review_series_owner` 存系列初审产品运营。 |
+| 核对一轮实际由谁签 | `policy_review_round` 冻结 `settings_version`、`route_json` 并维护 `stage`。`policy_review_member` 按轮次与 `group_code` 记录指派，`policy_review_decision` 以 `(policy_id, version, group_code)` 保证每节点至多一个决定。`policy_review_reassignment` 是基线保留表，现行流程不读写。 |
+| 查飞书回执 | `policy_review_delivery` 保存 `event_key`、`action_type`、`recipient_key`、`delivery_status`、`attempts`、`receipt_id`。审核投递按企业、轮次、事件、动作和收件方防重，独立提醒按 `(tenant_key, notice_key)` 防重。 |
 
-连续办理时，同一 `policy_id` 后一条的 `previous_end` 应等于前一条的 `actual_end`，最新一条的 `actual_end` 与主表当前截止一致。随单待审、驳回时，发起轮次快照的 `consent.endAdjustments` 保留申请依据，采购终审通过才写目标原单的流水。在 Navicat 按原单的 `policy_id` 和 `after_record_version` 顺序查看改期，按 `source_policy_id, source_version` 可反查同一申请获批的全部随单调整。[业务接口](../api/policy-api.md#整单提前结束)
+两张执行流水各自生成 `id`。单条查询和附件引用以所属表、政策及流水 ID 定位。两表都保存原获批轮次 `policy_version`、审核记录 `audit_log_id`、办理人及当时姓名、原因、附件和采用决定。独立办理保存 `request_key, request_hash`，随单终审保存 `source_policy_id, source_version`，可据此回到发起单的提交快照。普通改期、独立关闭和随单终审先锁同一原单，再校验当前 `record_version`、原截止和本轮执行状态，成功后增加一个版本。两表联合回放按原单和办理后版本还原事实。
 
-### 本轮完整性与并发
+### 在 ERP 核对财经 BI 明细的来源
 
-- 管理员在运营提交前，按品牌指定终审采购，按 OPPO 和一加各自的标准系列指定初审产品运营。管理员保存分工时锁定企业设置行并校验版本。运营提交时系统在同一事务读取已生效设置，按需要的节点登记其预设人员，冻结所用设置版本。所需负责人缺失、停用、自审或两关只能由同一人办理时，提交失败，表单可继续编辑。
-- 节点写入按企业、申请、轮次核对最新状态与业务版本，同一轮的审核决定按统一顺序串行。每轮每个审核节点最多一条有效指派和一条成功决定，决定行的 `member_id` 必须关联本企业、本申请、本轮、本组的指派。产品运营可按实际签署人查自己的初审记录。
-- 改长期分工从下一次首提或重提起生效。在途替换另记原因、前后人员及当次指派 ID。再次派给同一人使用新的 `assignment_no`，此前的签署、任务及回执仍可追溯。
-- 相同事件的一条群消息用接收键 0，每个个人动作以实际指派 ID 去重。动作与本地业务在一个事务登记，外部投递在提交后进行。后台按状态、下次尝试时间、租约截止和 ID 领取登记，按业务唯一键及回执逐项对账。退回时可给原申请人建立独立的 REVISION 修改指派，个人投递仍关联该指派。这类修改任务没有审核签署权。并发与重试需在目标环境复核。
+采购终审通过时，系统将当轮实际采用的商品、平台和补贴时段写入 ERP 自有业务库的 `policy_subsidy_detail`。该表与政策主表共用 `DB_URL` 和审批事务。草稿、提交、产品初审、驳回与撤回均保留当时的财经结果。独立或随单改期、修改已批条款、终止或整轮撤销会在办理事务内重算受影响单号，包括恢复可以重新采用的原单。写入失败时，原业务记录与财经结果一起回滚。
 
-### 数据库与服务端校验
-
-| 范围 | 数据库 | 服务端 |
-| --- | --- | --- |
-| 身份与历史 | 同租户账号外键、每单每轮唯一、明细关联本轮、外键限制删除 | 校验有效身份和权限，正常业务过滤主表逻辑删除，保护每轮快照与历史明细 |
-| 平台与商品 | 每个平台最多一名指定提交人。正式明细的品牌、系列与本轮及机型一致，平台属于该轮。同轮同平台同商品唯一 | 校验运营在全部勾选平台的提交资格和账号状态；需有商品，核对在售、卡片和方案分配，拦截跨卡重复选品 |
-| 数量和补贴 | 快照和草稿使用 JSON 对象 | 指定颜色按平台选填参考数量，留空保存为 NULL，填写 0 原样保存。补贴仅保存所选方式的参数，金额按 `DECIMAL(10,2)`、比例按 `DECIMAL(5,2)` 百分数的精度校验 |
-| 日期和提交完整性 | 草稿和待审申请同时填写时间时，开始早于截止 | 获批政策按原单最新实际截止执行，含截止秒；调整记录保留每次生效依据 |
-
-### 权限、历史与任务
-
-登录时须识别停用记录并拒绝登录。运营编辑自己的草稿，共同负责成员通过最新正式轮次的平台交集查看政策。采购具备对应终审权限并获本轮有效指派才可办理，系统管理员签署时也要核对本轮指派、自审及两关分离约束。明细、日志和附件按父政策及具体轮次鉴权。商品中心的编辑、删除及字典维护须检查历史商品或机型引用。[权限和数据范围](role-platform-review-design.md)
-
-goods_sync_job 每条记录只导入一个品牌，并独立保存导入模式、北京时间日期、查询阶段和当前阶段游标。按修改日先查商品修改，再重置游标查 SKU 修改。终态任务只保留该任务最后位置，日志不保存游标、worker_token 或完整上游响应。active_slot 为自动生成列，调用方不写；QUEUED/RUNNING/PAUSED 占同账套唯一槽。暂停任务可在冷却后恢复，或结束并保留已落库原文。源商品的首次和最近导入任务引用要求同账套和品牌。
-
-清洗任务独立领取租约。成员快照固定内部来源版本，用于避免处理期间来源变化后写入旧结果。来源、映射、目录和成员结果同事务更新。同账套并发发起由活动槽唯一索引约束；调度通过任务索引及成员待处理索引读取。
-
-商品导入记录保留建档日、来源变更和导入操作。清洗不写此表，当前异常原因和人工审核结果保存在来源行，本轮处理进度从任务成员结果统计。政策提交和审核历史仍保存在 policy_audit_log。
-
-## 4. 字段字典
-
-以下逐字段从本版 SQL 提取；可空指 DDL 层允许，不等于正式提交可缺失。完整索引/约束以 SQL 为准，ID 和游标精确传输，生成列不由调用方写入。
-
-### user_info
-
-2026-11-15 用户已明确确认新增可空 `avatar_url`，保存飞书登录返回的 HTTPS 头像地址。两份建表脚本均包含该字段。已有用户无需回填，重新登录时同步；缺失或无效头像不覆盖已有地址，不影响身份登录，停用用户不能更新。头像仅用于展示，不新增索引，不参与身份或角色判断。
-
-| 字段 | 类型 | 可空 | 默认值/生成 | 说明 |
-| --- | --- | --- | --- | --- |
-| id | BIGINT | 否 | 自增 | 本地用户主键 |
-| tenant_key | VARCHAR(64) | 否 | — | 飞书租户标识 |
-| open_id | VARCHAR(64) | 否 | — | 飞书应用内用户标识 |
-| union_id | VARCHAR(64) | 是 | NULL | 飞书同一应用开发商下的用户标识 |
-| name | VARCHAR(64) | 否 | — | 用户姓名 |
-| avatar_url | VARCHAR(2048) | 是 | NULL | 飞书头像 HTTPS 地址；登录时同步 |
-| department | VARCHAR(128) | 是 | NULL | 所属部门 |
-| auth_version | INT UNSIGNED | 否 | 1 | 用户角色或启停变更时由服务端递增，供并发校验 |
-| is_deleted | TINYINT | 否 | 0 | 0-未删除，1-已删除 |
-| created_at | DATETIME | 否 | CURRENT_TIMESTAMP | 创建时间 |
-| updated_at | DATETIME | 否 | CURRENT_TIMESTAMP |  |
-
-用户管理将 `is_deleted=0/1` 映射为启用／停用。角色关系独立存放，账号与历史申请的 ID 保持稳定。现行单角色接口的实现及历史验收见[用户管理接口](../api/user-api.md)。
-
-### sys_role、sys_user_role 与 sys_role_permission
-
-| 表 | 字段与约束 |
+| BI 要核对的内容 | ERP 可查的依据 |
 | --- | --- |
-| `sys_role` | 自增主键 `id BIGINT`、`tenant_key VARCHAR(64)`、`role_code VARCHAR(64)`、`role_name VARCHAR(64)`、`is_builtin TINYINT` 默认 0、`is_enabled TINYINT` 默认 1、`version INT UNSIGNED` 默认 1、创建和更新时间。角色编码在企业内唯一，`(id,tenant_key)` 供同企业外键引用。`ADMIN` 行必须是已启用的内置角色 |
-| `sys_user_role` | `tenant_key,user_id,role_id` 为联合主键；用户和角色分别引用所属企业的记录。可反向按角色查人 |
-| `sys_role_permission` | `tenant_key,role_id,permission_code VARCHAR(80)` 为联合主键，权限项由应用登记。服务端检查编码和角色版本，同角色的变更即时作用于持有人 |
+| 政策编号、商品名称、补贴方式与数值 | 从本企业的政策申请定位获批轮次。该轮 `policy_audit_log.snapshot_data` 的 `policyCode` 是对外编号，`goods[].goodsName` 是当轮完整商品名。按商品卡的 `targets` 找商品，按 `platformAssignments[].platformCode` 找平台，再用 `planKey` 对上本卡的 `subsidyPlans[].key`。固定方案核对每台金额，比例方案核对申报比例、计算基数和每台补贴上限。 |
+| 品牌、系列、型号 | 第 4 至 6 列按商品 ID 分别取获批快照 `goods[].brandName`、`goods[].seriesName`、`goods[].modelName`。三列均必填。配置通用行的商品名称留空，品牌、系列、型号仍完整填写。指定商品和通用排除使用各自商品的三项名称。目录改名后改期、修改补贴或恢复原单时，仍按该轮快照写入。 |
+| 渠道与平台 | 第 10 列「渠道」取获批轮次的 `form.perspective`，`RETAIL` 写「零售补贴」，`BILLION` 写「百亿补贴」。第 11 列「平台」取该条款实际采用的平台中文名，如「快手」或「拼多多」。 |
+| 已改政策的执行金额 | 核对签署金额读 `policy_audit_log.snapshot_data`。核对执行金额时，在同一企业、原单和获批轮次中，取查询时 `after_record_version` 最大的 `policy_amendment.snapshot_data`。该轮没有修改记录时取获批快照。 |
+| 比例补贴的试算与封顶 | 「补贴比例」取 `ratio` 的申报百分数。第 16 列「计算基数」由 `priceBase` 确定，第 17 列「补贴上限元」取有效方案的 `maxSubsidyAmount`（`DECIMAL(10,2)`）。每张比例政策按单台基数金额乘以申报百分比，四舍五入到分后与该单上限取较小值。基数 2,000 元、比例 10%、上限 150 元时，每台补 150 元。上限为 0 时每台补 0 元，仍计入适用单数。固定金额行和通用排除行的上限均为 SQL `NULL`。 |
+| 场景与订单匹配 | 零售计费行选「无」时，三项适用标志均为 0，仅匹配没有国补、地补、自补的订单。选有具体场景时按订单的对应场景匹配。百亿和通用排除行的三项标志均为 SQL `NULL`。 |
+| 是否为内容场 | 第 23 列取该政策获批轮次 `policy_audit_log.snapshot_data` 的 `form.contentScene`。零售选「是」写 1，选「否」写 0，各平台、商品和时段沿用该值，通用排除行也随原单。百亿各行留 SQL `NULL`。财务可按该列查看和筛选已匹配的政策。 |
+| 政策名（型号配置分类） | 采购终审时按商品 ID 取得 `goods.policy_name`，将「商品 ID → 政策名原文」存入本轮 `policy_review_round.route_json.financePolicyNames`。后续重算沿用原轮次的名字。商品缺少政策名时终审返回 `409 POLICY_FINANCE_NAME_MISSING`，管理员可在标准商品编辑页补齐后由采购重试。 |
+| 配置通用、指定商品、实际时段和叠加 | `form.goodsForm.cards[].cardType` 对应 `COMMON` 或 `SPECIFIED`。`policy_goods_detail` 可核对该轮平台和实际商品 ID。两个渠道都按实际平台和商品 ID 逐段回放。按[机型补贴查询的回放规则](../architecture/policy.md#保存改期与回放)结合相关获批轮次的逐段选单、`policy_time_change` 普通改期和 `policy_execution_closure` 撤销终止记录，核实当时实际采用的每张政策。 |
+| 核销类型 | 零售每行取本行政策获批快照的 `form.verifyType`，`SALES` 对应销售，`ACTIVATION` 对应激活。「通用排除」沿用被排除原单的值。百亿各行的核销类型均存 SQL `NULL`。 |
+| 通用排除 | 先证明原通用条款覆盖该商品及平台，再核对同一时段该编号对其他商品仍通用、对该商品实际未采用。一张指定商品政策的存在本身不足以证明排除。 |
 
-四个内置岗位编码为 `ADMIN`（系统管理员）、`PURCHASE`（采购）、`OPERATIONS`（运营）、`PRODUCT_OPS`（产品运营）。系统管理员拥有全部功能，其他岗位按授权动作和具体数据范围办理。一人可兼岗。自我授权限制、最后一名有效管理员及岗位启停规则由应用事务校验。
+第 33 笔云联通订单的涉及场景为「无」，命中内容场政策 `ZC-810787`。同款同刻的第 34 笔国补订单没有命中。第 36 笔的涉及场景也是「无」，在另一时点命中非内容场政策 `ZC-810786`。[订单匹配示例（第 5 节）](finance_policy_init.sql)
 
-### platform_team
+联通百亿样例中，`ZC-000320` 是配置通用行。10 至 12 日流光白只选指定单 `ZC-000321`，所以该段仅给流光白登记 `ZC-000320` 的通用排除。极夜黑继续采用 `ZC-000320`。13 日开始流光白恢复通用，极夜黑在 13 至 15 日同时采用 `ZC-000320` 和指定单 `ZC-000322`。[订单匹配示例（第 5 节）](finance_policy_init.sql)
 
-主键 `(tenant_key,perspective,platform_code)` 标识企业内一个渠道平台。`version INT UNSIGNED` 初始为 0，用于整组分工并发校验。`updated_by BIGINT` 可空，关联最后修改的同企业账号，`updated_at DATETIME` 记录最后保存时间。零售与百亿分别分工。团队行可先于成员建立，支持在空平台上锁定首次分配。
+同一台商品叠加多张政策时，「单台试算合计元」加总各张比例政策按自身上限封顶后的单台金额与固定补贴。「采用政策编号」列出该笔业务实际命中的单号。[逐笔试算（第 2 节）](finance_policy_scenarios.sql)
 
-### user_platform_assignment
+在 ERP 库用下面的只读查询查看单个获批轮次。例中的申请 ID `6` 对应 `ZC-000006`，把企业、申请 ID、轮次换成有权核对的实际值。匹配时返回一行。影响这一时段的选单也可能保存在其他获批申请中。
 
-| 字段 | 类型 | 含义 |
-| --- | --- | --- |
-| `tenant_key` | VARCHAR(64) | 本地账号所属飞书企业，区分大小写 |
-| `perspective` | VARCHAR(16) | RETAIL 或 BILLION |
-| `platform_code` | VARCHAR(32) | 与企业、渠道共同引用平台团队 |
-| `user_id` | BIGINT | 当前成员的本地 ID，和 tenant_key 组成外键指向 user_info |
-| `member_kind` | VARCHAR(16) | SUBMITTER 指定提交人或 MEMBER 共同成员 |
-| `submitter_slot` | TINYINT 生成列 | SUBMITTER 取 1，普通成员为空 |
-
-主键 `(tenant_key,perspective,platform_code,user_id)` 允许多人共同负责。团队加 `submitter_slot` 的唯一键阻止出现第二名提交人。团队是否具备一名启用且有资格的提交人，由整组分工与正式提交事务核对。同账号可以在零售和百亿分别负责同名平台。
-
-### brand
-
-| 字段 | 类型 | 可空 | 默认值/生成 | 说明 |
-| --- | --- | --- | --- | --- |
-| id | BIGINT | 否 | 自增 | 品牌主键 |
-| name | VARCHAR(50) | 否 | — | 清洗后的品牌名称，直接对应吉客云 brandName |
-| created_at | DATETIME | 否 | CURRENT_TIMESTAMP | 创建时间，北京时间 |
-
-### series
-
-| 字段 | 类型 | 可空 | 默认值/生成 | 说明 |
-| --- | --- | --- | --- | --- |
-| id | BIGINT | 否 | 自增 | 系列主键 |
-| brand_id | BIGINT | 否 | — | 所属品牌 |
-| name | VARCHAR(64) | 否 | — | 标准系列名称 |
-| created_at | DATETIME | 否 | CURRENT_TIMESTAMP | 创建时间，北京时间 |
-
-### spu
-
-| 字段 | 类型 | 可空 | 默认值/生成 | 说明 |
-| --- | --- | --- | --- | --- |
-| id | BIGINT | 否 | 自增 | 标准机型主键 |
-| brand_id | BIGINT | 否 | — | 所属品牌 |
-| series_id | BIGINT | 否 | — | 所属系列 |
-| name | VARCHAR(100) | 否 | — | 标准机型名，含常规机型后缀如 Pro |
-| edition | VARCHAR(64) | 否 | '' | 另行确认的版本标识，空字符串表示无独立版本 |
-| created_at | DATETIME | 否 | CURRENT_TIMESTAMP | 创建时间，北京时间 |
-
-### color_dict
-
-| 字段 | 类型 | 可空 | 默认值/生成 | 说明 |
-| --- | --- | --- | --- | --- |
-| id | INT UNSIGNED | 否 | 自增 | 颜色主键 |
-| color_name | VARCHAR(64) | 否 | — | 颜色名称 |
-
-### goods
-
-| 字段 | 类型 | 可空 | 默认值/生成 | 说明 |
-| --- | --- | --- | --- | --- |
-| id | BIGINT | 否 | 自增 | 标准商品主键 |
-| sku_id | VARCHAR(19) ASCII | 是 | NULL | 对应源商品的原始 SKU 字符串，非空唯一；无来源手工商品为空 |
-| product_no | VARCHAR(128) | 是 | NULL | 货品编号，对应来源 goodsNo，可重复 |
-| brand_id | BIGINT | 否 | — | 与机型一致的品牌 |
-| series_id | BIGINT | 否 | — | 与机型一致的系列 |
-| spu_id | BIGINT | 否 | — | 所属机型及版本 |
-| goods_name | VARCHAR(512) | 否 | — | 商品名称，清洗或审核通过时取来源 goodsName 原文 |
-| policy_name | VARCHAR(1024) | 是 | NULL | 政策名，取来源 goodsField1 原文，保留空串 |
-| ram | VARCHAR(20) | 否 | — | 规范运行内存，如16GB |
-| rom | VARCHAR(20) | 否 | — | 规范机身存储，统一GB，如1TB记为1024GB |
-| color_id | INT UNSIGNED | 否 | — | 关联独立颜色表的主键 |
-| status | TINYINT UNSIGNED | 是 | NULL | 销售状态：1-在售，2-待上架，3-已下架，4-已停产，NULL-未知 |
-| created_at | DATETIME | 否 | CURRENT_TIMESTAMP | 创建时间，北京时间 |
-| updated_at | DATETIME | 否 | CURRENT_TIMESTAMP | 更新时间，北京时间 |
-
-### goods_sync_job
-
-| 字段 | 类型 | 可空 | 默认值/生成 | 说明 |
-| --- | --- | --- | --- | --- |
-| id | BIGINT | 否 | 自增 | 同步任务主键，一个任务只导入一个品牌 |
-| source_key | VARCHAR(64) | 否 | — | 服务端受控账套标识，不保存凭证 |
-| brand_name | VARCHAR(50) | 否 | — | OPPO手机或一加手机 |
-| requester_id | BIGINT | 否 | — | 发起管理员 |
-| idempotency_key | VARCHAR(64) | 否 | — | 任务创建幂等键 |
-| status | VARCHAR(16) | 否 | 'QUEUED' | QUEUED、RUNNING、PAUSED、SUCCEEDED、CANCELLED |
-| sync_mode | VARCHAR(16) | 否 | 'FULL' | FULL 全量、CREATED 按建档日、MODIFIED 按修改日 |
-| sync_date | DATE | 是 | NULL | 按日导入的北京时间日期，全量为空 |
-| sync_phase | VARCHAR(16) | 否 | 'FULL' | FULL、CREATED、GOODS_MODIFIED、SKU_MODIFIED |
-| last_max_id | VARCHAR(32) | 否 | '0' | 本任务当前品牌及查询阶段的续拉位置 |
-| page_size | INT | 否 | 50 | 单批 1–50 条 |
-| include_blockup | TINYINT | 否 | — | 0 或 1；当前导入固定为 1，包含停用 SKU |
-| page_count | INT UNSIGNED | 否 | 0 | 已提交页数，包含确认导入完成的空页 |
-| read_count | BIGINT UNSIGNED | 否 | 0 | 累计接收条次，重放可重复，非真实SKU总数 |
-| content_count | BIGINT UNSIGNED | 否 | 0 | 当前任务已提交的不同 SKU 数 |
-| failure_count | INT UNSIGNED | 否 | 0 | 失败尝试次数 |
-| error_code | VARCHAR(64) | 是 | NULL | 脱敏错误类别，不存原始响应或凭证 |
-| worker_token | VARCHAR(64) | 是 | NULL | 当前执行者租约标识，不是上游凭证 |
-| lease_until | DATETIME | 是 | NULL | 租约到期时间 |
-| next_request_at | DATETIME | 否 | CURRENT_TIMESTAMP | 最早可请求时间，包含间隔或冷却 |
-| fencing_token | BIGINT UNSIGNED | 否 | 0 | 接管代次，旧执行者必须条件写入 |
-| record_version | INT UNSIGNED | 否 | 0 | 并发版本 |
-| started_at | DATETIME | 是 | NULL | 开始时间 |
-| finished_at | DATETIME | 是 | NULL | 结束时间 |
-| created_at | DATETIME | 否 | CURRENT_TIMESTAMP | 创建时间，北京时间 |
-| updated_at | DATETIME | 否 | CURRENT_TIMESTAMP | 更新时间，北京时间 |
-| active_slot | TINYINT | 生成 | 自动生成 | 同一账套只保留一个活动任务，暂停也占位 |
-
-### catalog_clean_job
-
-| 字段 | 类型 | 可空 | 用途 |
-| --- | --- | --- | --- |
-| id | BIGINT | 否 | 自增清洗任务主键 |
-| source_key / brand_name | VARCHAR(64) / VARCHAR(50) | 否 | 账套、品牌 |
-| created_date | DATE | 是 | 指定建档日，NULL 表示品牌全部 |
-| include_reviews | TINYINT | 否 | 是否纳入未映射待审商品 |
-| target_source_id | BIGINT | 是 | 单条技术重试的来源 ID |
-| request_key | VARCHAR(64) | 否 | 账套内提交幂等键 |
-| requester_id / requester_name | BIGINT / VARCHAR(64) | 姓名可空 | 发起人和姓名快照 |
-| status | VARCHAR(16) | 否 | RUNNING、COMPLETED、PARTIAL、FAILED |
-| worker_token / lease_until | VARCHAR(64) / DATETIME | 是 | 运行租约 |
-| created_at | DATETIME | 否 | 创建时间 |
-| active_slot | TINYINT | 是 | 运行时生成 1，其余 NULL |
-
-### catalog_clean_job_item
-
-| 字段 | 类型 | 可空 | 用途 |
-| --- | --- | --- | --- |
-| job_id / source_id | BIGINT | 否 | 复合主键，关联清洗任务和本地来源 SKU |
-| source_version | INT UNSIGNED | 否 | 确认时的来源版本 |
-| outcome | VARCHAR(16) | 否 | PENDING、AUTO_PASSED、MANUAL_PASSED、REVIEW_REQUIRED、EXCLUDED、ERROR、SKIPPED |
-
-### source_goods_item
-
-| 字段 | 类型 | 可空 | 默认值/生成 | 说明 |
-| --- | --- | --- | --- | --- |
-| id | BIGINT | 否 | 自增 | 本地来源内容主键，不是吉客云SKU主键 |
-| source_key | VARCHAR(64) | 否 | — | 受控账套标识 |
-| brand_name | VARCHAR(50) | 否 | — | 品牌查询分区，不取上游返回字段 |
-| goods_name | VARCHAR(512) | 是 | NULL | 来源goodsName原文 |
-| goods_no | VARCHAR(128) | 是 | NULL | 来源goodsNo原文，不作SKU唯一键 |
-| sku_name | VARCHAR(256) | 是 | NULL | 来源skuName原文 |
-| cate_name | VARCHAR(256) | 是 | NULL | 来源cateName原文 |
-| goods_field4 | VARCHAR(1024) | 是 | NULL | 来源goodsField4原文 |
-| goods_field1 | VARCHAR(1024) | 是 | NULL | 来源goodsField1原文 |
-| goods_field5 | VARCHAR(1024) | 是 | NULL | 来源goodsField5原文 |
-| sku_id | VARCHAR(19) ASCII | 否 | — | 吉客云 SKU ID，源商品库唯一 |
-| cate_full_name | VARCHAR(1024) | 是 | NULL | 完整分类路径原文 |
-| gmt_modified | BIGINT UNSIGNED | 是 | NULL | SKU 修改时间，Unix 毫秒 |
-| goods_gmt_modified | BIGINT UNSIGNED | 是 | NULL | 商品修改时间，Unix 毫秒 |
-| is_blockup | TINYINT UNSIGNED | 是 | NULL | 1 停用、0 启用、NULL 未知 |
-| is_package_good | TINYINT UNSIGNED | 是 | NULL | 1 组合商品、0 普通商品、NULL 未知 |
-| first_seen_job_id | BIGINT | 否 | — | 首次写入的同步任务 |
-| last_seen_job_id | BIGINT | 否 | — | 最近出现的同步任务，仅当前信息不作批次历史 |
-| mapping_status | VARCHAR(16) | 否 | 'UNMAPPED' | UNMAPPED-待归类，MAPPED-已确认，EXCLUDED-排除 |
-| catalog_brand_id | BIGINT | 是 | NULL | 与来源品牌名称相同的标准品牌 |
-| goods_id | BIGINT | 是 | NULL | 自动清洗或人工审核确认的标准商品 |
-| mapping_remark | VARCHAR(512) | 是 | NULL | 归类或排除原因 |
-| mapping_origin | VARCHAR(16) | 是 | NULL | 生效映射来源：AUTO-自动清洗，MANUAL-人工审核 |
-| clean_status | VARCHAR(16) | 否 | 'PENDING' | PENDING、PROCESSING、AUTO_PASSED、REVIEW_REQUIRED、MANUAL_PASSED、ERROR、EXCLUDED |
-| clean_job_id | BIGINT | 是 | NULL | 最近生成清洗或审核结果的独立任务 |
-| clean_candidate | JSON | 是 | NULL | 本地候选及白名单字段证据，禁止完整响应 |
-| clean_error_code | VARCHAR(64) | 是 | NULL | 缺失、歧义、冲突或技术错误类别 |
-| clean_attempts | INT UNSIGNED | 否 | 0 | 清洗尝试次数 |
-| cleaned_at | DATETIME | 是 | NULL | 最近一次清洗或人工审核结束时间 |
-| reviewed_by | BIGINT | 是 | NULL | 必要时人工审核人，自动通过必须为空 |
-| reviewed_at | DATETIME | 是 | NULL | 人工审核时间 |
-| review_reason | VARCHAR(512) | 是 | NULL | 人工审核时由服务端按决定写入「审核通过」或「审核不通过」 |
-| record_version | INT UNSIGNED | 否 | 0 | 防止清洗或审核使用已变化的来源记录 |
-| created_at | DATETIME | 否 | CURRENT_TIMESTAMP | 创建时间，北京时间 |
-| updated_at | DATETIME | 否 | CURRENT_TIMESTAMP | 来源或清洗结果的更新时间，由应用在实际变更时写入 |
-
-### catalog_operation_log
-
-| 字段 | 类型 | 可空 | 默认值/生成 | 说明 |
-| --- | --- | --- | --- | --- |
-| id | BIGINT | 否 | 自增 | 商品导入记录主键 |
-| actor_type | VARCHAR(16) | 否 | 'USER' | USER 人工操作，SYSTEM 后台导入 |
-| operator_id | BIGINT | 是 | NULL | 人工操作用户，SYSTEM必须为空，不冒用发起人 |
-| operator_name | VARCHAR(64) | 是 | NULL | 操作人姓名快照 |
-| entity_type | VARCHAR(32) | 否 | — | SOURCE_GOODS_ITEM-来源商品，SYNC_JOB-导入任务 |
-| entity_id | BIGINT | 否 | — | 对应本地对象主键，由服务端校验类型和归属 |
-| action_type | VARCHAR(32) | 否 | — | 来源建档日、来源更新或导入任务操作 |
-| batch_key | VARCHAR(64) | 是 | NULL | 批量操作关联号，建档日证据用 `CREATED-DATE-YYYY-MM-DD` |
-| before_data | JSON | 是 | NULL | 本地字段变更前对象，不存完整上游响应或外部SKU标识 |
-| after_data | JSON | 是 | NULL | 本地字段变更后对象，任务快照须剔除游标及执行令牌 |
-| reason | VARCHAR(512) | 是 | NULL | 导入或变更说明 |
-| created_at | DATETIME | 否 | CURRENT_TIMESTAMP | 操作时间 |
-
-### policy_apply
-
-对外申请单号 `policyCode` 统一由本表 `id` 格式化为 `ZC-` 加最少六位数字，例如 `ZC-000005`，超过六位时完整保留。现有 `policy_no` 及其唯一索引服务于首次创建请求重放。正式提交时将对外短单号写入该轮快照，历轮详情直接展示当轮保存的编号。
-
-| 字段 | 类型 | 可空 | 默认值/生成 | 说明 |
-| --- | --- | --- | --- | --- |
-| id | BIGINT | 否 | 自增 | 申请主键 |
-| policy_no | VARCHAR(32) | 否 | — | 沿用的内部创建幂等标识；对外短单号由 id 生成 |
-| extension_source_id | BIGINT | 是 | NULL | 早期测试单的来源引用；新改期统一记录在 policy_time_change，不创建延期单 |
-| tenant_key | VARCHAR(64) | 否 | — | 会话确定的租户 |
-| applicant_id | BIGINT | 否 | — | 同租户的本地账号 |
-| applicant_name | VARCHAR(64) | 否 | — | 申请人姓名快照 |
-| brand_id、series_id | BIGINT | 是 | NULL | 当前编辑表单的标准品牌、系列，两者须同时有值或同时为空。空值仅限草稿或退回编辑，非空时复合外键核对系列归属 |
-| channel_type | VARCHAR(20) | 否 | — | RETAIL 或 BILLION |
-| platforms | JSON | 是 | NULL | 整单平台编码数组 |
-| write_off_type | VARCHAR(20) | 是 | NULL | SALES 或 ACTIVATION |
-| scene_types | JSON | 是 | NULL | 零售实际选择的场景数组，1–3 个互不重复的 NATIONAL_SUB、LOCAL_SUB、SELF_SUB；空草稿及百亿使用 SQL NULL |
-| is_estimated | TINYINT | 是 | NULL | 0 否、1 是，百亿为空 |
-| start_time、end_time | DATETIME | 是 | NULL | 政策开始时间、当前实际截止，均为北京时间。原获批快照保留首次截止；执行查询按每次生效的改期与采用决定重放 |
-| remark | TEXT | 是 | NULL | 特别备注，申请唯一备注字段 |
-| goods_form_json | JSON | 是 | NULL | 可回填的商品卡、选品、联动及方案 |
-| attachment_urls | JSON | 是 | NULL | 附件文件 ID 和外部链接列表 |
-| status | VARCHAR(20) | 否 | DRAFT | DRAFT、PENDING、APPROVED、REJECTED |
-| current_version | INT UNSIGNED | 否 | 0 | 最近提交轮次 |
-| record_version | INT UNSIGNED | 否 | 1 | 并发编辑版本 |
-| is_deleted | TINYINT | 否 | 0 | 0 正常、1 已删除 |
-| created_at、updated_at | DATETIME | 否 | CURRENT_TIMESTAMP | 建单时间、更新时间 |
-
-2026-11-15 已确认移除 `policy_apply.other_desc`，两份建表脚本均只保留 `remark`（特别备注）。当前轮次的提交快照只写 `specialRemark`。
-
-### policy_audit_log
-
-| 字段 | 类型 | 可空 | 默认值/生成 | 说明 |
-| --- | --- | --- | --- | --- |
-| id | BIGINT | 否 | 自增 | 审核记录主键 |
-| policy_id | BIGINT | 否 | — | 关联 policy_apply.id |
-| tenant_key | VARCHAR(64) | 否 | — | 与申请及审核人相同 |
-| version | INT UNSIGNED | 否 | — | 提交轮次，从 1 开始 |
-| brand_id、series_id | BIGINT | 否 | — | 本轮冻结的唯一标准品牌与系列，复合外键引用系列及其所属品牌 |
-| perspective | VARCHAR(16) | 否 | — | 本轮冻结的 RETAIL 或 BILLION 渠道，供该轮平台引用 |
-| snapshot_data | JSON | 否 | — | 每轮正式提交的表单、商品、附件引用及本轮适用范围决定。随单调整申请写入 `$.consent.endAdjustments`，生效的改期与新增段采用决定另存时间调整流水。本轮采用的规则版本和逐段决定保存在 `$.consent`。由 Java 记录类 `PolicySnapshotData` 定义格式。[按轮快照读写](../api/policy-api.md#提交快照的存储与回读) |
-| audit_status | VARCHAR(20) | 否 | SUBMITTED | SUBMITTED、APPROVED、REJECTED |
-| auditor_id | BIGINT | 是 | NULL | 同租户的审核人账号 |
-| auditor_name | VARCHAR(64) | 是 | NULL | 审核人姓名快照 |
-| audit_comment | VARCHAR(512) | 是 | NULL | 本轮审核意见 |
-| audit_time | DATETIME | 是 | NULL | 本轮审核时间 |
-| created_at | DATETIME | 否 | CURRENT_TIMESTAMP | 本轮提交时间 |
-
-### policy_round_platform
-
-字段为 `policy_id BIGINT`、`version INT UNSIGNED`、`tenant_key VARCHAR(64)`、`perspective VARCHAR(16)`、`platform_code VARCHAR(32)`，均必填。主键 `(policy_id,version,platform_code)`。一组复合外键关联正式轮次的企业和渠道，另一组引用对应的渠道平台团队。草稿没有本轮行。共同成员查询时按企业、渠道和平台反查正式轮次，并与申请的 `current_version` 匹配。退回编辑期间仍可查最近正式提交的内容。
-
-### policy_time_change
-
-每次改期使用自增 `id` 留痕，`(policy_id, after_record_version)` 唯一。同一独立批次通过企业、办理人、请求键和原单防重，随单获批通过发起单、发起轮次和原单防重。独立办理填写 `request_key, request_hash`，随单办理填写 `source_policy_id, source_version`。原单的获批轮次、办理前后的截止、执行生效时间、附件和选单依据见[时间调整流水字段](#在-navicat-按发起单或原单核对时间调整)。
-
-### policy_goods_detail
-
-| 字段 | 类型 | 可空 | 默认值/生成 | 说明 |
-| --- | --- | --- | --- | --- |
-| id | BIGINT | 否 | 自增 | 适用明细主键 |
-| policy_id | BIGINT | 否 | — | 与 version 关联提交记录 |
-| version | INT UNSIGNED | 否 | — | 对应提交轮次 |
-| platform_code | VARCHAR(32) | 否 | — | 实际适用的平台编码 |
-| brand_id、series_id | BIGINT | 否 | — | 同时关联本轮申报范围以及该条商品的机型归属 |
-| spu_id | BIGINT | 否 | — | 标准机型及版本 |
-| ram、rom | VARCHAR(20) ASCII | 否 | — | 配置容量，统一 GB |
-| goods_id | BIGINT | 否 | — | 普通卡或指定卡实际选中的标准商品 |
-| created_at | DATETIME | 否 | CURRENT_TIMESTAMP | 本轮明细写入时间 |
-
-<a id="工作流七表字段"></a>
-
-### 预设审核分工与工作流字段
-
-以下时间均为北京时间 DATETIME，企业键 `tenant_key` 为 VARCHAR(64) 并与账号/申请具有相同的二进制排序规则。轮次外键沿用 `policy_id BIGINT` 和 `version INT UNSIGNED`。除标明可空的字段外，其余列均必填或由数据库生成。
-
-| 表 | 字段、取值与默认值 | 核对用途 |
-| --- | --- | --- |
-| `policy_review_settings` | `tenant_key` 主键；`version INT` 默认 0；`updated_by BIGINT` 可空，关联同企业本地账号；`updated_at` 默认当前时间 | 未配置为版本 0，更新成功后版本递增 |
-| `policy_review_brand_owner` | `(tenant_key,brand_id)` 主键，`purchase_user_id BIGINT` 必填，`product_mode VARCHAR(16)` 取 BY_BRAND 或 BY_SERIES，`brand_product_user_id BIGINT` 按模式可空 | 同一企业每个品牌提前指定一名采购。按品牌初审必须填产品运营，按系列初审该字段必须为空。配置关联标准品牌、企业设置与同企业账号 |
-| `policy_review_series_owner` | `(tenant_key,series_id)` 主键，`brand_id BIGINT,product_user_id BIGINT` 必填 | 外键同时核对标准系列的所属品牌、已配置品牌以及同企业人员。确认品牌采用 BY_SERIES 后，管理员为每个系列预设一名初审产品运营 |
-| `policy_review_round` | `policy_id,version` 主键；`tenant_key`；`settings_version INT` 须大于 0；`stage VARCHAR(24)`；`route_json JSON` 对象；`created_at` 默认当前时间 | 阶段为 PRODUCT_REVIEW、PURCHASE_REVIEW 或 FINISHED。整单路由、样本轮次、触发段和展示依据从冻结的 JSON 读取 |
-| `policy_review_member` | `id BIGINT` 自增，`policy_id,version,tenant_key,group_code,user_id` 标识指派，`display_name VARCHAR(64)`、可空的 `department VARCHAR(128)` 保存人员快照。`assignment_no INT` 默认 1，`member_status VARCHAR(16)` 默认 ACTIVE，`task_guid VARCHAR(128)` 可空，`active_user_id BIGINT`、`active_review_slot TINYINT` 为生成列 | PRODUCT 和 PURCHASE 节点仅 ACTIVE 行的 `active_review_slot` 为 1，轮次、组、该列的唯一键确保最多一名当前审核人，保留已办理及移除记录。REVISION 供原提交人修改。飞书待办 GUID 非空时在企业内唯一 |
-| `policy_review_decision` | `policy_id,version,group_code` 主键；`tenant_key,member_id BIGINT`；`decision VARCHAR(16)` 为 APPROVE 或 REJECT；`reason VARCHAR(512)` 可空，产品运营退回时必填；`decided_at` 默认当前时间 | 保存该节点实际决定人的一次操作，按指派查询姓名部门及节点 |
-| `policy_review_reassignment` | `id BIGINT` 自增；`policy_id,version,tenant_key,group_code`；`operator_id BIGINT` 为同企业操作人；`reason VARCHAR(512)` 须有内容；`before_members,after_members JSON` 数组保存改派前后指派 ID 及人员 ID；`created_at` 默认当前时间 | 保留原结构，当前流程不读写 |
-| `policy_review_delivery` | `id BIGINT` 自增；`tenant_key,policy_id,version`；`event_key VARCHAR(128)`；`action_type VARCHAR(16)` 为 GROUP_MESSAGE、SEND_CARD、UPDATE_CARD、CREATE_TASK 或 CLOSE_TASK；`recipient_key BIGINT` 为 0 或指派 ID，`recipient_member_id` 自动映射个人指派；`payload_json JSON` 对象；`created_at` 默认当前时间 | 轮次内事件、动作和接收键联合唯一。独立业务提醒的 policy_id 与 version 同时为空，库内 action_type 为 GROUP_MESSAGE、recipient_key 为 0，按企业和生成列 notice_key 去重。首次发送目标、请求摘要指纹及尝试信息保存在本条登记的 JSON 中。 |
-| 同一投递记录的结果 | `delivery_status VARCHAR(24)` 默认 PENDING，可取 SENDING、SENT、RETRY、UNKNOWN、FAILED、CANCELLED；`attempts INT` 默认 0；`next_attempt_at,lease_until,delivered_at`、`lease_owner VARCHAR(128)`、`receipt_id VARCHAR(128)`、`last_error VARCHAR(512)` 均可空 | 保存派发进度、限时领取者、重试时间、外部回执与脱敏错误。结果未知时优先核对本动作 |
-
-### 群消息投递编号与飞书回执
-
-一条群通知对应一行 `policy_review_delivery`。后台使用的 `deliveryKey` 是根据该行生成的 UUID，表中没有单独的 UUID 列。后端依次用 `/` 拼接 `tenant_key/policy_id/version/event_key/action_type/recipient_key`，将结果编码为 UTF-8，调用 `UUID.nameUUIDFromBytes`。独立提醒的 `policy_id`、`version` 在库中均为 NULL，生成编号时两者均取 `0`。同一投递重试时复用该编号作为飞书发消息请求的 `uuid`。[编号生成代码](../../backend/src/main/java/com/company/policy/service/PolicyFeishuSender.java)
-
-单卡验证命令需要原投递编号时，可在本机运行以下 Python 片段。输入上述六个字段用 `/` 拼成的字符串（从 Navicat 已核对的实际登记行取值）。
-
-```python
-import hashlib
-import uuid
-
-key = input("企业/申请ID/轮次/事件/动作/接收键：").strip()
-print(uuid.UUID(bytes=hashlib.md5(key.encode("utf-8")).digest(), version=3))
+```sql
+SELECT a.snapshot_data ->> '$.policyCode' AS 政策编号, a.version AS 获批轮次, a.audit_time AS 审核时间,
+       a.snapshot_data -> '$.form.contentScene' AS 当轮是否为内容场, a.snapshot_data -> '$.form.sceneTypes' AS 当轮涉及场景,
+       a.snapshot_data -> '$.goods' AS 当轮商品, r.route_json -> '$.financePolicyNames' AS 终审商品政策名,
+       a.snapshot_data -> '$.form.goodsForm.cards' AS 当轮商品卡及补贴,
+       JSON_EXTRACT(COALESCE(m.snapshot_data, a.snapshot_data), '$.form.goodsForm.cards') AS 当前执行商品卡及补贴,
+       a.snapshot_data -> '$.consent.decisions' AS 本轮逐段选单
+FROM policy_apply p
+JOIN policy_audit_log a ON a.policy_id = p.id AND a.tenant_key = p.tenant_key
+JOIN policy_review_round r ON r.policy_id = a.policy_id AND r.version = a.version AND r.tenant_key = a.tenant_key
+LEFT JOIN policy_amendment m ON m.id = (
+  SELECT latest.id FROM policy_amendment latest
+  WHERE latest.policy_id = a.policy_id AND latest.policy_version = a.version AND latest.tenant_key = a.tenant_key
+  ORDER BY latest.after_record_version DESC LIMIT 1
+)
+WHERE p.tenant_key = '替换为已授权企业标识' AND p.id = 6 AND p.is_deleted = 0
+  AND a.version = 1 AND a.audit_status = 'APPROVED';
 ```
 
-| Navicat 中的字段 | 用途 |
+### 财经明细安装与验收
+
+1. 首次整库安装在 Navicat 选中新建的 ERP 空库，执行 [schema.sql](schema.sql)。已有 ERP 库时，在后端 `DB_URL` 对应的业务库核对表名和列数。缺少 `policy_subsidy_detail` 的库执行[单表建表脚本](add_finance_policy_detail.sql)。已有 20 列且 0 行的同名表执行[空表加列脚本](add_finance_product_dimensions.sql)。两条路径均从后续采购终审开始积累明细。
+   在 Navicat 的最后一个结果表格查看「字段核对结果」。显示「三列名称及位置正确」时，总列数应为 23，第 3 至 6 列依次为「商品名称、品牌、系列、型号」。显示「尚未加列，表中已有明细」时，当前表不适用空表加列脚本。脚本末尾的查询也可在新窗口单独运行。
+2. 在同一连接执行下方只读 SQL。首次整库安装预期有 34 张 InnoDB 业务表。财经表应有 23 列，首笔获批前 0 行。「商品名称、品牌、系列、型号」占第 3 至 6 列，「计算基数、补贴上限元」占第 16 至 17 列。`SHOW CREATE TABLE` 应包含带品牌、系列、型号的唯一键 `uq_policy_scope`、查询索引 `ix_bi_lookup` 和五项 `CHECK`。
+
+```sql
+SELECT DATABASE() AS 当前库, COUNT(*) AS InnoDB表数
+FROM information_schema.tables
+WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' AND engine = 'InnoDB';
+SHOW FULL COLUMNS FROM policy_subsidy_detail;
+SHOW CREATE TABLE policy_subsidy_detail;
+SELECT COUNT(*) AS 财经明细行数 FROM policy_subsidy_detail;
+```
+
+3. 在验收库提报一张无交叉、范围明确的政策。提交或产品初审后按单号查询为 0 行，采购终审通过后应出现实际采用的条款。按单号取明细，用获批轮次的商品 ID 核对品牌、系列、型号、数量和补贴。用同一待审轮次同时提交两次终审，核对最终只有一个采购决定、一组财经明细。另用缺少财经政策名的商品提报，终审应返回冲突，原轮次仍待采购审核，该单明细仍为 0 行。[按单号读取正式明细（第 6 节）](finance_policy_init.sql)
+4. 对已批单办理一次改期，按原单号核对新的截止秒。另将一张已批比例政策的上限从 150 元修订为 0 元，核对适用行的「补贴上限元」为 0、该单每台试算为 0 元，原签署快照仍为 150 元。其他单在局部时段替换原通用单时，核对被替换商品的「通用排除」及其前后相邻秒。整轮撤销后，原单号应返回 0 行，其他单按实际恢复的时段重新出现。重复办理或持旧版本请求后，成功办理的结果仍可回查。
+5. 在有代表性数据的验收库，将下方示例换成实际政策名、品牌、系列、型号、渠道、平台和北京时间。`EXPLAIN` 的 `possible_keys` 应列出 `ix_bi_lookup`。记录实际选用的 `key` 和估算的 `rows`，空表或小表的执行计划需结合有数据时的结果解释。
+
+```sql
+EXPLAIN SELECT 政策编号, 商品名称, 品牌, 系列, 型号, 适用范围
+FROM policy_subsidy_detail
+WHERE 政策名 = '一加Ace7 Pro 12+512' AND 渠道 = '零售补贴' AND 平台 = '快手'
+  AND 品牌 = '一加手机' AND 系列 = '一加Ace系列' AND 型号 = '一加Ace7 Pro'
+  AND '2026-12-13 12:00:00' BETWEEN 开始时间 AND 截止时间;
+```
+
+BI 按商品核对订单时，用 `policy_goods_detail` 限定该企业、获批轮次、平台和 ERP 商品 ID，再按冻结的品牌、系列、型号和政策名读取通用行，按同一分类及完整商品名读取指定行和排除行。后来新增的同配置商品须有自己的获批记录。同一分类在同一时段覆盖多个补贴标准时，系统按冻结商品全名分行写入各自条款。[实际商品匹配示例（第 6.2 节）](finance_policy_init.sql)
+
+同一张申请只覆盖一个品牌下的一个系列，可以包含多个型号。即使政策名和完整商品名相同，不同型号的条款也分别写入。跨单查询时同样按品牌、系列、型号匹配。若同一单号和平台内这五项名称都相同，而两个商品 ID 在同一秒的采用结果或财务条款不同，ERP 会提示同名冲突并回滚此次办理。待审申请中写错的名称可在目录中修正后重新提交，确需沿用相同名称但条款不同的商品可以分单申报。
+
+### 公司库政策明细单向同步
+
+ERP 在本地 MySQL 提交政策和财经明细。启用上传后，后台从 ERP 的 `policy_subsidy_detail` 读取本企业的明细，写入阿里云公司库的 `ods_erp_differential_policy_subsidy_detail`。计算服务用只读账号查询这张接收表。表中保存每张政策实际采用的全部时段和 23 个业务字段，逐次改期、修订和审批记录在 ERP 查询。
+
+**配置接收库。** 在 Navicat 选中公司 MySQL 8.0.16+ 的 `ods` 库，首次建表执行[阿里云接收表建表 SQL](create_ods_erp_differential_policy_subsidy_detail.sql)。若正式表已存在，使用 `SHOW CREATE TABLE ods.ods_erp_differential_policy_subsidy_detail` 对照该脚本核对 23 列、精度、索引和约束。ERP 服务器须能访问公司 MySQL 写入地址，使用可信证书校验接收端身份。
+
+上传器先核对连接选中 `ods`，随后使用固定的 `ods.ods_erp_differential_policy_subsidy_detail` 执行明细查询、替换和回读。给 ERP 使用独立上传账号，仅对该表授予 `SELECT`、`INSERT`、`DELETE`。在 Navicat 用上传账号执行 `SHOW GRANTS FOR CURRENT_USER()` 核对授权范围，并检查已分配角色的权限。为本 ERP 分配独立的接收表或独占的政策编号范围。
+
+在服务器的 `backend/.env.local.properties` 或部署环境中填写以下配置。保持 `DB_URL`、`DB_USERNAME`、`DB_PASSWORD` 指向原 ERP 库。凭证使用公司接收库的 MySQL 账号。[配置样例](../../backend/.env.example)
+
+| 配置 | 填写内容 |
 | --- | --- |
-| `id` | 本地投递记录的自增主键。 |
-| `event_key` | 触发投递的业务事件。审核类示例为 `SUBMITTED`，平台交接以 `PL/` 开头。 |
-| `notice_key` | 独立提醒上等于 `event_key`，与 `tenant_key` 组合对登记去重。按审核轮次登记的行此列为 NULL。 |
-| `receipt_id` | 确认送达时保存的飞书回执。群消息通常为 `om_…`，个人待办为任务 GUID。 |
+| `POLICY_FINANCE_SYNC_DB_URL` | 指向 `ods` 库的 JDBC 地址，含主机和端口，示例格式见配置样例。 |
+| `POLICY_FINANCE_SYNC_DB_USERNAME`、`POLICY_FINANCE_SYNC_DB_PASSWORD` | 接收库账号、密码。 |
+| `POLICY_FINANCE_SYNC_ENABLED` | 默认 `false`。接收范围和权限核对完成后设为 `true` 并重启后端。 |
+| `POLICY_FINANCE_SYNC_POLL_MS` | 后台检查已提交变更的间隔，默认 3000 毫秒。实际到达时间还包括排队、网络和写入耗时。 |
+| `POLICY_FINANCE_SYNC_RECONCILE_CRON` | 额外的全量对账时间，默认北京时间每天 03:15。对账按单号分页，只重写有差异的单号。 |
 
-在 Navicat 中按企业和业务事件定位投递，再对照 `delivery_status`、`delivered_at`、`receipt_id` 与飞书回执。常见的核对方式有三种。
+**同步范围和恢复。** 首次启用、后端重启时，任务分页读取本企业已有的获批单号，包含整轮撤销后财经明细为零行的单号。任务逐单对比两边完整明细，只替换有差异的单号。平时由本地事务提交后的通知带出本次实际重写的全部单号。运营独立缩期或延期、随单终审通过的改期、采购终审、已批条款修订、终止和撤销都会触发上传。被替换或恢复的关联旧单也在同一批上传。多次提交发生在同一轮上传前时，接收库直接追到最近的已提交结果。
 
-- 平台交接按 `event_key` 前缀查找。例如零售快手以 `PL/RETAIL/KUAISHOU/` 开头，分工的变动保存在 `payload_json`。
-- 终审通过的群公告按 `policy_id`、`version`、`event_key = 'PURCHASE_DECIDED'` 及 `action_type = 'GROUP_MESSAGE'` 查找。表单来自该轮 `policy_audit_log.snapshot_data`，叠加名单来自同轮 `policy_review_round.route_json`。29 表方案要求终审批准时将该轮平台当时的有效成员与原提交人按本地用户 ID 去重，冻结在公告的 `payload_json`，重试复用同一名单。采购提醒关联采购指派 ID。
-- 原申请人的临期提醒按 `P/{policyId}/EXPIRY_REMINDER/{reminderDate}` 查找，日期为北京时间的提醒日。`policy_id`、`version` 在这类独立提醒的投递行上均为 NULL，按企业和 `notice_key` 去重。`payload_json.kind` 为 `EXPIRY_REMINDER`，管理员页面显示实际私发动作 `SEND_CARD`。[时间与收件规则](../architecture/policy-workflow-phase-f.md#原申请人的临期私聊)
+后台取得接收库的会话锁后读取本地的一致性快照。写入后回读各单全部 23 列，核对行数、金额、时间和空值，同批所有差异在一个接收库事务内提交。撤销后剩零行的单号会清除旧行。连接中断、写入失败或回读有差异时保留本地业务结果，待下次轮询重试。重启和每日定时对账还会补齐已有获批单在两端的差异，包括遗漏通知的变更。[MySQL 会话锁](https://dev.mysql.com/doc/refman/8.0/en/locking-functions.html)
 
-## 5. 验证范围
+日志中的“政策明细上传完成”和“政策明细上传待重试”分别记录成功批次和待补传申请 ID。`PS001` 表示另一实例占用上传锁，`PS002` 表示误连原库，`PS003` 或 `PS004` 表示需核对接收表、实例身份或会话锁。`PS005` 表示接收端写入行数或回读值与本地不同，应核对接收表的类型、精度和触发器。`PS006` 表示连接选中了其他库，该次上传在写入前被拒绝。
 
-本次交付为 29 表完整 DDL。目标 MySQL 的执行结果由用户在 Navicat 核对。下列场景供建库和后续应用适配验收使用。
+**目标库验收。** 在隔离的验收库，由负责人用 Navicat 在两端按同一政策编号核对以下结果。
 
-- **授权与平台。** 同渠道平台可有多个 MEMBER，仅允许一条 SUBMITTER。跨企业用户角色关联、同一人重复加入同一团队均应被约束拒绝。登记平台后，分别核对成员查看最新正式轮次、共同成员无法提交及指定提交人可提交。
-- **单系列与预设指派。** 为同企业品牌配置一名采购，并预设需要的初审负责人。本轮正式明细写入其他系列商品、同轮同组增加第二名有效审核人时，数据库应拒绝。预设缺人时，提交失败并保留可编辑表单。
+1. 首次同步已有获批明细，比对三种适用范围、开始和截止的北京时间秒、金额小数、零值及空值。
+2. 运营对原单先缩期再延期，核对相应时段的截止秒。再提交一次随单改期，采购签署前接收端沿用原条款，签署后发起单和原单一起生效。
+3. 修订补贴上限、终止或撤销已批政策。核对撤销单的旧明细清除、可以恢复的原单明细重现。重复提交和版本冲突均不产生重复行。
+4. 测试环境暂时断开接收库连接，办理一次改期并重启 ERP。恢复连接后，两边该单 23 列一致，其他来源的单号保持各自数据。以源库提交到接收库可查的时间差记录此次环境的延迟。
 
-- **提交与审核。** 在联调环境并发提交同一草稿或办理同一待审节点，核对只有一个新增轮次或一个有效决定。对照该轮快照、商品明细、冻结的指派及投递记录。可用决定行的 `member_id` 核对实际签署人。
-- **商品引用。** 并发提交政策与编辑规格或删除同一商品。若提交先成功，后续目录操作应保护实际引用。若目录先变更，提交须重新校验选品。
-- **改期与投递。** 对照原单的最新截止、流水及发起轮次，检查对应群消息和原申请人的两次临期私聊。每个已送达事件应有对应回执，并发领取不得让两名执行者同时取得同一条有效租约。查询计划按实际数据量和筛选条件核对。[试点与恢复记录](../architecture/policy-workflow-phase-f.md)
+## 边界条件与冲突处理
+
+- **选错单还是看错轮次？** 界面单号 `ZC-000005` 对应 `policy_apply.id = 5`。`policy_no` 保存内部建单标识。先按本企业的申请 ID 定位原单，再取 `policy_audit_log(policy_id, version)`。展开 `snapshot_data.consent.decisions[]` 看 `scope`、`from`、`through`、`eligiblePolicyIds`、`selectedPolicyIds`。该轮实际商品查 `policy_goods_detail`，原申请人申报的补贴和数量查快照 `form.goodsForm.cards[]`。
+- **为什么今天的截止和原单不同？** 原截止查获批快照的 `form.endTime`，当前截止查 `policy_apply.end_time`。合并两张流水，按原单 `policy_id, after_record_version` 顺序核对，前条 `actual_end` 应等于后条 `previous_end`。随单待批的拟调整位于发起轮次 `consent.endAdjustments`，终审通过后才在对应表产生生效流水。
+- **如何核对整轮撤销的追溯起点？** 用撤销记录的 `audit_log_id` 找到本轮获批快照。即使终审晚于申报开始，`effective_at` 也取快照的 `form.startTime`，`actual_end` 为它的前一秒，`changed_at` 记录实际办理撤销的时间。
+- **公告是否真的送达？** 终审公告按申请、轮次、`PURCHASE_DECIDED` 和 `GROUP_MESSAGE` 定位。补提私聊按 `P/{policyId}/LATE_SUBMISSION/{version}`，临期私聊按 `P/{policyId}/EXPIRY_REMINDER/{reminderDate}` 找登记，核对 `delivery_status`、`delivered_at`、`receipt_id`。重试复用同一投递编号。管理员工作台不提供回执菜单。
+- **权限与删除。** 含 `is_deleted` 的表正常业务只查 `0`；登录读取停用账号并拒绝。政策子表经主表与本轮授权。共用商品目录、导入清洗及商品明细均不另加租户列。删除标准商品前核对来源关联和政策明细引用。
+- **改表或执行失败。** 每次调整结构按[项目指令](../../AGENTS.md)重新确认，同步两份基线和本字典。MySQL DDL 会隐式提交。遇错先核对首个错误与已建表，再确定恢复步骤；已有数据的库不得套用空库脚本重建。
+
+### 在目标 MySQL 验证约束
+
+由用户在 Navicat 的隔离测试库执行。每项先写入合法记录，再单独尝试下列冲突写入，核对报错的约束名及原记录。完成后回滚本次测试数据事务。
+
+| 场景 | 冲突写入 | 预期结果 |
+| --- | --- | --- |
+| 同一平台两个提交人 | 在相同 `(tenant_key, perspective, platform_code)` 下，为两个不同的有效用户分别写入 `member_kind=SUBMITTER`。 | 第二条触发 `uk_assignment_submitter`，首位提交人保留。 |
+| 同一平台两人同时替班 | 在隔离库同一事务中先为一个平台写入一条合法的待结束替班记录，再为另一位候选写入第二条待结束记录。 | 第二条触发 `uk_delegation_open`。具有不同主键的多条已结束记录可并存。 |
+| 替班使用错误人员或时段 | 分别尝试把另一企业的账号设为备班、让主办同时作备班、把截止填为开始秒、手工结束时漏写办理人。 | 依次触发同企业外键、人员及时段检查、结束状态检查。原分工和历史均可回查。 |
+| 同轮两个有效终审人 | 同一 `(policy_id, version)` 已有一名 `group_code=PURCHASE`、`member_status=ACTIVE` 的采购，再为另一名合格采购写入相同节点和状态。 | 第二条触发 `uk_review_member_active_slot`，该轮仍只有一名有效终审人。 |
+| 商品来自另一系列 | 轮次冻结系列 A，并已选该平台。先写入系列 A 的合法明细，再向该轮同一平台写入同品牌系列 B 的商品，商品、机型、RAM 和 ROM 均与 B 的目录记录相符。 | 第二条触发 `fk_policy_goods_round`，该轮只保留系列 A 的明细。 |
+| 两种记录写入对应的表 | 取两个已通过轮次。在 `policy_time_change` 尝试写一条时点、来源都合法的 `CANCEL` 或 `TERMINATE`，在 `policy_execution_closure` 尝试写合法的 `EXTEND` 或 `SHORTEN`。 | 分别触发 `ck_time_change_direction`、`ck_closure_direction`。 |
+| 已执行轮次的撤销来源 | 对自然到期的已批轮次写入独立 `CANCEL`，将 `effective_at` 设为本轮实际起点、`actual_end` 和 `requested_end` 设为起点前一秒、`changed_at` 设为原截止之后。在另一未关闭轮次用相同时点尝试写入带随单来源的 `CANCEL`。 | 独立撤销可保存追溯起点和实际办理时间。随单的这次写入触发 `ck_closure_direction`。 |
+| 随单缩期在拟截止当秒或其后终审 | 取两张已起效的原单，改前截止为当天 18:00:20，拟缩到 18:00:10，分别在 18:00:10 和 18:00:15 批准。 | 两笔 `TERMINATE` 的 `requested_end` 和 `actual_end` 都为 18:00:10，`effective_at` 均为 18:00:11，`changed_at` 分别记录两次终审时刻。查询 18:00:10 仍可采用原单，18:00:11 起重新计算可用政策。 |
+| 拒绝按办理秒改写执行时段 | 在隔离测试事务中，将上述晚批记录的 `actual_end` 改为 18:00:14，并将 `effective_at` 改为 18:00:15。另在未关闭轮次尝试使用独立请求键办理 `TERMINATE`，或将随单 `TERMINATE` 的 `changed_at` 设为改前截止的下一秒。 | 各次写入均触发 `ck_closure_direction`。原关闭记录可按原单和轮次查回。 |
+| 随单延期跨过改前截止 | 原截止为 18:00:20，拟延到 19:00:00，采购在 18:05:00 终审通过。 | `policy_time_change` 的 `effective_at` 为 18:00:21，`changed_at` 为 18:05:00，`actual_end` 为 19:00:00。获批后查询 18:00:21 的补贴，按新增时段的确认结果执行。 |
+| 同一原单同轮两次关闭 | 同一 `policy_id, policy_version` 先写合法关闭记录，再换独立请求键和办理后版本写入第二条关闭。 | 第二笔触发 `uk_closure_round`，第一笔的原因、办理人、时点和凭据保留。 |
+| 财经明细重复或条款混用 | 在隔离测试事务中复制一条财经明细。先保留全部字段，再分别只改品牌、系列、型号重试。另逐项尝试把三项名称之一填纯空白、将比例行上限填负值、给固定行或通用排除行填上限、给百亿行填核销类型、给配置通用行填申报数量。 | 完全重复触发 `uq_policy_scope`，不同品牌、系列或型号分别成行。纯空白触发 `ck_policy_subsidy_detail_dimensions`。补贴上限、核销和数量按各自约束拒绝。 |
+
+在有测试数据的验收库，两名具有相应权限的办理人可用同一 `recordVersion` 并发提交普通改期和撤销。预期只有一笔办理成功，另一笔返回 409，原单版本只增加一次。将下例的 6 和 1 换为实际原单 ID 和获批轮次，核对执行计划使用唯一索引 `uk_closure_round`，至多命中一笔关闭记录。
+
+```sql
+EXPLAIN SELECT direction, actual_end, effective_at, changed_at
+FROM policy_execution_closure WHERE policy_id=6 AND policy_version=1;
+```
+
+核对随单缩期并发时，先在终审页取得确认，再由另一名有权办理的人改动同一原单的截止。持旧确认提交终审应返回 409。核对发起轮次仍待审、原单版本只包含已成功的办理，且本次终审没有新增关闭记录。
+
+若某时段原先只选中后来被撤销的单，再核对该单原填或续期截止的下一秒，预览、按秒补贴和时间轴应同时恢复其余符合条件的政策。用相同企业、渠道、办理时点和原单 ID 对 `PolicyReviewMapper.selectedPolicyEnds` 做 `EXPLAIN`。预期 `policy_apply` 可按主键定位，`policy_audit_log` 可按 `uk_policy_audit_round` 关联，普通延期可按 `idx_time_change_policy` 约束原单与办理时间。该查询每批最多核对 500 个原单。

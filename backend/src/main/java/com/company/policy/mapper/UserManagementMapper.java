@@ -13,8 +13,6 @@ public interface UserManagementMapper {
             """
         FROM user_info u WHERE u.tenant_key=#{tenantKey} AND u.is_deleted IN(0,1)
         <if test="q.roleCode!=null">AND EXISTS (SELECT 1 FROM sys_user_role ur JOIN sys_role r ON ur.role_id=r.id AND ur.tenant_key=r.tenant_key WHERE ur.tenant_key=u.tenant_key AND ur.user_id=u.id AND r.role_code=#{q.roleCode})</if>
-        <if test="q.permission!=null">AND EXISTS (SELECT 1 FROM sys_user_role ur JOIN sys_role r ON ur.role_id=r.id AND ur.tenant_key=r.tenant_key AND r.is_enabled=1
-          WHERE ur.tenant_key=u.tenant_key AND ur.user_id=u.id AND (r.role_code='ADMIN' OR EXISTS(SELECT 1 FROM sys_role_permission p WHERE p.tenant_key=r.tenant_key AND p.role_id=r.id AND (p.permission_code=#{q.permission} OR (#{q.permission}='PLATFORM_MEMBER' AND p.permission_code IN ('policy.apply','policy.read.platform_submitted','subsidy.read.platform'))))))</if>
         <if test="q.status=='ENABLED'">AND u.is_deleted=0</if>
         <if test="q.status=='DISABLED'">AND u.is_deleted=1</if>
         <if test="q.name!=null">AND LOWER(u.name) LIKE LOWER(#{q.name}) ESCAPE '!'</if>
@@ -46,11 +44,16 @@ public interface UserManagementMapper {
     List<PolicyReviewerCandidate> reviewCandidates(
             String tenantKey, UserListQuery q, String group, long offset);
 
+    String PLATFORM_FILTERS = FILTERS + " AND " + RoleAccessMapper.CAN_JOIN_PLATFORM;
+
+    @Select("<script>SELECT COUNT(*) " + PLATFORM_FILTERS + "</script>")
+    long countPlatformCandidates(String tenantKey, UserListQuery q);
+
     @Select(
             "<script>SELECT u.id,u.name,u.department,"
                     + RoleAccessMapper.CAN_SUBMIT
                     + " AS can_submit "
-                    + FILTERS
+                    + PLATFORM_FILTERS
                     + " ORDER BY u.created_at DESC,u.id DESC LIMIT #{q.pageSize} OFFSET #{offset}</script>")
     List<PlatformTeam.Candidate> platformCandidates(String tenantKey, UserListQuery q, long offset);
 

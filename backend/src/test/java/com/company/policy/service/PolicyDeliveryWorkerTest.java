@@ -4,15 +4,21 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
+import com.company.policy.dto.PolicyDraftRequest.Withdrawal;
 import com.company.policy.mapper.PolicyReviewWorkflowMapper;
 import com.company.policy.service.PolicyFeishuSender.Delivery;
 import com.company.policy.service.PolicyFeishuSender.Failure;
 import com.company.policy.service.PolicyFeishuSender.Kind;
+import com.company.policy.vo.CurrentUserResponse;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.*;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -37,6 +43,8 @@ class PolicyDeliveryWorkerTest {
     @Autowired TransactionTemplate tx;
     @Autowired PolicyReviewWorkflowMapper workflow;
     @Autowired PolicyReviewNotifications events;
+    @Autowired PolicyApplyService policies;
+    @Autowired ObjectMapper json;
     @MockitoBean PolicyFeishuSender sender;
 
     private final List<Delivery> calls = new CopyOnWriteArrayList<>();
@@ -50,6 +58,7 @@ class PolicyDeliveryWorkerTest {
                         "policy_review_delivery",
                         "policy_review_member",
                         "policy_review_round",
+                        "policy_execution_closure",
                         "policy_time_change",
                         "policy_round_platform",
                         "policy_audit_log",
@@ -510,6 +519,79 @@ class PolicyDeliveryWorkerTest {
         assertThat(value("delivery_status", "CREATE_TASK", 4)).isEqualTo("FAILED");
         assertThat(value("delivery_status", "SEND_CARD", 4)).isEqualTo("FAILED");
         verifyNoInteractions(sender);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"CREATE_TASK,CLOSE_TASK,4", "SEND_CARD,UPDATE_CARD,2"})
+    void withdrawnUnknownInvitationClosesOnlyWithItsOriginalReceipt(
+            String action, String close, int member) throws Exception {
+        prepareLostWithdrawalReceipt(action, member);
+        due();
+        assertThat(worker.processOne()).isTrue();
+        assertThat(value("next_attempt_at", action, member)).isNotNull();
+        assertThat(value("delivery_status", close, member)).isEqualTo("PENDING");
+        assertThat(value("attempts", action, member)).isEqualTo("1");
+        assertThat(worker.processOne()).isFalse();
+
+        String receipt = "original-" + member;
+        if ("CREATE_TASK".equals(action)) {
+            jdbc.update("UPDATE policy_review_member SET task_guid=? WHERE id=?", receipt, member);
+        } else {
+            var evidence = (ObjectNode) json.readTree(value("payload_json", action, member));
+            evidence.put("lateReceipt", receipt);
+            jdbc.update(
+                    "UPDATE policy_review_delivery SET payload_json=? WHERE action_type=? AND recipient_key=?",
+                    evidence.toString(),
+                    action,
+                    member);
+        }
+        drain();
+        assertThat(value("receipt_id", action, member)).isEqualTo(receipt);
+        assertThat(value("receipt_id", close, member)).isEqualTo(receipt);
+        assertThat(calls).extracting(Delivery::action).containsExactly(action, close);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"CREATE_TASK,CLOSE_TASK,4", "SEND_CARD,UPDATE_CARD,2"})
+    void withdrawnUnconfirmedInvitationIsTraceableAfterTheOriginalWindow(
+            String action, String close, int member) throws Exception {
+        prepareLostWithdrawalReceipt(action, member);
+        var evidence = (ObjectNode) json.readTree(value("payload_json", action, member));
+        evidence.put("firstAttemptAt", "2001-01-01T00:00:00");
+        jdbc.update(
+                "UPDATE policy_review_delivery SET payload_json=?,next_attempt_at=NULL WHERE action_type=? AND recipient_key=?",
+                evidence.toString(),
+                action,
+                member);
+        assertThat(worker.processOne()).isTrue();
+        assertThat(value("delivery_status", action, member)).isEqualTo("UNKNOWN");
+        assertThat(value("next_attempt_at", action, member)).isNull();
+        assertThat(value("last_error", action, member))
+                .contains("人工核对", calls.get(0).idempotencyKey());
+        assertThat(value("delivery_status", close, member)).isEqualTo("PENDING");
+        assertThat(worker.processOne()).isFalse();
+        assertThat(calls).extracting(Delivery::action).containsExactly(action);
+    }
+
+    private void prepareLostWithdrawalReceipt(String action, int member) {
+        if ("CREATE_TASK".equals(action))
+            jdbc.update("UPDATE policy_review_round SET stage='PURCHASE_REVIEW'");
+        add("SUBMITTED", action, member);
+        doAnswer(
+                        call -> {
+                            Delivery item = call.getArgument(0);
+                            calls.add(item);
+                            if (item.priorReceipt() != null) return item.priorReceipt();
+                            guard.prepare(item, item.openId(), "original-request-fingerprint");
+                            throw new Failure(Kind.UNKNOWN, "飞书已创建，原调用未收到回执。");
+                        })
+                .when(sender)
+                .send(any());
+        assertThat(worker.processOne()).isTrue();
+        assertThat(value("delivery_status", action, member)).isEqualTo("UNKNOWN");
+        var owner =
+                new CurrentUserResponse("1", "open-1", "company", "用户", List.of(), List.of(), null);
+        policies.withdraw(owner, 11, new Withdrawal(2, 1, null));
     }
 
     private void registerSubmitted() {

@@ -11,8 +11,6 @@ import com.company.policy.dto.PolicyDraftRequest.Target;
 import java.math.BigDecimal;
 import java.net.URI;
 import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
-import java.time.format.ResolverStyle;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -23,9 +21,6 @@ import java.util.regex.Pattern;
 import org.springframework.http.HttpStatus;
 
 public final class PolicyFormValidation {
-    public static final DateTimeFormatter TIME =
-            DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss'+08:00'")
-                    .withResolverStyle(ResolverStyle.STRICT);
     private static final Pattern MEMORY = Pattern.compile("[1-9][0-9]{0,7}GB");
     private static final Pattern DECIMAL = Pattern.compile("[0-9]+(?:\\.[0-9]{1,2})?");
     private static final Pattern KEY = Pattern.compile("[A-Za-z0-9_-]{1,64}");
@@ -40,6 +35,7 @@ public final class PolicyFormValidation {
                     "ZHAOSHANG",
                     "DEWU",
                     "UNICOM",
+                    "YUN_UNICOM",
                     "GOV_ENTERPRISE");
     public static final Set<String> BILLION = Set.of("PDD", "TAOBAO", "UNICOM");
     public static final Set<String> VERIFY_TYPES = Set.of("SALES", "ACTIVATION");
@@ -75,7 +71,7 @@ public final class PolicyFormValidation {
                     SCENES.containsAll(selected)
                             && new HashSet<>(selected).size() == selected.size(),
                     "请选择有效且不重复的涉及场景。");
-            if (!selected.isEmpty()) {
+            if (form.sceneTypes() != null) {
                 scenes = PolicyScenes.CODES.stream().filter(selected::contains).toList();
             }
             require(
@@ -84,11 +80,13 @@ public final class PolicyFormValidation {
                                     && scenes != null
                                     && form.estimated() != null),
                     "请填写零售核销类型、场景和预估状态。");
+            require(!submitting || form.contentScene() != null, "请选择是否为内容场。");
         } else {
             require(
                     form.verifyType() == null
                             && form.sceneTypes() == null
-                            && form.estimated() == null,
+                            && form.estimated() == null
+                            && form.contentScene() == null,
                     "百亿渠道的零售字段须留空。");
         }
         var start = time(form.startTime());
@@ -150,6 +148,7 @@ public final class PolicyFormValidation {
                 form.verifyType(),
                 scenes,
                 form.estimated(),
+                form.contentScene(),
                 form.startTime(),
                 form.endTime(),
                 text(form.specialRemark()),
@@ -181,7 +180,7 @@ public final class PolicyFormValidation {
         assignments.forEach(assignment -> usedPlans.add(assignment.planKey()));
         for (SubsidyPlan plan : entries(card.subsidyPlans())) {
             key(plan.key(), planKeys, "补贴方案标识无效或重复。");
-            validatePlan(plan, submitting && usedPlans.contains(plan.key()));
+            validatePlan(plan, submitting, usedPlans.contains(plan.key()));
         }
         var assigned = new HashSet<String>();
         for (PlatformAssignment assignment : assignments) {
@@ -207,16 +206,19 @@ public final class PolicyFormValidation {
         require(!submitting || !assigned.isEmpty(), "请为每张商品卡片选择适用平台。");
     }
 
-    private static void validatePlan(SubsidyPlan plan, boolean required) {
+    static void validatePlan(SubsidyPlan plan, boolean submitting, boolean assigned) {
+        boolean required = submitting && assigned;
         if ("FIXED".equals(plan.subsidyMode())) {
-            require(plan.ratio() == null && plan.priceBase() == null, "固定补贴方案的比例和计算基数须留空。");
-            decimal(plan.fixedAmount(), 10, required, "固定补贴金额");
-            decimal(plan.maxSubsidyAmount(), 10, false, "补贴上限");
-        } else if ("RATIO".equals(plan.subsidyMode())) {
             require(
-                    plan.fixedAmount() == null && plan.maxSubsidyAmount() == null,
-                    "比例补贴方案的固定金额和上限须留空。");
+                    plan.ratio() == null
+                            && plan.maxSubsidyAmount() == null
+                            && plan.priceBase() == null,
+                    "固定补贴方案仅填写固定金额，比例、计算基数和每台补贴上限须留空。");
+            decimal(plan.fixedAmount(), 10, required, "固定补贴金额");
+        } else if ("RATIO".equals(plan.subsidyMode())) {
+            require(plan.fixedAmount() == null, "比例补贴方案的固定金额须留空。");
             decimal(plan.ratio(), 5, required, "补贴比例");
+            decimal(plan.maxSubsidyAmount(), 10, submitting, "每台补贴上限");
             require(
                     oneOf(plan.priceBase(), BASES) && (!required || plan.priceBase() != null),
                     "请选择有效的补贴计算基数。");
@@ -241,7 +243,7 @@ public final class PolicyFormValidation {
             return null;
         }
         try {
-            var result = LocalDateTime.parse(value, TIME);
+            var result = LocalDateTime.parse(value, PolicyTimes.FORMAT);
             require(result.getYear() >= 1000 && result.getYear() <= 9999, "政策时间超出可保存的范围。");
             return result;
         } catch (java.time.format.DateTimeParseException error) {
@@ -266,7 +268,7 @@ public final class PolicyFormValidation {
 
     /** 审核意见统一清理首尾的 Unicode 空白，保留正文换行。 */
     public static String trimReviewText(String value) {
-        return value == null ? "" : value.replaceAll("(?U)^\\s+|\\s+$", "");
+        return value == null ? "" : value.replaceAll("(?U)^[\\s\\uFEFF]+|[\\s\\uFEFF]+$", "");
     }
 
     private static String text(String value) {

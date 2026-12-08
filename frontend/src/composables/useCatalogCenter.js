@@ -27,7 +27,7 @@ function configKey(ram, rom) {
   return ram.slice(0, -2) + '+' + rom.slice(0, -2)
 }
 
-function toProduct(row) {
+export function toProduct(row) {
   const [date, time] = row.updatedAt.split(' ')
   return {
     id: row.id,
@@ -45,7 +45,6 @@ function toProduct(row) {
     config: configKey(row.ram, row.rom),
     colorId: row.colorId,
     color: row.colorName,
-    version: row.edition,
     status: statusCodes[row.status] ?? '',
     editVersion: row.editVersion,
     date,
@@ -104,7 +103,7 @@ export function useCatalogCenter() {
       const models = (modelsBySeries.value.get(row.seriesId) ?? [])
         .map((model) => ({
           id: model.spuId,
-          name: model.modelName + (model.edition ? `（${model.edition}）` : ''),
+          name: model.modelName,
           count: activeOnly.value ? model.active : model.total,
         }))
         .filter((model) => (path + ' ' + model.name).toLowerCase().includes(query))

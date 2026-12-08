@@ -39,7 +39,7 @@ final class PolicyCardConfigurationGroups {
             String cardType,
             String mode,
             BigDecimal fixed,
-            BigDecimal cap,
+            BigDecimal amountCap,
             BigDecimal ratio,
             String base,
             Integer quantity) {
@@ -67,15 +67,17 @@ final class PolicyCardConfigurationGroups {
         }
     }
 
-    private record RetailGroup(
+    private record ConfigurationGroup(
+            String perspective,
             String platform,
             Configuration configuration,
             int total,
             List<Adopted> after,
             List<Round> before,
             List<Round> candidates) {
-        RetailGroup(PolicyExecutionChange change, Coverage coverage) {
+        ConfigurationGroup(PolicyExecutionChange change, Coverage coverage) {
             this(
+                    change.perspective(),
                     change.scope().platformCode(),
                     coverage.configuration(),
                     coverage.total(),
@@ -89,23 +91,26 @@ final class PolicyCardConfigurationGroups {
 
     static List<Group> group(List<PolicyExecutionChange> segments) {
         var result = new ArrayList<Group>();
-        var retail = new LinkedHashMap<RetailGroup, List<PolicyExecutionChange>>();
+        var byConfiguration = new LinkedHashMap<ConfigurationGroup, List<PolicyExecutionChange>>();
         for (var change : segments) {
             var coverage = coverage(change);
             if (coverage == null) {
                 result.add(new Group(change, false));
             } else if (coverage.goods().size() == coverage.total()) {
-                // 百亿的采用单在当前配置范围内携带完整商品列表。单商品整组也能直接核实。
+                // 本段包含冻结的全部成员，单件配置也可在此直接核实。
                 result.add(new Group(change, true));
             } else if (change.scope().goodsId() != null) {
-                retail.computeIfAbsent(
-                                new RetailGroup(change, coverage), ignored -> new ArrayList<>())
+                byConfiguration
+                        .computeIfAbsent(
+                                new ConfigurationGroup(change, coverage),
+                                ignored -> new ArrayList<>())
                         .add(change);
             } else {
                 result.add(new Group(change, false));
             }
         }
-        retail.forEach((key, members) -> addRetail(result, members, key.total()));
+        byConfiguration.forEach(
+                (key, members) -> addConfigurationPeriods(result, members, key.total()));
         result.sort(
                 Comparator.comparing(Group::from)
                         .thenComparing(Group::wholeConfiguration, Comparator.reverseOrder()));
@@ -115,6 +120,7 @@ final class PolicyCardConfigurationGroups {
     // 至少一张普通卡须有冻结的整组件数，各单在本段实际覆盖的商品也须逐项相同。
     private static Coverage coverage(PolicyExecutionChange change) {
         Integer total = null;
+        boolean hasSpecifiedSelection = false;
         Configuration configuration = null;
         Set<String> goods = null;
         for (var policy : change.after()) {
@@ -126,6 +132,7 @@ final class PolicyCardConfigurationGroups {
                         || row.products().isEmpty()
                         || (first != null && !first.equals(terms))) return null;
                 first = terms;
+                if ("SPECIFIED".equals(row.cardType())) hasSpecifiedSelection = true;
                 var count = row.wholeConfigurationGoodsCount();
                 if ("COMMON".equals(row.cardType()) && count != null) {
                     if (count < 1 || (total != null && !total.equals(count))) return null;
@@ -146,6 +153,8 @@ final class PolicyCardConfigurationGroups {
             goods = selected;
         }
         if (total == null || goods.size() > total) return null;
+        // 普通卡的整组恰好只有一件时，指定申报仍须让审核人看到该件商品的颜色。
+        if (total == 1 && hasSpecifiedSelection) return null;
         var scope = change.scope();
         if (scope.goodsId() != null) {
             if (!goods.equals(Set.of(scope.goodsId().toString()))) return null;
@@ -156,7 +165,7 @@ final class PolicyCardConfigurationGroups {
         return new Coverage(configuration, total, goods);
     }
 
-    private static void addRetail(
+    private static void addConfigurationPeriods(
             List<Group> result, List<PolicyExecutionChange> members, int total) {
         // 同商品同条件在冻结依据里是互不重叠的闭区间；件数按商品 ID 计算。
         if (members.stream().map(c -> c.scope().goodsId()).distinct().count() != total) {

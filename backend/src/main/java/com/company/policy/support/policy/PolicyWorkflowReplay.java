@@ -123,9 +123,7 @@ final class PolicyWorkflowReplay {
         var latest = choices.floorEntry(at);
         if (latest == null) return null;
         var decision = latest.getValue();
-        return decision.through().compareTo(PolicyApplicabilityEvaluator.time(at)) >= 0
-                ? decision
-                : null;
+        return decision.through().compareTo(PolicyTimes.formatTime(at)) >= 0 ? decision : null;
     }
 
     private static void compareAt(
@@ -192,9 +190,6 @@ final class PolicyWorkflowReplay {
                                                                     .limit(2)
                                                                     .count()
                                                             > 1)) throw uncertain();
-        } else if (selected.size() != decision.eligiblePolicyIds().size()
-                && !(decision.action() == Action.STACK_OR_CHOOSE && selected.size() == 1)) {
-            throw uncertain();
         }
         try {
             return new Window(

@@ -5,14 +5,9 @@ import { policyTime } from '../utils/policy-adapter'
 import { useLatestQuery } from './useLatestQuery'
 
 const emptyFilters = () => ({
-  perspective: '',
-  platformCode: '',
-  verifyType: '',
-  sceneType: '',
-  reviewStage: '',
-  applicant: '',
-  submittedDates: null,
   keyword: '',
+  platformCode: '',
+  submittedDates: null,
 })
 
 export function useAdminPolicies() {
@@ -31,7 +26,7 @@ export function useAdminPolicies() {
       label: '全部政策',
       count: Object.values(counts.value).reduce((sum, n) => sum + n, 0),
     },
-    ...['PENDING', 'APPROVED', 'REJECTED'].map((value) => ({
+    ...['PENDING', 'APPROVED', 'REJECTED', 'WITHDRAWN'].map((value) => ({
       value,
       label: POLICY_STATUS_LABELS[value],
       count: counts.value[value] ?? 0,
@@ -77,14 +72,13 @@ export function useAdminPolicies() {
   })
 
   function search() {
-    const { submittedDates, keyword, applicant, ...fields } = filters.value
+    const { keyword, platformCode, submittedDates } = filters.value
     page.value = 1
     applied.value = {
-      ...fields,
+      keyword: keyword.trim(),
+      platformCode,
       submittedFrom: submittedDates?.[0],
       submittedTo: submittedDates?.[1],
-      applicant: applicant.trim(),
-      keyword: keyword.trim(),
     }
   }
 

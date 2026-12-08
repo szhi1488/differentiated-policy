@@ -269,15 +269,38 @@ public class AttachmentServiceImpl implements AttachmentService {
     @Transactional(readOnly = true)
     public Download downloadTimeChange(
             long policyId, int version, long changeId, String fileId, CurrentUserResponse session) {
+        return executionEvidence(policyId, version, changeId, fileId, session, false);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Download downloadExecutionClosure(
+            long policyId,
+            int version,
+            long closureId,
+            String fileId,
+            CurrentUserResponse session) {
+        return executionEvidence(policyId, version, closureId, fileId, session, true);
+    }
+
+    private Download executionEvidence(
+            long policyId,
+            int version,
+            long recordId,
+            String fileId,
+            CurrentUserResponse session,
+            boolean closure) {
         var user = access.requireActive(session);
+        var reference = fileReference(fileId);
         var membership =
                 policies.changeFile(
                         user.getTenantKey(),
                         user.getId(),
                         policyId,
                         version,
-                        changeId,
-                        fileReference(fileId));
+                        recordId,
+                        closure,
+                        reference);
         if (membership == null && access.hasPermission(user, "policy.read.platform_submitted"))
             membership =
                     policies.sharedChange(
@@ -285,8 +308,9 @@ public class AttachmentServiceImpl implements AttachmentService {
                             user.getId(),
                             policyId,
                             version,
-                            changeId,
-                            fileReference(fileId));
+                            recordId,
+                            closure,
+                            reference);
         if (membership == null) throw notFound();
         return historicalContent(fileId, user.getTenantKey(), membership);
     }

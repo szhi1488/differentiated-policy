@@ -1,4 +1,4 @@
--- 差异化政策管理系统 · MySQL 8.0.16 及以上 · 29 张空表
+-- 差异化政策管理系统 · MySQL 8.0.16 及以上 · 34 张空表
 -- 在 Navicat 中先选中目标空库，再按本文件顺序执行一次；字符编码为 UTF-8。
 -- 本文件仅设置当前连接的字符集和时区，并按外键依赖建表。角色、审核人员和平台分工在应用接入后配置。
 -- DDL 隐式提交。若出现错误，在 Navicat 核对首条报错和已建立的表后继续。
@@ -89,7 +89,7 @@ CREATE TABLE `platform_team` (
     REFERENCES `user_info` (`id`, `tenant_key`),
   CONSTRAINT `ck_platform_team_channel` CHECK (
     (`perspective` = 'RETAIL' AND `platform_code` IN
-      ('KUAISHOU','PDD','JD','DOUYIN','TMALL','TAOBAO','ZHAOSHANG','DEWU','UNICOM','GOV_ENTERPRISE'))
+      ('KUAISHOU','PDD','JD','DOUYIN','TMALL','TAOBAO','ZHAOSHANG','DEWU','UNICOM','YUN_UNICOM','GOV_ENTERPRISE'))
     OR (`perspective` = 'BILLION' AND `platform_code` IN ('PDD','TAOBAO','UNICOM')))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='渠道平台分工和并发版本';
 
@@ -98,7 +98,7 @@ CREATE TABLE `user_platform_assignment` (
   `perspective` VARCHAR(16) NOT NULL COMMENT '零售或百亿渠道',
   `platform_code` VARCHAR(32) NOT NULL COMMENT '渠道内的平台编码',
   `user_id` BIGINT NOT NULL COMMENT '平台负责成员的本地账号',
-  `member_kind` VARCHAR(16) NOT NULL COMMENT 'SUBMITTER-指定提交人，MEMBER-共同负责成员',
+  `member_kind` VARCHAR(16) NOT NULL COMMENT 'SUBMITTER-日常主办，BACKUP-备班候选，MEMBER-共同成员',
   `submitter_slot` TINYINT GENERATED ALWAYS AS (
     CASE WHEN `member_kind` = 'SUBMITTER' THEN 1 ELSE NULL END) STORED COMMENT '提交人占唯一席位，其他成员为空',
   PRIMARY KEY (`tenant_key`, `perspective`, `platform_code`, `user_id`),
@@ -109,8 +109,51 @@ CREATE TABLE `user_platform_assignment` (
     REFERENCES `platform_team` (`tenant_key`, `perspective`, `platform_code`),
   CONSTRAINT `fk_assignment_user` FOREIGN KEY (`user_id`, `tenant_key`)
     REFERENCES `user_info` (`id`, `tenant_key`),
-  CONSTRAINT `ck_assignment_member_kind` CHECK (`member_kind` IN ('SUBMITTER', 'MEMBER'))
+  CONSTRAINT `ck_assignment_kind` CHECK (`member_kind` IN ('SUBMITTER', 'BACKUP', 'MEMBER'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='渠道平台多人负责及唯一指定提交人';
+
+CREATE TABLE `platform_delegation` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '替班办理记录',
+  `tenant_key` VARCHAR(64) NOT NULL COMMENT '平台分工所属企业',
+  `perspective` VARCHAR(16) NOT NULL COMMENT '零售或百亿渠道',
+  `platform_code` VARCHAR(32) NOT NULL COMMENT '渠道内的平台',
+  `primary_user_id` BIGINT NOT NULL COMMENT '启用时的日常主办',
+  `primary_user_name` VARCHAR(64) NOT NULL COMMENT '启用时的主办姓名',
+  `backup_user_id` BIGINT NOT NULL COMMENT '实际替班运营',
+  `backup_user_name` VARCHAR(64) NOT NULL COMMENT '启用时的备班姓名',
+  `started_by` BIGINT NOT NULL COMMENT '启用替班的办理人',
+  `started_by_name` VARCHAR(64) NOT NULL COMMENT '启用时的办理人姓名',
+  `started_at` DATETIME NOT NULL COMMENT '开始秒，北京时间，含本秒',
+  `end_at` DATETIME NOT NULL COMMENT '计划截止秒，北京时间，含本秒',
+  `ended_at` DATETIME DEFAULT NULL COMMENT '实际失效时刻，自然到期取截止下一秒',
+  `end_reason` VARCHAR(32) DEFAULT NULL COMMENT 'EXPIRED-到期，MANUAL-手工结束，QUALIFICATION_CHANGED-资格变化',
+  `ended_by` BIGINT DEFAULT NULL COMMENT '结束办理人，自然到期为空',
+  `ended_by_name` VARCHAR(64) DEFAULT NULL COMMENT '操作结束时的办理人姓名',
+  `open_slot` TINYINT GENERATED ALWAYS AS (
+    CASE WHEN `ended_at` IS NULL THEN 1 ELSE NULL END) STORED COMMENT '尚未登记结束的唯一席位，实际权限另核对起止秒',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_delegation_open` (`tenant_key`, `perspective`, `platform_code`, `open_slot`),
+  KEY `idx_delegation_history` (`tenant_key`, `perspective`, `platform_code`, `id`),
+  KEY `idx_delegation_primary` (`primary_user_id`, `tenant_key`),
+  KEY `idx_delegation_backup` (`backup_user_id`, `tenant_key`),
+  KEY `idx_delegation_starter` (`started_by`, `tenant_key`),
+  KEY `idx_delegation_ender` (`ended_by`, `tenant_key`),
+  CONSTRAINT `fk_delegation_team` FOREIGN KEY (`tenant_key`, `perspective`, `platform_code`)
+    REFERENCES `platform_team` (`tenant_key`, `perspective`, `platform_code`),
+  CONSTRAINT `fk_delegation_primary` FOREIGN KEY (`primary_user_id`, `tenant_key`) REFERENCES `user_info` (`id`, `tenant_key`),
+  CONSTRAINT `fk_delegation_backup` FOREIGN KEY (`backup_user_id`, `tenant_key`) REFERENCES `user_info` (`id`, `tenant_key`),
+  CONSTRAINT `fk_delegation_starter` FOREIGN KEY (`started_by`, `tenant_key`) REFERENCES `user_info` (`id`, `tenant_key`),
+  CONSTRAINT `fk_delegation_ender` FOREIGN KEY (`ended_by`, `tenant_key`) REFERENCES `user_info` (`id`, `tenant_key`),
+  CONSTRAINT `ck_delegation_period` CHECK (`primary_user_id` <> `backup_user_id` AND `started_at` < `end_at`),
+  CONSTRAINT `ck_delegation_actor` CHECK (
+    (`ended_by` IS NULL AND `ended_by_name` IS NULL) OR (`ended_by` IS NOT NULL AND `ended_by_name` IS NOT NULL)),
+  CONSTRAINT `ck_delegation_end` CHECK (
+    (`ended_at` IS NULL AND `end_reason` IS NULL AND `ended_by` IS NULL)
+    OR (`ended_at` IS NOT NULL AND `end_reason` IS NOT NULL AND (
+      (`end_reason` = 'EXPIRED' AND `ended_by` IS NULL AND `ended_at` = DATE_ADD(`end_at`, INTERVAL 1 SECOND))
+      OR (`ended_at` BETWEEN `started_at` AND `end_at` AND (
+        (`end_reason` = 'MANUAL' AND `ended_by` IS NOT NULL) OR `end_reason` = 'QUALIFICATION_CHANGED')))))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='渠道平台的限时提报授权与结束记录';
 
 CREATE TABLE `brand` (
   `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '品牌主键',
@@ -138,17 +181,15 @@ CREATE TABLE `spu` (
   `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '标准机型主键',
   `brand_id` BIGINT NOT NULL COMMENT '所属品牌',
   `series_id` BIGINT NOT NULL COMMENT '所属系列',
-  `name` VARCHAR(100) NOT NULL COMMENT '标准机型名，含常规机型后缀如 Pro',
-  `edition` VARCHAR(64) NOT NULL DEFAULT '' COMMENT '另行确认的版本标识，空字符串表示无独立版本',
+  `name` VARCHAR(100) NOT NULL COMMENT '完整机型名，如一加Ace5 至尊版',
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间，北京时间',
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_spu_binding` (`id`, `brand_id`, `series_id`),
-  UNIQUE KEY `uk_spu_identity` (`brand_id`, `name`, `edition`),
+  UNIQUE KEY `uk_spu_identity` (`brand_id`, `name`),
   KEY `idx_spu_series` (`series_id`, `brand_id`),
   CONSTRAINT `fk_spu_series` FOREIGN KEY (`series_id`, `brand_id`) REFERENCES `series` (`id`, `brand_id`),
-  CONSTRAINT `ck_spu_name` CHECK (CHAR_LENGTH(TRIM(`name`)) > 0),
-  CONSTRAINT `ck_spu_edition` CHECK (CHAR_LENGTH(`edition`) = CHAR_LENGTH(TRIM(`edition`)))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='标准机型及独立版本';
+  CONSTRAINT `ck_spu_name` CHECK (CHAR_LENGTH(TRIM(`name`)) > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='标准机型';
 
 CREATE TABLE `color_dict` (
   `id` INT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '颜色主键',
@@ -164,7 +205,7 @@ CREATE TABLE `goods` (
   `product_no` VARCHAR(128) DEFAULT NULL COMMENT '货品编号，对应来源 goodsNo，可重复',
   `brand_id` BIGINT NOT NULL COMMENT '与机型一致的品牌',
   `series_id` BIGINT NOT NULL COMMENT '与机型一致的系列',
-  `spu_id` BIGINT NOT NULL COMMENT '所属机型及版本',
+  `spu_id` BIGINT NOT NULL COMMENT '所属完整机型',
   `goods_name` VARCHAR(512) NOT NULL COMMENT '商品名称，清洗或审核通过时取来源 goodsName 原文',
   `policy_name` VARCHAR(1024) DEFAULT NULL COMMENT '政策名',
   `ram` VARCHAR(20) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '规范运行内存，如16GB',
@@ -191,7 +232,7 @@ CREATE TABLE `goods` (
     AND REGEXP_LIKE(`rom`, '^[1-9][0-9]{0,7}GB$', 'c') AND RIGHT(`rom`, 2) = 'GB'
   ),
   CONSTRAINT `ck_goods_status` CHECK (`status` IN (1, 2, 3, 4))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='具体机型版本、配置及颜色的标准商品';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='按完整机型、配置和颜色归类的标准商品';
 
 CREATE TABLE `goods_sync_job` (
   `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '同步任务主键，一个任务只导入一个品牌',
@@ -239,6 +280,20 @@ CREATE TABLE `goods_sync_job` (
   CONSTRAINT `ck_job_page` CHECK (`page_size` BETWEEN 1 AND 50),
   CONSTRAINT `ck_job_blockup` CHECK (`include_blockup` IN (0, 1))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='单品牌原始导入任务及最新断点';
+
+CREATE TABLE `goods_sync_stage_item` (
+  `job_id` BIGINT NOT NULL COMMENT '本次导入任务',
+  `page_no` INT UNSIGNED NOT NULL COMMENT '任务内从 1 开始的分页序号',
+  `row_no` TINYINT UNSIGNED NOT NULL COMMENT '本页内从 0 开始的行号',
+  `sku_id` VARCHAR(19) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '吉客云 SKU ID，供本批跨页及跨阶段去重',
+  `payload` JSON NOT NULL COMMENT '本次读取的白名单商品字段，SKU ID 单列保存',
+  PRIMARY KEY (`job_id`, `page_no`, `row_no`),
+  KEY `idx_sync_stage_sku` (`job_id`, `sku_id`),
+  CONSTRAINT `fk_sync_stage_job` FOREIGN KEY (`job_id`) REFERENCES `goods_sync_job` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT,
+  CONSTRAINT `ck_sync_stage_position` CHECK (`page_no` >= 1 AND `row_no` BETWEEN 0 AND 49),
+  CONSTRAINT `ck_sync_stage_sku` CHECK (REGEXP_LIKE(`sku_id`, '^[1-9][0-9]{0,18}$', 'c')),
+  CONSTRAINT `ck_sync_stage_payload` CHECK (JSON_TYPE(`payload`) = 'OBJECT')
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='未完成导入任务的分页商品暂存，成功或取消后清除';
 
 CREATE TABLE `catalog_clean_job` (
   `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '独立清洗任务主键',
@@ -398,14 +453,15 @@ CREATE TABLE `policy_apply` (
   `series_id` BIGINT DEFAULT NULL COMMENT '当前表单所选标准系列',
   `platforms` JSON DEFAULT NULL COMMENT '整单已选平台编码数组',
   `write_off_type` VARCHAR(20) DEFAULT NULL COMMENT 'SALES-销售维度，ACTIVATION-激活维度',
-  `scene_types` JSON DEFAULT NULL COMMENT '零售实际选中的国补、地补、自补编码数组，未填及百亿为 SQL NULL',
+  `scene_types` JSON DEFAULT NULL COMMENT '零售所选国补、地补、自补编码，空数组为无，未填及百亿为 SQL NULL',
   `is_estimated` TINYINT DEFAULT NULL COMMENT '0-否，1-是，百亿为 NULL',
+  `is_content_scene` TINYINT DEFAULT NULL COMMENT '是否为内容场：0-否，1-是，零售草稿可暂缺，百亿为 NULL',
   `start_time` DATETIME DEFAULT NULL COMMENT '政策开始时间，北京时间',
   `end_time` DATETIME DEFAULT NULL COMMENT '政策结束时间，北京时间',
   `remark` TEXT COMMENT '特别备注',
   `goods_form_json` JSON DEFAULT NULL COMMENT '供草稿回填的商品卡、选品、平台联动和补贴方案',
   `attachment_urls` JSON DEFAULT NULL COMMENT '附件文件 ID 和外部链接的结构化列表',
-  `status` VARCHAR(20) NOT NULL DEFAULT 'DRAFT' COMMENT 'DRAFT-草稿，PENDING-待审核，APPROVED-已通过，REJECTED-已驳回',
+  `status` VARCHAR(20) NOT NULL DEFAULT 'DRAFT' COMMENT 'DRAFT-草稿，PENDING-待审核，APPROVED-已通过，REJECTED-已驳回，WITHDRAWN-申请人已撤回',
   `current_version` INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '最近提交轮次，首次提交前为 0',
   `record_version` INT UNSIGNED NOT NULL DEFAULT 1 COMMENT '并发控制版本，每次业务写入递增',
   `is_deleted` TINYINT NOT NULL DEFAULT 0 COMMENT '0-正常，1-已删除',
@@ -428,7 +484,7 @@ CREATE TABLE `policy_apply` (
     FOREIGN KEY (`series_id`, `brand_id`) REFERENCES `series` (`id`, `brand_id`),
   CONSTRAINT `ck_apply_catalog_scope` CHECK (
     (`brand_id` IS NOT NULL AND `series_id` IS NOT NULL)
-    OR (`brand_id` IS NULL AND `series_id` IS NULL AND `status` IN ('DRAFT', 'REJECTED'))
+    OR (`brand_id` IS NULL AND `series_id` IS NULL AND `status` IN ('DRAFT', 'REJECTED', 'WITHDRAWN'))
   ),
   CONSTRAINT `ck_apply_channel` CHECK (`channel_type` IN ('RETAIL', 'BILLION')),
   CONSTRAINT `ck_apply_platforms` CHECK (`platforms` IS NULL OR JSON_TYPE(`platforms`) = 'ARRAY'),
@@ -437,10 +493,13 @@ CREATE TABLE `policy_apply` (
   CONSTRAINT `ck_apply_scene_types` CHECK (
     `scene_types` IS NULL OR (
       `channel_type` = 'RETAIL' AND JSON_TYPE(`scene_types`) = 'ARRAY'
-      AND JSON_DEPTH(`scene_types`) = 2 AND JSON_LENGTH(`scene_types`) BETWEEN 1 AND 3
+      AND JSON_DEPTH(`scene_types`) <= 2 AND JSON_LENGTH(`scene_types`) <= 3
       AND JSON_LENGTH(`scene_types`) = JSON_CONTAINS(`scene_types`, '"NATIONAL_SUB"')
         + JSON_CONTAINS(`scene_types`, '"LOCAL_SUB"') + JSON_CONTAINS(`scene_types`, '"SELF_SUB"')
     )
+  ),
+  CONSTRAINT `ck_apply_content_scene` CHECK (
+    `is_content_scene` IS NULL OR (`channel_type` = 'RETAIL' AND `is_content_scene` IN (0, 1))
   ),
   CONSTRAINT `ck_apply_retail_basics` CHECK (
     (`write_off_type` IS NULL OR `write_off_type` IN ('SALES', 'ACTIVATION'))
@@ -451,7 +510,7 @@ CREATE TABLE `policy_apply` (
     OR (`status` = 'APPROVED' AND TIMESTAMPDIFF(SECOND, `end_time`, `start_time`) <= 1)),
   CONSTRAINT `ck_apply_status_version` CHECK (
     (`status` = 'DRAFT' AND `current_version` = 0)
-    OR (`status` IN ('PENDING', 'APPROVED', 'REJECTED') AND `current_version` > 0)
+    OR (`status` IN ('PENDING', 'APPROVED', 'REJECTED', 'WITHDRAWN') AND `current_version` > 0)
   ),
   CONSTRAINT `ck_apply_deleted` CHECK (`is_deleted` IN (0, 1))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='政策申请与当前编辑内容';
@@ -465,11 +524,15 @@ CREATE TABLE `policy_audit_log` (
   `series_id` BIGINT NOT NULL COMMENT '本轮申报的唯一标准系列',
   `perspective` VARCHAR(16) NOT NULL COMMENT '本轮冻结的渠道，RETAIL-零售，BILLION-百亿',
   `snapshot_data` JSON NOT NULL COMMENT '本轮提交的完整内容快照',
-  `audit_status` VARCHAR(20) NOT NULL DEFAULT 'SUBMITTED' COMMENT 'SUBMITTED-待审，APPROVED-通过，REJECTED-驳回',
+  `audit_status` VARCHAR(20) NOT NULL DEFAULT 'SUBMITTED' COMMENT 'SUBMITTED-待审，APPROVED-通过，REJECTED-驳回，WITHDRAWN-申请人撤回',
   `auditor_id` BIGINT DEFAULT NULL COMMENT '本地审核人 ID',
   `auditor_name` VARCHAR(64) DEFAULT NULL COMMENT '审核人姓名快照',
   `audit_comment` VARCHAR(512) DEFAULT NULL COMMENT '本轮审核意见',
   `audit_time` DATETIME DEFAULT NULL COMMENT '本轮审核时间，北京时间',
+  `withdrawn_by` BIGINT DEFAULT NULL COMMENT '本轮实际撤回人',
+  `withdrawn_by_name` VARCHAR(64) DEFAULT NULL COMMENT '办理撤回时的姓名',
+  `withdrawn_at` DATETIME DEFAULT NULL COMMENT '本轮撤回时间，北京时间',
+  `withdraw_reason` VARCHAR(512) DEFAULT NULL COMMENT '申请人选填的撤回原因',
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '本轮提交时间，北京时间',
 
   PRIMARY KEY (`id`),
@@ -484,12 +547,17 @@ CREATE TABLE `policy_audit_log` (
     FOREIGN KEY (`policy_id`, `tenant_key`) REFERENCES `policy_apply` (`id`, `tenant_key`),
   CONSTRAINT `fk_policy_audit_user`
     FOREIGN KEY (`auditor_id`, `tenant_key`) REFERENCES `user_info` (`id`, `tenant_key`),
+  CONSTRAINT fk_policy_withdraw_user FOREIGN KEY (withdrawn_by,tenant_key) REFERENCES user_info(id,tenant_key),
+  CONSTRAINT ck_policy_withdraw_result CHECK (
+    (audit_status = 'WITHDRAWN' AND withdrawn_by IS NOT NULL AND withdrawn_by_name IS NOT NULL AND withdrawn_at IS NOT NULL)
+    OR (audit_status <> 'WITHDRAWN' AND withdrawn_by IS NULL AND withdrawn_by_name IS NULL AND withdrawn_at IS NULL AND withdraw_reason IS NULL)
+  ),
   CONSTRAINT `ck_policy_audit_snapshot` CHECK (`version` > 0 AND JSON_TYPE(`snapshot_data`) = 'OBJECT'),
   CONSTRAINT `fk_audit_series_brand`
     FOREIGN KEY (`series_id`, `brand_id`) REFERENCES `series` (`id`, `brand_id`),
   CONSTRAINT `ck_audit_channel` CHECK (`perspective` IN ('RETAIL', 'BILLION')),
   CONSTRAINT `ck_policy_audit_result` CHECK (
-    (`audit_status` = 'SUBMITTED' AND `auditor_id` IS NULL AND `auditor_name` IS NULL
+    (`audit_status` IN ('SUBMITTED','WITHDRAWN') AND `auditor_id` IS NULL AND `auditor_name` IS NULL
       AND `audit_comment` IS NULL AND `audit_time` IS NULL)
     OR (`audit_status` IN ('APPROVED', 'REJECTED') AND `auditor_id` IS NOT NULL
       AND `auditor_name` IS NOT NULL AND `audit_time` IS NOT NULL)
@@ -521,7 +589,7 @@ CREATE TABLE `policy_time_change` (
   policy_version INT UNSIGNED NOT NULL COMMENT '原单获批轮次',
   audit_log_id BIGINT NOT NULL COMMENT '原单获批审核记录',
   after_record_version INT UNSIGNED NOT NULL COMMENT '本次生效后的主表并发版本',
-  direction VARCHAR(8) NOT NULL COMMENT 'EXTEND 延期，SHORTEN 提前结束',
+  direction VARCHAR(12) NOT NULL COMMENT 'EXTEND 延期，SHORTEN 普通缩短',
   previous_end DATETIME NOT NULL COMMENT '调整前实际截止',
   requested_end DATETIME NOT NULL COMMENT '本次申请截止',
   actual_end DATETIME NOT NULL COMMENT '本次生效后实际截止',
@@ -548,13 +616,90 @@ CREATE TABLE `policy_time_change` (
   CONSTRAINT fk_time_change_source FOREIGN KEY (source_policy_id,source_version) REFERENCES policy_audit_log(policy_id,version),
   CONSTRAINT fk_time_change_source_tenant FOREIGN KEY (source_policy_id,tenant_key) REFERENCES policy_apply(id,tenant_key),
   CONSTRAINT fk_time_change_actor FOREIGN KEY (actor_id,tenant_key) REFERENCES user_info(id,tenant_key),
-  CONSTRAINT ck_time_change_direction CHECK ((direction='EXTEND' AND requested_end>previous_end AND actual_end=requested_end)
-    OR (direction='SHORTEN' AND requested_end<previous_end AND actual_end BETWEEN requested_end AND previous_end)),
+  CONSTRAINT ck_time_change_direction CHECK (CHAR_LENGTH(direction)=CHAR_LENGTH(TRIM(direction))
+    AND ((direction='EXTEND' AND requested_end>previous_end AND actual_end=requested_end)
+      OR (direction='SHORTEN' AND requested_end<previous_end AND actual_end BETWEEN requested_end AND previous_end))),
   CONSTRAINT ck_time_change_source CHECK ((request_key IS NOT NULL AND request_hash IS NOT NULL AND source_policy_id IS NULL AND source_version IS NULL)
     OR (request_key IS NULL AND request_hash IS NULL AND source_policy_id IS NOT NULL AND source_version IS NOT NULL)),
   CONSTRAINT ck_time_change_reason CHECK (CHAR_LENGTH(TRIM(reason))>0),
   CONSTRAINT ck_time_change_json CHECK (JSON_TYPE(attachment_json)='ARRAY' AND JSON_TYPE(consent_json)='OBJECT')
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='原政策的时间调整记录及新增时段采用决定';
+
+CREATE TABLE `policy_execution_closure` (
+  id BIGINT NOT NULL AUTO_INCREMENT COMMENT '本次撤销或终止在本表的唯一编号',
+  policy_id BIGINT NOT NULL COMMENT '撤销或终止的原政策',
+  tenant_key VARCHAR(64) NOT NULL COMMENT '所属企业',
+  policy_version INT UNSIGNED NOT NULL COMMENT '原单获批轮次',
+  audit_log_id BIGINT NOT NULL COMMENT '原单获批审核记录',
+  after_record_version INT UNSIGNED NOT NULL COMMENT '本次生效后的主表并发版本',
+  direction VARCHAR(12) NOT NULL COMMENT 'CANCEL 自本轮起效起整轮撤销，TERMINATE 自随单批准截止的下一秒起停止执行',
+  previous_end DATETIME NOT NULL COMMENT '办理前实际截止',
+  requested_end DATETIME NOT NULL COMMENT '本次申请截止',
+  actual_end DATETIME NOT NULL COMMENT '本次生效后实际截止',
+  effective_at DATETIME NOT NULL COMMENT '整轮撤销的追溯起点或随单终止时刻，北京时间',
+  changed_at DATETIME NOT NULL COMMENT '实际办理时间，北京时间',
+  reason VARCHAR(512) NOT NULL COMMENT '撤销或终止原因',
+  actor_id BIGINT NOT NULL COMMENT '实际办理人',
+  actor_name VARCHAR(64) NOT NULL COMMENT '办理时姓名',
+  attachment_json JSON NOT NULL COMMENT '办理时保存的证明文件',
+  consent_json JSON NOT NULL COMMENT '本次办理时保存的采用决定',
+  request_key VARCHAR(36) DEFAULT NULL COMMENT '独立批次幂等标识',
+  request_hash VARCHAR(64) DEFAULT NULL COMMENT '独立办理的请求摘要',
+  source_policy_id BIGINT DEFAULT NULL COMMENT '随单办理的发起政策',
+  source_version INT UNSIGNED DEFAULT NULL COMMENT '随单办理的发起轮次',
+  PRIMARY KEY (id),
+  UNIQUE KEY uk_closure_round (policy_id,policy_version),
+  UNIQUE KEY uk_closure_version (policy_id,after_record_version),
+  UNIQUE KEY uk_closure_request (tenant_key,actor_id,request_key,policy_id),
+  UNIQUE KEY uk_closure_source (source_policy_id,source_version,policy_id),
+  KEY idx_closure_period (tenant_key,changed_at,id),
+  KEY idx_closure_policy (policy_id,changed_at,id),
+  CONSTRAINT fk_closure_policy FOREIGN KEY (policy_id,tenant_key) REFERENCES policy_apply(id,tenant_key),
+  CONSTRAINT fk_closure_round FOREIGN KEY (policy_id,policy_version) REFERENCES policy_audit_log(policy_id,version),
+  CONSTRAINT fk_closure_audit FOREIGN KEY (audit_log_id) REFERENCES policy_audit_log(id),
+  CONSTRAINT fk_closure_source FOREIGN KEY (source_policy_id,source_version) REFERENCES policy_audit_log(policy_id,version),
+  CONSTRAINT fk_closure_source_tenant FOREIGN KEY (source_policy_id,tenant_key) REFERENCES policy_apply(id,tenant_key),
+  CONSTRAINT fk_closure_actor FOREIGN KEY (actor_id,tenant_key) REFERENCES user_info(id,tenant_key),
+  CONSTRAINT ck_closure_direction CHECK (CHAR_LENGTH(direction)=CHAR_LENGTH(TRIM(direction)) AND direction IN ('CANCEL','TERMINATE')
+    AND requested_end<previous_end AND actual_end=requested_end AND effective_at=TIMESTAMPADD(SECOND,1,actual_end)
+    AND ((direction='CANCEL' AND (request_key IS NOT NULL OR effective_at>changed_at))
+      OR (direction='TERMINATE' AND source_policy_id IS NOT NULL AND changed_at BETWEEN requested_end AND previous_end))),
+  CONSTRAINT ck_closure_source CHECK ((request_key IS NOT NULL AND request_hash IS NOT NULL AND source_policy_id IS NULL AND source_version IS NULL)
+    OR (request_key IS NULL AND request_hash IS NULL AND source_policy_id IS NOT NULL AND source_version IS NOT NULL)),
+  CONSTRAINT ck_closure_reason CHECK (CHAR_LENGTH(TRIM(reason))>0),
+  CONSTRAINT ck_closure_json CHECK (JSON_TYPE(attachment_json)='ARRAY' AND JSON_TYPE(consent_json)='OBJECT')
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='已批原政策的撤销和终止记录';
+
+CREATE TABLE policy_amendment (
+  id BIGINT NOT NULL AUTO_INCREMENT,
+  policy_id BIGINT NOT NULL COMMENT '原政策',
+  tenant_key VARCHAR(64) NOT NULL COMMENT '原政策所属企业',
+  policy_version INT UNSIGNED NOT NULL COMMENT '原采购批准轮次',
+  after_record_version INT UNSIGNED NOT NULL COMMENT '覆盖完成后的并发版本',
+  actor_id BIGINT NOT NULL COMMENT '办理管理员',
+  actor_name VARCHAR(64) NOT NULL COMMENT '办理时姓名',
+  changed_at DATETIME NOT NULL COMMENT '办理时间，北京时间到秒',
+  request_key VARCHAR(36) NOT NULL COMMENT '管理员本次保存的幂等请求标识',
+  request_hash CHAR(64) NOT NULL COMMENT '核对相同请求的摘要',
+  preceding_extension_id BIGINT NOT NULL COMMENT '同秒办理前可见的最后一笔普通延期，用于跨表排序',
+  snapshot_data JSON NOT NULL COMMENT '该次修改后的执行条款，原审核快照另存',
+  changes_json JSON NOT NULL COMMENT '实际修改的字段及改前改后值和商品平台',
+  period_start DATETIME DEFAULT NULL COMMENT '本次重新确认的开始，金额单改为空',
+  period_end DATETIME DEFAULT NULL COMMENT '本次重新确认的截止，金额单改为空',
+  segments_json JSON NOT NULL COMMENT '核对过的改前及改后逐段执行结果',
+  consent_json JSON DEFAULT NULL COMMENT '改期最终采用决定和被比较的轮次',
+  PRIMARY KEY (id),
+  UNIQUE KEY uk_amendment_version (policy_id,policy_version,after_record_version),
+  UNIQUE KEY uk_amendment_request (tenant_key,actor_id,request_key),
+  CONSTRAINT fk_amendment_policy FOREIGN KEY (policy_id,tenant_key) REFERENCES policy_apply(id,tenant_key),
+  CONSTRAINT fk_amendment_round FOREIGN KEY (policy_id,policy_version) REFERENCES policy_audit_log(policy_id,version),
+  CONSTRAINT fk_amendment_actor FOREIGN KEY (actor_id,tenant_key) REFERENCES user_info(id,tenant_key),
+  CONSTRAINT ck_amendment_change CHECK (after_record_version>0 AND JSON_TYPE(snapshot_data)='OBJECT'
+    AND JSON_TYPE(changes_json)='ARRAY' AND JSON_LENGTH(changes_json)>0 AND JSON_TYPE(segments_json)='ARRAY'),
+  CONSTRAINT ck_amendment_time CHECK ((period_start IS NULL AND period_end IS NULL AND consent_json IS NULL)
+    OR (period_start IS NOT NULL AND period_end IS NOT NULL AND period_start<period_end
+      AND consent_json IS NOT NULL AND JSON_TYPE(consent_json)='OBJECT'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='已通过政策的逐次管理员修改和范围确认';
 
 CREATE TABLE `policy_goods_detail` (
   `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '商品适用明细主键',
@@ -563,7 +708,7 @@ CREATE TABLE `policy_goods_detail` (
   `platform_code` VARCHAR(32) NOT NULL COMMENT '实际适用的具体平台编码',
   `brand_id` BIGINT NOT NULL COMMENT '与本轮及实际商品机型一致的标准品牌',
   `series_id` BIGINT NOT NULL COMMENT '与本轮及实际商品机型一致的标准系列',
-  `spu_id` BIGINT NOT NULL COMMENT '标准机型及版本',
+  `spu_id` BIGINT NOT NULL COMMENT '标准机型',
   `ram` VARCHAR(20) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '配置 RAM，统一 GB',
   `rom` VARCHAR(20) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '配置 ROM，统一 GB',
   `goods_id` BIGINT NOT NULL COMMENT '普通卡和指定卡实际选中的标准商品 ID',
@@ -587,7 +732,7 @@ CREATE TABLE `policy_goods_detail` (
   CONSTRAINT `fk_policy_goods_sku`
     FOREIGN KEY (`goods_id`, `spu_id`, `ram`, `rom`) REFERENCES `goods` (`id`, `spu_id`, `ram`, `rom`),
   CONSTRAINT `ck_policy_goods_platform` CHECK (
-    `platform_code` IN ('KUAISHOU', 'PDD', 'JD', 'DOUYIN', 'TMALL', 'TAOBAO', 'ZHAOSHANG', 'DEWU', 'UNICOM', 'GOV_ENTERPRISE')
+    `platform_code` IN ('KUAISHOU', 'PDD', 'JD', 'DOUYIN', 'TMALL', 'TAOBAO', 'ZHAOSHANG', 'DEWU', 'UNICOM', 'YUN_UNICOM', 'GOV_ENTERPRISE')
   ),
   CONSTRAINT `ck_policy_goods_memory` CHECK (
     REGEXP_LIKE(`ram`, '^[1-9][0-9]{0,7}GB$', 'c') AND RIGHT(`ram`, 2) = 'GB'
@@ -598,10 +743,12 @@ CREATE TABLE `policy_goods_detail` (
 CREATE TABLE policy_review_settings (
   tenant_key VARCHAR(64) NOT NULL COMMENT '当前企业',
   version INT NOT NULL DEFAULT 0 COMMENT '每次成功保存递增，未配置为 0',
+  late_recipient_user_id BIGINT DEFAULT NULL COMMENT '运营补提通知的全公司私聊收件人',
   updated_by BIGINT DEFAULT NULL COMMENT '最近一次保存的管理员',
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '最近一次保存时间',
   PRIMARY KEY (tenant_key),
   CONSTRAINT ck_review_settings_version CHECK (version >= 0),
+  CONSTRAINT fk_review_settings_late_recipient FOREIGN KEY (late_recipient_user_id, tenant_key) REFERENCES user_info (id, tenant_key),
   CONSTRAINT fk_review_settings_editor FOREIGN KEY (updated_by, tenant_key) REFERENCES user_info (id, tenant_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='企业政策审核设置';
 
@@ -760,3 +907,73 @@ CREATE TABLE policy_review_delivery (
   CONSTRAINT ck_review_delivery_attempts CHECK (attempts >= 0),
   CONSTRAINT ck_review_delivery_payload CHECK (JSON_TYPE(payload_json) = 'OBJECT')
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='业务事务内登记的逐项群消息及待办动作';
+
+CREATE TABLE policy_subsidy_detail (
+  政策编号       VARCHAR(32)   NOT NULL COMMENT '对外政策单号，同一编号可有多个时段和适用范围',
+  政策名         VARCHAR(1024) NOT NULL COMMENT '公司 BI 的机型配置分类原名',
+  商品名称       VARCHAR(512)  NOT NULL DEFAULT '' COMMENT '配置通用留空，指定和排除填写公司完整商品名称',
+  品牌           VARCHAR(50)   NOT NULL COMMENT '获批商品快照的品牌',
+  系列           VARCHAR(64)   NOT NULL COMMENT '获批商品快照的系列',
+  型号           VARCHAR(100)  NOT NULL COMMENT '获批商品快照的型号',
+  适用范围       ENUM('配置通用','指定商品','通用排除') NOT NULL,
+  开始时间       DATETIME(0)   NOT NULL COMMENT '实际采用开始时间，北京时间，含本秒',
+  截止时间       DATETIME(0)   NOT NULL COMMENT '实际采用截止时间，北京时间，含本秒',
+  渠道           ENUM('零售补贴','百亿补贴') NOT NULL,
+  平台           VARCHAR(32)   NOT NULL COMMENT '公司业务名称，例如快手、拼多多',
+  核销类型       ENUM('销售','激活') DEFAULT NULL COMMENT '零售必填销售或激活，排除行沿用被排除原单；百亿为 NULL',
+  补贴方式       ENUM('固定金额','比例') DEFAULT NULL,
+  固定金额元     DECIMAL(10,2) DEFAULT NULL,
+  补贴比例       DECIMAL(5,2)  DEFAULT NULL COMMENT '申报百分数原值，10 表示 10%，每台按对应计算基数计算到分，再与补贴上限元取较小值',
+  计算基数       ENUM('零售价','政策价','到手价','地补实际','商家配控') DEFAULT NULL,
+  补贴上限元     DECIMAL(10,2) DEFAULT NULL COMMENT '比例条款的每台补贴上限，非负，可为 0。固定金额和通用排除行填 NULL',
+  适用国补       TINYINT       DEFAULT NULL COMMENT '零售 1 适用、0 不适用。国补、地补、自补均为 0 表示无，仅匹配无补贴场景的订单',
+  适用地补       TINYINT       DEFAULT NULL,
+  适用自补       TINYINT       DEFAULT NULL,
+  是否预估       TINYINT       DEFAULT NULL COMMENT '零售 1 是、0 否',
+  平台申报数量   INT           DEFAULT NULL COMMENT '指定商品可填，0 表示申报数量为零，空值表示未提供',
+  是否为内容场   TINYINT       DEFAULT NULL COMMENT '获批零售整单标记，1 是、0 否，通用排除沿用原单。百亿为 NULL',
+
+  -- 对完整业务名称做表达式唯一索引，长名称可完整保留，表格里只显示上面的业务列。
+  UNIQUE KEY uq_policy_scope (
+    政策编号, 渠道, 平台, 适用范围, 开始时间,
+    (CAST(SHA2(RTRIM(政策名), 256) AS CHAR(64) CHARACTER SET ascii)),
+    (CAST(SHA2(RTRIM(商品名称), 256) AS CHAR(64) CHARACTER SET ascii)),
+    品牌, 系列, 型号
+  ),
+  KEY ix_bi_lookup (政策名(100), 渠道, 平台, 开始时间, 截止时间),
+
+  CONSTRAINT ck_policy_subsidy_detail_dimensions CHECK (
+    REGEXP_LIKE(品牌, '[^[:space:]]') AND REGEXP_LIKE(系列, '[^[:space:]]') AND REGEXP_LIKE(型号, '[^[:space:]]')
+  ),
+  CONSTRAINT ck_policy_subsidy_detail_identity CHECK (
+    CHAR_LENGTH(TRIM(政策编号)) > 0 AND CHAR_LENGTH(TRIM(政策名)) > 0
+    AND CHAR_LENGTH(TRIM(平台)) > 0 AND 开始时间 <= 截止时间
+    AND ((适用范围 = '配置通用' AND OCTET_LENGTH(商品名称) = 0)
+      OR (适用范围 IN ('指定商品','通用排除') AND CHAR_LENGTH(TRIM(商品名称)) > 0))
+  ),
+  CONSTRAINT ck_policy_subsidy_detail_subsidy CHECK (
+    (适用范围 = '通用排除' AND 补贴方式 IS NULL AND 固定金额元 IS NULL AND 补贴比例 IS NULL
+      AND 计算基数 IS NULL AND 补贴上限元 IS NULL)
+    OR (适用范围 <> '通用排除' AND 补贴方式 IS NOT NULL AND (
+      (补贴方式 = '固定金额' AND 固定金额元 IS NOT NULL AND 固定金额元 >= 0
+        AND 补贴比例 IS NULL AND 计算基数 IS NULL AND 补贴上限元 IS NULL)
+      OR (补贴方式 = '比例' AND 固定金额元 IS NULL
+        AND 补贴比例 IS NOT NULL AND 补贴比例 >= 0 AND 计算基数 IS NOT NULL
+        AND 补贴上限元 IS NOT NULL AND 补贴上限元 >= 0)
+    ))
+  ),
+  CONSTRAINT ck_policy_subsidy_detail_verification CHECK (
+    ((渠道 = '零售补贴' AND 核销类型 IS NOT NULL AND 核销类型 IN ('销售','激活')
+        AND 是否为内容场 IS NOT NULL AND 是否为内容场 IN (0,1))
+      OR (渠道 = '百亿补贴' AND 核销类型 IS NULL AND 平台 <> '云联通' AND 是否为内容场 IS NULL))
+    AND (
+      ((适用范围 = '通用排除' OR 渠道 = '百亿补贴')
+        AND 适用国补 IS NULL AND 适用地补 IS NULL AND 适用自补 IS NULL AND 是否预估 IS NULL)
+      OR (适用范围 <> '通用排除' AND 渠道 = '零售补贴'
+        AND 适用国补 IS NOT NULL AND 适用国补 IN (0,1) AND 适用地补 IS NOT NULL AND 适用地补 IN (0,1)
+        AND 适用自补 IS NOT NULL AND 适用自补 IN (0,1)
+        AND 是否预估 IS NOT NULL AND 是否预估 IN (0,1))
+    )
+  ),
+  CONSTRAINT ck_policy_subsidy_detail_quantity CHECK (平台申报数量 IS NULL OR (适用范围 = '指定商品' AND 平台申报数量 >= 0))
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='财经 BI 政策补贴明细，记录获批政策实际采用的平台、商品、时段和补贴条款';

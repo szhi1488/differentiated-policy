@@ -39,10 +39,12 @@ public interface PolicyReviewRoundMapper {
             JOIN user_info u ON u.id=#{userId} AND u.tenant_key=p.tenant_key AND u.is_deleted=0
             LEFT JOIN policy_review_round r ON r.policy_id=p.id AND r.tenant_key=p.tenant_key AND r.version=a.version
             WHERE p.id=#{id} AND p.tenant_key=#{tenant} AND p.is_deleted=0
-              AND p.status IN ('PENDING','APPROVED','REJECTED') AND a.version <= p.current_version
+              AND p.status IN ('PENDING','APPROVED','REJECTED','WITHDRAWN') AND a.version <= p.current_version
               AND (
             """
                     + ReviewPermissions.COMPANY
+                    + " OR "
+                    + PolicyExecutionMapper.MANAGED_APPROVAL
                     + " OR ("
                     + ReviewPermissions.APPLY
                     + " AND u.id=p.applicant_id) OR ("
@@ -68,13 +70,26 @@ public interface PolicyReviewRoundMapper {
             String routeJson,
             String auditStatus,
             String snapshotData,
-            LocalDateTime submittedAt) {}
+            LocalDateTime submittedAt,
+            long brandId,
+            LocalDateTime executionFrom,
+            LocalDateTime currentEnd,
+            String executionDirection,
+            String withdrawnByName,
+            LocalDateTime withdrawnAt,
+            String withdrawReason) {}
 
     @Select(
             """
             SELECT p.current_version, p.record_version, r.settings_version,
-                   r.stage, r.route_json, a.audit_status, a.snapshot_data, a.created_at AS submitted_at
+                   r.stage, r.route_json, a.audit_status, a.snapshot_data, a.created_at AS submitted_at,
+                   a.brand_id,
             """
+                    + PolicyExecutionMapper.EFFECTIVE_START
+                    + " AS execution_from, p.end_time AS current_end, "
+                    + PolicyExecutionMapper.ROUND_TERMINAL_DIRECTION
+                    + " AS execution_direction, "
+                    + "a.withdrawn_by_name, a.withdrawn_at, a.withdraw_reason "
                     + VISIBLE_ROUND)
     Round visible(String tenant, long userId, long id, int version);
 
@@ -86,13 +101,17 @@ public interface PolicyReviewRoundMapper {
             String auditStatus,
             String applicantName,
             LocalDateTime submittedAt,
-            boolean requiresProductReview) {}
+            boolean requiresProductReview,
+            String withdrawnByName,
+            LocalDateTime withdrawnAt,
+            String withdrawReason) {}
 
     // 仅由已核对本人或平台可见轮次的详情读取，人员姓名取提交时的快照。
     @Select(
             """
         SELECT r.stage, a.audit_status, JSON_UNQUOTE(JSON_EXTRACT(a.snapshot_data,'$.applicantName')) AS applicant_name,
-          a.created_at AS submitted_at, JSON_CONTAINS(r.route_json, '{"requiresProductReview":true}') AS requires_product_review
+          a.created_at AS submitted_at, JSON_CONTAINS(r.route_json, '{"requiresProductReview":true}') AS requires_product_review,
+          a.withdrawn_by_name, a.withdrawn_at, a.withdraw_reason
         FROM policy_audit_log a JOIN policy_review_round r
           ON r.tenant_key=a.tenant_key AND r.policy_id=a.policy_id AND r.version=a.version
         WHERE a.tenant_key=#{tenant} AND a.policy_id=#{id} AND a.version=#{version}
@@ -119,14 +138,24 @@ public interface PolicyReviewRoundMapper {
             String reason,
             LocalDateTime decidedAt) {}
 
-    @Select("SELECT count(*) " + SIGNED_FROM)
-    long signedCount(String tenant, long userId);
+    @Select("SELECT COUNT(DISTINCT d.policy_id) " + SIGNED_FROM)
+    long signedPolicyCount(String tenant, long userId);
 
     @Select(
-            "SELECT d.policy_id,d.version AS submission_version,d.decision,d.reason,d.decided_at "
+            "SELECT d.policy_id "
                     + SIGNED_FROM
-                    + " ORDER BY d.decided_at DESC,d.policy_id DESC,d.version DESC LIMIT #{size} OFFSET #{offset}")
-    List<Signed> signed(String tenant, long userId, int size, long offset);
+                    + " GROUP BY d.policy_id ORDER BY MAX(d.decided_at) DESC,d.policy_id DESC LIMIT #{size} OFFSET #{offset}")
+    List<Long> signedPolicyPage(String tenant, long userId, int size, long offset);
+
+    @Select(
+            "<script>SELECT d.policy_id,d.version AS submission_version,d.decision,d.reason,d.decided_at "
+                    + SIGNED_FROM
+                    + """
+                    AND d.policy_id IN
+                    <foreach collection="policyIds" item="id" open="(" separator="," close=")">#{id}</foreach>
+                    ORDER BY d.policy_id,d.version DESC</script>
+                    """)
+    List<Signed> signedForPolicies(String tenant, long userId, List<Long> policyIds);
 
     record Member(
             long id,

@@ -7,6 +7,7 @@ import { catalogConfigLabel } from '../../../utils/catalog-dictionary'
 
 const props = defineProps({
   lockedScope: Object,
+  optionsCache: Map,
   editing: { type: Boolean, default: false },
   initialGoods: { type: Array, default: () => [] },
   existingGoods: { type: Array, default: () => [] },
@@ -31,7 +32,7 @@ const {
   series,
   models,
   configOptions,
-  optionsBusy,
+  optionsLoading,
   listBusy,
   selecting,
   optionsError,
@@ -47,6 +48,7 @@ const {
   changeConfig,
   toggle,
   applySearch,
+  openOptions,
   loadOptions,
   loadPage,
   selectConfigurations,
@@ -107,8 +109,9 @@ function checked(item) {
         placeholder="全部品牌"
         aria-label="商品品牌"
         clearable
-        :loading="optionsBusy"
+        :loading="optionsLoading.brands"
         @update:model-value="changeBrand"
+        @visible-change="openOptions('brands', $event)"
       >
         <el-option v-for="item in brands" :key="item.id" :label="item.name" :value="item.id" />
       </el-select>
@@ -118,8 +121,9 @@ function checked(item) {
         placeholder="全部系列"
         aria-label="商品系列"
         clearable
-        :loading="optionsBusy"
+        :loading="optionsLoading.series"
         @update:model-value="changeSeries"
+        @visible-change="openOptions('series', $event)"
       >
         <el-option v-for="item in series" :key="item.id" :label="item.name" :value="item.id" />
       </el-select>
@@ -129,15 +133,11 @@ function checked(item) {
         aria-label="商品机型"
         clearable
         :disabled="selecting"
-        :loading="optionsBusy"
+        :loading="optionsLoading.models"
         @update:model-value="changeModel"
+        @visible-change="openOptions('models', $event)"
       >
-        <el-option
-          v-for="item in models"
-          :key="item.id"
-          :label="item.edition ? `${item.name}（${item.edition}）` : item.name"
-          :value="item.id"
-        />
+        <el-option v-for="item in models" :key="item.id" :label="item.name" :value="item.id" />
       </el-select>
       <el-select
         :model-value="config"
@@ -148,8 +148,9 @@ function checked(item) {
         collapse-tags-tooltip
         clearable
         :disabled="selecting"
-        :loading="optionsBusy"
+        :loading="optionsLoading.configurations"
         @update:model-value="changeConfig"
+        @visible-change="openOptions('configurations', $event)"
       >
         <el-option
           v-for="item in configOptions"
@@ -203,9 +204,7 @@ function checked(item) {
         </el-radio>
         <strong v-else>{{ item.brand }} / {{ item.series }} / {{ item.model }}</strong>
         <span class="policy-picker-spec">
-          {{
-            [item.version, catalogConfigLabel(item.config), item.color].filter(Boolean).join(' · ')
-          }}
+          {{ [catalogConfigLabel(item.config), item.color].filter(Boolean).join(' · ') }}
         </span>
         <el-tag v-if="added.has(item.id)" size="small" type="info">
           {{ removed.has(item.id) ? '待移除' : '已加入' }}
@@ -245,7 +244,7 @@ function checked(item) {
           v-if="editing && config.length"
           link
           type="primary"
-          :disabled="selecting || optionsBusy"
+          :disabled="selecting || optionsLoading.configurations"
           @click="reselectGroups"
         >
           按在售商品重选整组

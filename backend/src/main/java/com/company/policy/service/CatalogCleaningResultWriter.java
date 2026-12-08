@@ -10,6 +10,11 @@ import org.springframework.http.HttpStatus;
 
 /** 人工审核和自动清洗共用的目录映射与结果写入，写操作沿用调用方事务。 */
 public interface CatalogCleaningResultWriter {
+    String SERIES_CONFLICT = "CATALOG_SERIES_CONFLICT";
+
+    /** 在颜色待确认时也核对该品牌已建档机型的系列。 */
+    void checkReviewSeries(SourceGoodsItem source, Candidate candidate);
+
     /** 根据清洗候选规格创建或复用标准商品，返回源商品与标准商品的映射。 */
     Mapping resolve(SourceGoodsItem source, Candidate candidate, String origin);
 

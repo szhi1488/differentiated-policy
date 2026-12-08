@@ -14,24 +14,34 @@ class PolicySnapshotCodecTest {
               "id":"5","policyCode":"ZC-000005","applicantId":"9","applicantName":"张三","submissionVersion":2,
               "form":{
                 "recordVersion":3,"perspective":"RETAIL","selectedPlatforms":["JD","PDD"],
-                "verifyType":"SALES","sceneTypes":["LOCAL_SUB"],"estimated":false,
+                "verifyType":"SALES","sceneTypes":["LOCAL_SUB"],"estimated":false,"contentScene":false,
                 "startTime":"2026-11-10T09:00:00+08:00","endTime":"2026-12-01T00:00:00+08:00",
                 "specialRemark":"保留原备注",
                 "attachmentInfo":[{"type":"FILE","url":null,"id":"file-1","originalName":"凭证.pdf"},
                                   {"type":"LINK","url":"https://example.com","id":null,"originalName":null}],
                 "goodsForm":{"cards":[{
                   "key":"card1","cardType":"SPECIFIED","followsOrderPlatforms":true,
-                  "targets":[{"spuId":"7","ram":"8GB","rom":"128GB","goodsId":"9007199254740993"}],
+                  "targets":[{"spuId":"7","ram":"8GB","rom":"128GB","goodsId":"9007199254740993"},
+                             {"spuId":"8","ram":"8GB","rom":"128GB","goodsId":"9007199254740994"}],
                   "subsidyPlans":[
-                    {"key":"a","subsidyMode":"FIXED","fixedAmount":"20.00","maxSubsidyAmount":null,"ratio":null,"priceBase":null},
-                    {"key":"b","subsidyMode":"RATIO","fixedAmount":null,"maxSubsidyAmount":"100.50","ratio":"3.20","priceBase":"POLICY_PRICE"}],
+                    {"key":"a","subsidyMode":"FIXED","fixedAmount":"20.00"},
+                    {"key":"b","subsidyMode":"RATIO","ratio":"3.20","maxSubsidyAmount":"100.50","priceBase":"POLICY_PRICE"}],
                   "platformAssignments":[{"platformCode":"JD","planKey":"a","quantity":0},
                                          {"platformCode":"PDD","planKey":"b","quantity":null}]
                 }]}
               },
               "goods":[{"goodsId":"9007199254740993","brandId":"1","brandName":"OPPO手机","seriesId":"4",
-                "seriesName":"Find","spuId":"7","modelName":"Find X","edition":"标准版",
-                "ram":"8GB","rom":"128GB","goodsName":"提交时原名","colorName":"黑色","onSale":true}]
+                "seriesName":"Find","spuId":"7","modelName":"Find X",
+                "ram":"8GB","rom":"128GB","goodsName":"提交时原名","colorName":"黑色","onSale":true},
+                {"goodsId":"9007199254740994","brandId":"1","brandName":"OPPO手机","seriesId":"4",
+                "seriesName":"Find","spuId":"8","modelName":"Find X 至尊版",
+                "ram":"8GB","rom":"128GB","goodsName":"提交时至尊版原名","colorName":"黑色","onSale":true}],
+              "consent":{"ruleVersion":4,"comparedRounds":[{"policyId":"4","submissionVersion":1,"auditLogId":"99"}],
+                "decisions":[{"scope":{"perspective":"RETAIL","platformCode":"JD","goodsId":"9007199254740993",
+                  "spuId":null,"ram":null,"rom":null},"from":"2026-11-10T09:00:00+08:00","through":"2026-11-11T09:00:00+08:00",
+                  "action":"SELECT_RETAIL_POLICIES","groups":[],"eligiblePolicyIds":["4","5"],"selectedPolicyIds":["5"]}],
+                "endAdjustments":[{"target":{"policyId":"4","auditLogId":"99","previousEnd":"2026-11-30T18:00:00+08:00","recordVersion":3},
+                  "endTime":"2026-11-11T09:00:00+08:00","reason":"按本轮确认提前结束"}]}
             }
             """;
 

@@ -85,6 +85,23 @@ describe('统一请求封装', () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('offline')))
     await expect(request('/api/read')).rejects.toMatchObject({ kind: 'network' })
   })
+
+  it('写入已收到 409 时，错误正文断流仍按版本冲突处理', async () => {
+    const fetch = vi.fn(async () => ({
+      ok: false,
+      status: 409,
+      json: async () => {
+        throw new TypeError('读取响应中断')
+      },
+    }))
+    vi.stubGlobal('fetch', fetch)
+    await expect(request('/api/policies/8/submit', { method: 'POST' })).rejects.toMatchObject({
+      status: 409,
+      kind: 'business',
+      message: expect.stringContaining('保留'),
+    })
+    expect(fetch).toHaveBeenCalledOnce()
+  })
   it('调用方取消覆盖响应体读取，结束清除监听器和定时器，预取消不发送', async () => {
     vi.useFakeTimers()
     const controller = new AbortController()

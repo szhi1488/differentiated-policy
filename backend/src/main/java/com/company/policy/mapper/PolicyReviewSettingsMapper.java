@@ -21,6 +21,26 @@ public interface PolicyReviewSettingsMapper {
             "UPDATE policy_review_settings SET version=version+1,updated_by=#{adminId},updated_at=CURRENT_TIMESTAMP WHERE tenant_key=#{tenantKey} AND version=#{version}")
     int advance(String tenantKey, long adminId, int version);
 
+    @Select("SELECT late_recipient_user_id FROM policy_review_settings WHERE tenant_key=#{tenant}")
+    Long lateRecipientId(String tenant);
+
+    @Select(
+            """
+            SELECT u.id,u.tenant_key,u.open_id,u.name,u.department FROM policy_review_settings s
+            JOIN user_info u ON u.id=s.late_recipient_user_id AND u.tenant_key=s.tenant_key
+            WHERE s.tenant_key=#{tenant} AND u.is_deleted=0 AND
+            """
+                    + ReviewPermissions.LATE_RECIPIENT)
+    UserInfo lateRecipient(String tenant);
+
+    @Update(
+            """
+            UPDATE policy_review_settings SET late_recipient_user_id=#{userId,jdbcType=BIGINT},
+            version=version+1,updated_by=#{adminId},updated_at=CURRENT_TIMESTAMP
+            WHERE tenant_key=#{tenant} AND version=#{version}
+            """)
+    int updateLateRecipient(String tenant, Long userId, long adminId, int version);
+
     @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
     @Select(
             """

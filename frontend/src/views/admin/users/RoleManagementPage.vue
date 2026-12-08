@@ -90,7 +90,12 @@ function closeEditor() {
         <el-form-item label="启用"><el-switch v-model="draft.enabled" /></el-form-item>
         <el-form-item label="可用权限">
           <el-checkbox-group v-model="draft.permissions">
-            <el-checkbox v-for="p in data?.permissions" :key="p.code" :value="p.code">
+            <el-checkbox
+              v-for="p in data?.permissions"
+              :key="p.code"
+              :value="p.code"
+              :disabled="p.fixed"
+            >
               {{ p.name }}
             </el-checkbox>
           </el-checkbox-group>
@@ -121,8 +126,8 @@ function closeEditor() {
 .role-panel {
   min-width: 0;
   background: white;
-  border: 1px solid #dfe7f3;
+  border: 1px solid var(--erp-border);
   padding: 18px;
-  border-radius: 10px;
+  border-radius: var(--erp-panel-radius);
 }
 </style>

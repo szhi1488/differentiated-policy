@@ -16,6 +16,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import com.company.policy.controller.PolicyApplyController;
 import com.company.policy.controller.PolicyReviewController;
 import com.company.policy.service.LoginSessionService;
+import com.company.policy.service.PolicyApplyQueryService;
 import com.company.policy.service.PolicyApplyService;
 import com.company.policy.service.PolicyReviewService;
 import com.company.policy.service.PolicyTimeAdjustments;
@@ -42,7 +43,7 @@ class PolicyExceptionHandlerTest {
     private static final String REVIEW = "/api/admin/policies";
     private static final String INTERNAL_DETAIL = "example-private-database-detail";
 
-    private final PolicyApplyService applications = mock(PolicyApplyService.class);
+    private final PolicyApplyQueryService queries = mock(PolicyApplyQueryService.class);
     private final PolicyReviewService reviews = mock(PolicyReviewService.class);
     private MockMvc mvc;
 
@@ -51,7 +52,8 @@ class PolicyExceptionHandlerTest {
         mvc =
                 MockMvcBuilders.standaloneSetup(
                                 new PolicyApplyController(
-                                        applications,
+                                        mock(PolicyApplyService.class),
+                                        queries,
                                         sessions("APPLICANT"),
                                         mock(PolicyTimeAdjustments.class)),
                                 new PolicyReviewController(sessions("ADMIN"), reviews))
@@ -125,7 +127,7 @@ class PolicyExceptionHandlerTest {
     @MethodSource("storageFailures")
     void applicantReadAndAdminWriteReturnTheSameStorageContract(
             RuntimeException failure, int expectedStatus, String code) throws Exception {
-        when(applications.detail(any(), eq(42L))).thenThrow(failure);
+        when(queries.detail(any(), eq(42L))).thenThrow(failure);
         when(reviews.review(any(), eq(42L), any())).thenThrow(failure);
 
         mvc.perform(get(APPLY + "/42"))

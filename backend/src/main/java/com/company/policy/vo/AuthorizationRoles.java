@@ -12,5 +12,9 @@ public record AuthorizationRoles(List<Role> roles, List<Permission> permissions)
             int version,
             List<String> permissions) {}
 
-    public record Permission(String code, String name) {}
+    public record Permission(String code, String name, boolean fixed) {
+        public Permission(String code, String name) {
+            this(code, name, false);
+        }
+    }
 }

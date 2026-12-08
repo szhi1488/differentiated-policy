@@ -1,4 +1,4 @@
--- 29 表空库基线的商品与政策部分，用于隔离 H2 验证。
+-- ERP 空库基线的商品、政策与财经明细部分，用于隔离 H2 验证。
 
 CREATE TABLE `brand` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
@@ -27,14 +27,12 @@ CREATE TABLE `spu` (
   `brand_id` BIGINT NOT NULL,
   `series_id` BIGINT NOT NULL,
   `name` VARCHAR(100) NOT NULL,
-  `edition` VARCHAR(64) NOT NULL DEFAULT '',
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_spu_binding` (`id`, `brand_id`, `series_id`),
-  UNIQUE KEY `uk_spu_identity` (`brand_id`, `name`, `edition`),
+  UNIQUE KEY `uk_spu_identity` (`brand_id`, `name`),
   CONSTRAINT `fk_spu_series` FOREIGN KEY (`series_id`, `brand_id`) REFERENCES `series` (`id`, `brand_id`),
-  CONSTRAINT `ck_spu_name` CHECK (CHAR_LENGTH(TRIM(`name`)) > 0),
-  CONSTRAINT `ck_spu_edition` CHECK (CHAR_LENGTH(`edition`) = CHAR_LENGTH(TRIM(`edition`)))
+  CONSTRAINT `ck_spu_name` CHECK (CHAR_LENGTH(TRIM(`name`)) > 0)
 );
 
 CREATE TABLE `color_dict` (
@@ -80,6 +78,7 @@ CREATE ALIAS IF NOT EXISTS JSON_QUOTE FOR "com.company.policy.controller.PolicyJ
 CREATE ALIAS IF NOT EXISTS JSON_CONTAINS FOR "com.company.policy.controller.PolicyJsonFunctions.contains";
 CREATE ALIAS IF NOT EXISTS JSON_SEARCH FOR "com.company.policy.controller.PolicyJsonFunctions.search";
 CREATE ALIAS IF NOT EXISTS JSON_EXTRACT FOR "com.company.policy.controller.PolicyJsonFunctions.extract";
+CREATE ALIAS IF NOT EXISTS JSON_LENGTH FOR "com.company.policy.controller.PolicyJsonFunctions.length";
 CREATE ALIAS IF NOT EXISTS JSON_UNQUOTE FOR "com.company.policy.controller.PolicyJsonFunctions.unquote";
 
 CREATE TABLE `policy_apply` (
@@ -96,6 +95,7 @@ CREATE TABLE `policy_apply` (
   `write_off_type` VARCHAR(20) DEFAULT NULL,
   `scene_types` TEXT DEFAULT NULL,
   `is_estimated` TINYINT DEFAULT NULL,
+  `is_content_scene` TINYINT DEFAULT NULL,
   `start_time` DATETIME DEFAULT NULL,
   `end_time` DATETIME DEFAULT NULL,
   `remark` TEXT,
@@ -116,12 +116,15 @@ CREATE TABLE `policy_apply` (
   KEY `idx_apply_status` (`tenant_key`, `is_deleted`, `status`, `created_at`, `id`),
 
   CONSTRAINT fk_apply_series FOREIGN KEY (series_id,brand_id) REFERENCES series(id,brand_id),
-  CONSTRAINT ck_apply_catalog CHECK ((brand_id IS NULL AND series_id IS NULL AND status IN ('DRAFT','REJECTED')) OR (brand_id IS NOT NULL AND series_id IS NOT NULL)),
+  CONSTRAINT ck_apply_catalog CHECK ((brand_id IS NULL AND series_id IS NULL AND status IN ('DRAFT','REJECTED','WITHDRAWN')) OR (brand_id IS NOT NULL AND series_id IS NOT NULL)),
   CONSTRAINT `fk_apply_applicant`
     FOREIGN KEY (`applicant_id`, `tenant_key`) REFERENCES `user_info` (`id`, `tenant_key`),
   CONSTRAINT `fk_apply_extension_source`
     FOREIGN KEY (`extension_source_id`, `tenant_key`) REFERENCES `policy_apply` (`id`, `tenant_key`),
   CONSTRAINT `ck_apply_channel` CHECK (`channel_type` IN ('RETAIL', 'BILLION')),
+  CONSTRAINT `ck_apply_content_scene` CHECK (
+    `is_content_scene` IS NULL OR (`channel_type` = 'RETAIL' AND `is_content_scene` IN (0, 1))
+  ),
   CONSTRAINT `ck_apply_retail_basics` CHECK (
     (`write_off_type` IS NULL OR `write_off_type` IN ('SALES', 'ACTIVATION'))
     AND (`is_estimated` IS NULL OR `is_estimated` IN (0, 1))
@@ -131,7 +134,7 @@ CREATE TABLE `policy_apply` (
     OR (`status` = 'APPROVED' AND TIMESTAMPDIFF(SECOND, `end_time`, `start_time`) <= 1)),
   CONSTRAINT `ck_apply_status_version` CHECK (
     (`status` = 'DRAFT' AND `current_version` = 0)
-    OR (`status` IN ('PENDING', 'APPROVED', 'REJECTED') AND `current_version` > 0)
+    OR (`status` IN ('PENDING', 'APPROVED', 'REJECTED', 'WITHDRAWN') AND `current_version` > 0)
   ),
   CONSTRAINT `ck_apply_deleted` CHECK (`is_deleted` IN (0, 1))
 );
@@ -150,6 +153,10 @@ CREATE TABLE `policy_audit_log` (
   `auditor_name` VARCHAR(64) DEFAULT NULL,
   `audit_comment` VARCHAR(512) DEFAULT NULL,
   `audit_time` DATETIME DEFAULT NULL,
+  `withdrawn_by` BIGINT DEFAULT NULL,
+  `withdrawn_by_name` VARCHAR(64) DEFAULT NULL,
+  `withdrawn_at` DATETIME DEFAULT NULL,
+  `withdraw_reason` VARCHAR(512) DEFAULT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
   PRIMARY KEY (`id`),
@@ -165,9 +172,14 @@ CREATE TABLE `policy_audit_log` (
     FOREIGN KEY (`policy_id`, `tenant_key`) REFERENCES `policy_apply` (`id`, `tenant_key`),
   CONSTRAINT `fk_policy_audit_user`
     FOREIGN KEY (`auditor_id`, `tenant_key`) REFERENCES `user_info` (`id`, `tenant_key`),
+  CONSTRAINT fk_policy_withdraw_user FOREIGN KEY (withdrawn_by,tenant_key) REFERENCES user_info(id,tenant_key),
+  CONSTRAINT ck_policy_withdraw_result CHECK (
+    (audit_status = 'WITHDRAWN' AND withdrawn_by IS NOT NULL AND withdrawn_by_name IS NOT NULL AND withdrawn_at IS NOT NULL)
+    OR (audit_status <> 'WITHDRAWN' AND withdrawn_by IS NULL AND withdrawn_by_name IS NULL AND withdrawn_at IS NULL AND withdraw_reason IS NULL)
+  ),
   CONSTRAINT `ck_policy_audit_snapshot` CHECK (`version` > 0),
   CONSTRAINT `ck_policy_audit_result` CHECK (
-    (`audit_status` = 'SUBMITTED' AND `auditor_id` IS NULL AND `auditor_name` IS NULL
+    (`audit_status` IN ('SUBMITTED','WITHDRAWN') AND `auditor_id` IS NULL AND `auditor_name` IS NULL
       AND `audit_comment` IS NULL AND `audit_time` IS NULL)
     OR (`audit_status` IN ('APPROVED', 'REJECTED') AND `auditor_id` IS NOT NULL
       AND `auditor_name` IS NOT NULL AND `audit_time` IS NOT NULL)
@@ -200,7 +212,7 @@ CREATE TABLE `policy_time_change` (
   policy_version INT NOT NULL,
   audit_log_id BIGINT NOT NULL,
   after_record_version INT NOT NULL,
-  direction VARCHAR(8) NOT NULL,
+  direction VARCHAR(12) NOT NULL,
   previous_end DATETIME NOT NULL,
   requested_end DATETIME NOT NULL,
   actual_end DATETIME NOT NULL,
@@ -227,11 +239,89 @@ CREATE TABLE `policy_time_change` (
   CONSTRAINT fk_time_change_source FOREIGN KEY (source_policy_id,source_version) REFERENCES policy_audit_log(policy_id,version),
   CONSTRAINT fk_time_change_source_tenant FOREIGN KEY (source_policy_id,tenant_key) REFERENCES policy_apply(id,tenant_key),
   CONSTRAINT fk_time_change_actor FOREIGN KEY (actor_id,tenant_key) REFERENCES user_info(id,tenant_key),
-  CONSTRAINT ck_time_change_direction CHECK ((direction='EXTEND' AND requested_end>previous_end AND actual_end=requested_end)
-    OR (direction='SHORTEN' AND requested_end<previous_end AND actual_end BETWEEN requested_end AND previous_end)),
+  CONSTRAINT ck_time_change_direction CHECK (CHAR_LENGTH(direction)=CHAR_LENGTH(TRIM(direction))
+    AND ((direction='EXTEND' AND requested_end>previous_end AND actual_end=requested_end)
+      OR (direction='SHORTEN' AND requested_end<previous_end AND actual_end BETWEEN requested_end AND previous_end))),
   CONSTRAINT ck_time_change_source CHECK ((request_key IS NOT NULL AND request_hash IS NOT NULL AND source_policy_id IS NULL AND source_version IS NULL)
     OR (request_key IS NULL AND request_hash IS NULL AND source_policy_id IS NOT NULL AND source_version IS NOT NULL)),
-  CONSTRAINT ck_time_change_reason CHECK (CHAR_LENGTH(TRIM(reason))>0)
+  CONSTRAINT ck_time_change_reason CHECK (CHAR_LENGTH(TRIM(reason))>0),
+  CONSTRAINT ck_time_change_json CHECK (attachment_json IS JSON ARRAY AND consent_json IS JSON OBJECT)
+);
+
+CREATE TABLE `policy_execution_closure` (
+  id BIGINT NOT NULL AUTO_INCREMENT,
+  policy_id BIGINT NOT NULL,
+  tenant_key VARCHAR(64) NOT NULL,
+  policy_version INT NOT NULL,
+  audit_log_id BIGINT NOT NULL,
+  after_record_version INT NOT NULL,
+  direction VARCHAR(12) NOT NULL,
+  previous_end DATETIME NOT NULL,
+  requested_end DATETIME NOT NULL,
+  actual_end DATETIME NOT NULL,
+  effective_at DATETIME NOT NULL,
+  changed_at DATETIME NOT NULL,
+  reason VARCHAR(512) NOT NULL,
+  actor_id BIGINT NOT NULL,
+  actor_name VARCHAR(64) NOT NULL,
+  attachment_json TEXT NOT NULL,
+  consent_json TEXT NOT NULL,
+  request_key VARCHAR(36) DEFAULT NULL,
+  request_hash VARCHAR(64) DEFAULT NULL,
+  source_policy_id BIGINT DEFAULT NULL,
+  source_version INT DEFAULT NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uk_closure_round (policy_id,policy_version),
+  UNIQUE KEY uk_closure_version (policy_id,after_record_version),
+  UNIQUE KEY uk_closure_request (tenant_key,actor_id,request_key,policy_id),
+  UNIQUE KEY uk_closure_source (source_policy_id,source_version,policy_id),
+  KEY idx_closure_period (tenant_key,changed_at,id),
+  KEY idx_closure_policy (policy_id,changed_at,id),
+  CONSTRAINT fk_closure_policy FOREIGN KEY (policy_id,tenant_key) REFERENCES policy_apply(id,tenant_key),
+  CONSTRAINT fk_closure_round FOREIGN KEY (policy_id,policy_version) REFERENCES policy_audit_log(policy_id,version),
+  CONSTRAINT fk_closure_audit FOREIGN KEY (audit_log_id) REFERENCES policy_audit_log(id),
+  CONSTRAINT fk_closure_source FOREIGN KEY (source_policy_id,source_version) REFERENCES policy_audit_log(policy_id,version),
+  CONSTRAINT fk_closure_source_tenant FOREIGN KEY (source_policy_id,tenant_key) REFERENCES policy_apply(id,tenant_key),
+  CONSTRAINT fk_closure_actor FOREIGN KEY (actor_id,tenant_key) REFERENCES user_info(id,tenant_key),
+  CONSTRAINT ck_closure_direction CHECK (CHAR_LENGTH(direction)=CHAR_LENGTH(TRIM(direction)) AND direction IN ('CANCEL','TERMINATE')
+    AND requested_end<previous_end AND actual_end=requested_end AND effective_at=TIMESTAMPADD(SECOND,1,actual_end)
+    AND ((direction='CANCEL' AND (request_key IS NOT NULL OR effective_at>changed_at))
+      OR (direction='TERMINATE' AND source_policy_id IS NOT NULL AND changed_at BETWEEN requested_end AND previous_end))),
+  CONSTRAINT ck_closure_source CHECK ((request_key IS NOT NULL AND request_hash IS NOT NULL AND source_policy_id IS NULL AND source_version IS NULL)
+    OR (request_key IS NULL AND request_hash IS NULL AND source_policy_id IS NOT NULL AND source_version IS NOT NULL)),
+  CONSTRAINT ck_closure_reason CHECK (CHAR_LENGTH(TRIM(reason))>0),
+  CONSTRAINT ck_closure_json CHECK (attachment_json IS JSON ARRAY AND consent_json IS JSON OBJECT)
+);
+
+CREATE TABLE policy_amendment (
+  id BIGINT NOT NULL AUTO_INCREMENT,
+  policy_id BIGINT NOT NULL,
+  tenant_key VARCHAR(64) NOT NULL,
+  policy_version INT NOT NULL,
+  after_record_version INT NOT NULL,
+  actor_id BIGINT NOT NULL,
+  actor_name VARCHAR(64) NOT NULL,
+  changed_at DATETIME NOT NULL,
+  request_key VARCHAR(36) NOT NULL,
+  request_hash CHAR(64) NOT NULL,
+  preceding_extension_id BIGINT NOT NULL,
+  snapshot_data TEXT NOT NULL,
+  changes_json TEXT NOT NULL,
+  period_start DATETIME DEFAULT NULL,
+  period_end DATETIME DEFAULT NULL,
+  segments_json TEXT NOT NULL,
+  consent_json TEXT DEFAULT NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uk_amendment_version (policy_id,policy_version,after_record_version),
+  UNIQUE KEY uk_amendment_request (tenant_key,actor_id,request_key),
+  CONSTRAINT fk_amendment_policy FOREIGN KEY (policy_id,tenant_key) REFERENCES policy_apply(id,tenant_key),
+  CONSTRAINT fk_amendment_round FOREIGN KEY (policy_id,policy_version) REFERENCES policy_audit_log(policy_id,version),
+  CONSTRAINT fk_amendment_actor FOREIGN KEY (actor_id,tenant_key) REFERENCES user_info(id,tenant_key),
+  CONSTRAINT ck_amendment_change CHECK (after_record_version>0 AND snapshot_data IS JSON OBJECT
+    AND changes_json IS JSON ARRAY AND changes_json<>'[]' AND segments_json IS JSON ARRAY),
+  CONSTRAINT ck_amendment_time CHECK ((period_start IS NULL AND period_end IS NULL AND consent_json IS NULL)
+    OR (period_start IS NOT NULL AND period_end IS NOT NULL AND period_start<period_end
+      AND consent_json IS NOT NULL AND consent_json IS JSON OBJECT))
 );
 
 CREATE TABLE `policy_goods_detail` (
@@ -265,7 +355,7 @@ CREATE TABLE `policy_goods_detail` (
   CONSTRAINT `fk_policy_goods_sku`
     FOREIGN KEY (`goods_id`, `spu_id`, `ram`, `rom`) REFERENCES `goods` (`id`, `spu_id`, `ram`, `rom`),
   CONSTRAINT `ck_policy_goods_platform` CHECK (
-    `platform_code` IN ('KUAISHOU', 'PDD', 'JD', 'DOUYIN', 'TMALL', 'TAOBAO', 'ZHAOSHANG', 'DEWU', 'UNICOM', 'GOV_ENTERPRISE')
+    `platform_code` IN ('KUAISHOU', 'PDD', 'JD', 'DOUYIN', 'TMALL', 'TAOBAO', 'ZHAOSHANG', 'DEWU', 'UNICOM', 'YUN_UNICOM', 'GOV_ENTERPRISE')
   ),
   CONSTRAINT `ck_policy_goods_memory` CHECK (
     REGEXP_LIKE(`ram`, '^[1-9][0-9]{0,7}GB$', 'c') AND RIGHT(`ram`, 2) = 'GB'
@@ -316,6 +406,20 @@ CREATE TABLE `goods_sync_job` (
   ),
   CONSTRAINT `ck_job_page` CHECK (`page_size` BETWEEN 1 AND 50),
   CONSTRAINT `ck_job_blockup` CHECK (`include_blockup` IN (0, 1))
+);
+
+CREATE TABLE `goods_sync_stage_item` (
+  `job_id` BIGINT NOT NULL,
+  `page_no` INT NOT NULL,
+  `row_no` TINYINT NOT NULL,
+  `sku_id` VARCHAR(19) NOT NULL,
+  `payload` CLOB NOT NULL,
+  PRIMARY KEY (`job_id`, `page_no`, `row_no`),
+  KEY `idx_sync_stage_sku` (`job_id`, `sku_id`),
+  CONSTRAINT `fk_sync_stage_job` FOREIGN KEY (`job_id`) REFERENCES `goods_sync_job` (`id`),
+  CONSTRAINT `ck_sync_stage_position` CHECK (`page_no` >= 1 AND `row_no` BETWEEN 0 AND 49),
+  CONSTRAINT `ck_sync_stage_sku` CHECK (REGEXP_LIKE(`sku_id`, '^[1-9][0-9]{0,18}$')),
+  CONSTRAINT `ck_sync_stage_payload` CHECK (`payload` IS JSON OBJECT)
 );
 
 CREATE TABLE `catalog_clean_job` (
@@ -600,4 +704,70 @@ CREATE TABLE policy_review_delivery (
   CONSTRAINT ck_review_delivery_status CHECK (delivery_status IN ('PENDING','SENDING','SENT','RETRY','UNKNOWN','FAILED','CANCELLED')),
   CONSTRAINT ck_review_delivery_attempts CHECK (attempts >= 0),
   CONSTRAINT ck_review_delivery_payload CHECK (payload_json IS JSON OBJECT)
+);
+
+CREATE TABLE policy_subsidy_detail (
+  政策编号       VARCHAR(32)   NOT NULL,
+  政策名         VARCHAR(1024) NOT NULL,
+  商品名称       VARCHAR(512)  NOT NULL DEFAULT '',
+  品牌           VARCHAR(50)   NOT NULL,
+  系列           VARCHAR(64)   NOT NULL,
+  型号           VARCHAR(100)  NOT NULL,
+  适用范围       ENUM('配置通用','指定商品','通用排除') NOT NULL,
+  开始时间       DATETIME(0)   NOT NULL,
+  截止时间       DATETIME(0)   NOT NULL,
+  渠道           ENUM('零售补贴','百亿补贴') NOT NULL,
+  平台           VARCHAR(32)   NOT NULL,
+  核销类型       ENUM('销售','激活') DEFAULT NULL,
+  补贴方式       ENUM('固定金额','比例') DEFAULT NULL,
+  固定金额元     DECIMAL(10,2) DEFAULT NULL,
+  补贴比例       DECIMAL(5,2)  DEFAULT NULL,
+  计算基数       ENUM('零售价','政策价','到手价','地补实际','商家配控') DEFAULT NULL,
+  补贴上限元     DECIMAL(10,2) DEFAULT NULL,
+  适用国补       TINYINT       DEFAULT NULL,
+  适用地补       TINYINT       DEFAULT NULL,
+  适用自补       TINYINT       DEFAULT NULL,
+  是否预估       TINYINT       DEFAULT NULL,
+  平台申报数量   INT           DEFAULT NULL,
+  是否为内容场   TINYINT       DEFAULT NULL,
+
+  -- H2 直接按完整名称模拟 MySQL 的名称摘要唯一键。
+  UNIQUE KEY uq_policy_scope (政策编号, 渠道, 平台, 适用范围, 开始时间, 政策名, 商品名称, 品牌, 系列, 型号),
+  KEY ix_bi_lookup (政策名, 渠道, 平台, 开始时间, 截止时间),
+
+  -- H2 使用 Java 正则的 Unicode 空白类，对应 MySQL 的 [[:space:]]。
+  CONSTRAINT ck_policy_subsidy_detail_dimensions CHECK (
+    REGEXP_LIKE(品牌, '(?U)\S') AND REGEXP_LIKE(系列, '(?U)\S') AND REGEXP_LIKE(型号, '(?U)\S')
+  ),
+  CONSTRAINT ck_policy_subsidy_detail_identity CHECK (
+    CHAR_LENGTH(TRIM(政策编号)) > 0 AND CHAR_LENGTH(TRIM(政策名)) > 0
+    AND CHAR_LENGTH(TRIM(平台)) > 0 AND 开始时间 <= 截止时间
+    AND ((适用范围 = '配置通用' AND OCTET_LENGTH(商品名称) = 0)
+      OR (适用范围 IN ('指定商品','通用排除') AND CHAR_LENGTH(TRIM(商品名称)) > 0))
+  ),
+  CONSTRAINT ck_policy_subsidy_detail_subsidy CHECK (
+    (适用范围 = '通用排除' AND 补贴方式 IS NULL AND 固定金额元 IS NULL AND 补贴比例 IS NULL
+      AND 计算基数 IS NULL AND 补贴上限元 IS NULL)
+    OR (适用范围 <> '通用排除' AND 补贴方式 IS NOT NULL AND (
+      (补贴方式 = '固定金额' AND 固定金额元 IS NOT NULL AND 固定金额元 >= 0
+        AND 补贴比例 IS NULL AND 计算基数 IS NULL AND 补贴上限元 IS NULL)
+      OR (补贴方式 = '比例' AND 固定金额元 IS NULL
+        AND 补贴比例 IS NOT NULL AND 补贴比例 >= 0 AND 计算基数 IS NOT NULL
+        AND 补贴上限元 IS NOT NULL AND 补贴上限元 >= 0)
+    ))
+  ),
+  CONSTRAINT ck_policy_subsidy_detail_verification CHECK (
+    ((渠道 = '零售补贴' AND 核销类型 IS NOT NULL AND 核销类型 IN ('销售','激活')
+        AND 是否为内容场 IS NOT NULL AND 是否为内容场 IN (0,1))
+      OR (渠道 = '百亿补贴' AND 核销类型 IS NULL AND 平台 <> '云联通' AND 是否为内容场 IS NULL))
+    AND (
+      ((适用范围 = '通用排除' OR 渠道 = '百亿补贴')
+        AND 适用国补 IS NULL AND 适用地补 IS NULL AND 适用自补 IS NULL AND 是否预估 IS NULL)
+      OR (适用范围 <> '通用排除' AND 渠道 = '零售补贴'
+        AND 适用国补 IS NOT NULL AND 适用国补 IN (0,1) AND 适用地补 IS NOT NULL AND 适用地补 IN (0,1)
+        AND 适用自补 IS NOT NULL AND 适用自补 IN (0,1)
+        AND 是否预估 IS NOT NULL AND 是否预估 IN (0,1))
+    )
+  ),
+  CONSTRAINT ck_policy_subsidy_detail_quantity CHECK (平台申报数量 IS NULL OR (适用范围 = '指定商品' AND 平台申报数量 >= 0))
 );

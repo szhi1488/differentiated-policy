@@ -45,7 +45,7 @@ public interface CatalogCleaningMapper {
     String COMPLETED_IMPORT =
             """
          AND EXISTS (SELECT 1 FROM goods_sync_job synced
-           WHERE synced.id = item.last_seen_job_id AND synced.status IN ('SUCCEEDED', 'CANCELLED'))
+           WHERE synced.id = item.last_seen_job_id AND synced.status = 'SUCCEEDED')
         """;
     String ELIGIBLE =
             COMPLETED_IMPORT

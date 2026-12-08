@@ -3,6 +3,7 @@ package com.company.policy.controller;
 import com.company.policy.common.exception.ApiException;
 import com.company.policy.dto.CatalogGoodsQuery;
 import com.company.policy.dto.CatalogGoodsQuery.Configuration;
+import com.company.policy.dto.CatalogOptionQuery;
 import com.company.policy.service.CatalogGoodsService;
 import com.company.policy.service.LoginSessionService;
 import com.company.policy.vo.ApplicantCatalogResponse;
@@ -37,17 +38,25 @@ public class ApplicantCatalogController {
     }
 
     @GetMapping("/options")
-    @Operation(summary = "读取在售品牌、系列、机型版本和配置", description = "下级选项受传入的上级 ID 限制。")
+    @Operation(
+            summary = "按层读取在售商品的目录选项",
+            description =
+                    "仅返回 level 指定的品牌、系列、机型或配置，其他列表为空。可用品牌、系列和机型 ID 限定范围。省略 level 时按最具体的已选层级返回下一级，无条件时只返回品牌。")
+    @ApiResponse(responseCode = "200", description = "在售商品的目录选项", useReturnTypeSchema = true)
     public Options options(
+            @RequestParam(required = false) CatalogOptionQuery.Level level,
             @RequestParam(required = false) Long brandId,
             @RequestParam(required = false) Long seriesId,
             @RequestParam(required = false) Long spuId,
             HttpServletRequest request) {
-        return goods.onSaleOptions(sessions.requireLogin(request).user(), brandId, seriesId, spuId);
+        return goods.onSaleOptions(
+                sessions.requireLogin(request).user(),
+                new CatalogOptionQuery(level, brandId, seriesId, spuId));
     }
 
     @GetMapping("/subsidy-options")
-    @Operation(summary = "读取机型补贴查询的目录选项", description = "采购在本人负责的品牌内查询。可见目录包含已下架、停产机型的系列、版本和配置。")
+    @Operation(summary = "读取机型补贴查询的目录选项", description = "采购在本人负责的品牌内查询。可见目录包含已下架、停产商品所属的系列、机型和配置。")
+    @ApiResponse(responseCode = "200", description = "机型补贴的目录选项", useReturnTypeSchema = true)
     public Options subsidyOptions(HttpServletRequest request) {
         return goods.subsidyOptions(sessions.requireLogin(request).user());
     }
@@ -56,7 +65,8 @@ public class ApplicantCatalogController {
     @Operation(
             summary = "分页查看在售商品",
             description =
-                    "按品牌、系列、机型版本和关键词筛选。可成对传 RAM 和 ROM，或重复传 configuration=机型ID/RAM/ROM 以匹配任一配置。页码从 1 开始，每页最多 100 件，按商品 ID 升序。")
+                    "按品牌、系列、机型和关键词筛选。可成对传 RAM 和 ROM，或重复传 configuration=机型ID/RAM/ROM 以匹配任一配置。页码从 1 开始，每页最多 100 件，按商品 ID 升序。")
+    @ApiResponse(responseCode = "200", description = "可选在售商品的分页结果", useReturnTypeSchema = true)
     public PageResponse<ApplicantCatalogResponse> goods(
             @RequestParam(required = false) Long brandId,
             @RequestParam(required = false) Long seriesId,

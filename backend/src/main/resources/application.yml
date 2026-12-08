@@ -27,6 +27,7 @@ mybatis-plus:
   global-config:
     banner: false
 server:
+  shutdown: graceful
   address: ${SERVER_ADDRESS:127.0.0.1}
   port: ${SERVER_PORT:8080}
   servlet:
@@ -64,6 +65,13 @@ jackyun:
   clean-poll-interval-ms: ${JACKYUN_CLEAN_POLL_INTERVAL_MS:2000}
   request-timeout-seconds: ${JACKYUN_REQUEST_TIMEOUT_SECONDS:20}
 policy:
+  finance-sync:
+    enabled: ${POLICY_FINANCE_SYNC_ENABLED:false}
+    db-url: ${POLICY_FINANCE_SYNC_DB_URL:}
+    db-username: ${POLICY_FINANCE_SYNC_DB_USERNAME:}
+    db-password: ${POLICY_FINANCE_SYNC_DB_PASSWORD:}
+    poll-ms: ${POLICY_FINANCE_SYNC_POLL_MS:3000}
+    reconcile-cron: "${POLICY_FINANCE_SYNC_RECONCILE_CRON:0 15 3 * * *}"
   review-delivery-enabled: ${POLICY_REVIEW_DELIVERY_ENABLED:false}
   review-delivery-poll-ms: ${POLICY_REVIEW_DELIVERY_POLL_MS:3000}
   storage:

@@ -20,9 +20,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 class PolicyRouteSummaryTest {
     private static final LocalDateTime START = LocalDateTime.of(2026, 12, 1, 0, 0);
     private static final LocalDateTime END = START.plusDays(5).minusSeconds(1);
-    private static final Scope JD = new Scope("JD", 8001L, null, null, null);
+    private static final Scope JD = Scope.forGoods("RETAIL", "JD", 8001L);
     private static final Product WHITE =
-            new Product("8001", null, "浮光白", "5", "Reno17 Pro", null, "12GB", "256GB");
+            new Product("8001", null, "浮光白", "5", "Reno17 Pro 至尊版", "12GB", "256GB");
     private static final SubsidyPlan FIXED =
             new SubsidyPlan("f", "FIXED", "20.10", null, null, null);
 
@@ -89,12 +89,12 @@ class PolicyRouteSummaryTest {
     }
 
     @Test
-    void retainsTheHistoricalRatioCapWhenMixingOldAndNewPlans() {
+    void showsTheDeclaredRatioAndItsPerUnitAmountCapWhenMixedWithFixedPolicies() {
         var old =
                 policy(
                         "A",
                         1,
-                        new SubsidyPlan("old", "RATIO", null, "120.50", "5.25", "POLICY_PRICE"),
+                        new SubsidyPlan("old", "RATIO", null, "2.75", "5.25", "POLICY_PRICE"),
                         0);
         var proposed = policy("B", 1, FIXED, 0);
         var original = List.of(old, proposed);
@@ -104,18 +104,18 @@ class PolicyRouteSummaryTest {
                 PolicyExecutionChange.compare(
                         "RETAIL", JD, START, END, original, List.of(proposed));
         assertThat(PolicyRouteSummary.from(List.of(change), List.of()).summary())
-                .contains("取消与A", "按政策价的 5.25%", "上限 120.5 元", "数量 0 台", "保留B", "20.1 元/台")
+                .contains("取消与A", "按政策价的 5.25%，每台补贴上限 2.75 元", "数量 0 台", "保留B", "20.1 元/台")
                 .doesNotContain("合计");
     }
 
     @Test
     void onlyChangedPlatformsFeatureInTheSummaryAndSubsidiesRemainSeparate() {
-        var a = policy("ZC-000096", 1, new SubsidyPlan("f", "FIXED", "20.10", "50", null, null), 0);
+        var a = policy("ZC-000096", 1, FIXED, 0);
         var b =
                 policy(
                         "ZC-000128",
                         2,
-                        new SubsidyPlan("p", "RATIO", null, null, "3.20", "HAND_PRICE"),
+                        new SubsidyPlan("p", "RATIO", null, "50.00", "3.20", "HAND_PRICE"),
                         null);
         var jd =
                 PolicyExecutionChange.compare(
@@ -123,7 +123,7 @@ class PolicyRouteSummaryTest {
         var tb =
                 PolicyExecutionChange.compare(
                         "RETAIL",
-                        new Scope("TAOBAO", 8001L, null, null, null),
+                        Scope.forGoods("RETAIL", "TAOBAO", 8001L),
                         START,
                         END,
                         List.of(a),
@@ -135,15 +135,14 @@ class PolicyRouteSummaryTest {
         assertThat(result.summary())
                 .contains(
                         "京东零售",
-                        "Reno17 Pro 12GB+256GB 浮光白",
+                        "Reno17 Pro 至尊版 12GB+256GB 浮光白",
                         "2026-12-01 00:00:00",
                         "2026-12-05 23:59:59",
                         "保留ZC-000096",
                         "20.1 元/台",
-                        "上限 50 元",
                         "数量 0 台",
                         "新增叠加ZC-000128",
-                        "按到手价的 3.2%",
+                        "按到手价的 3.2%，每台补贴上限 50 元",
                         "数量未填写",
                         "国补+地补",
                         "销售维度")
@@ -242,9 +241,9 @@ class PolicyRouteSummaryTest {
                         true);
         var adjustment =
                 new Adjustment(
-                        new Target("27", "127", PolicyApplicabilityEvaluator.time(originalEnd), 3),
+                        new Target("27", "127", PolicyTimes.formatTime(originalEnd), 3),
                         shortened.policyCode(),
-                        PolicyApplicabilityEvaluator.time(shortenedEnd),
+                        PolicyTimes.formatTime(shortenedEnd),
                         false,
                         true);
         var summary =
@@ -268,14 +267,14 @@ class PolicyRouteSummaryTest {
         var policy = policy(id, 1, FIXED, 0);
         return new Policy(
                 id,
-                PolicyBatchExtensions.policyCode(Long.parseLong(id)),
+                PolicyNumber.format(Long.parseLong(id)),
                 1,
                 auditId,
                 auditId == null,
                 null,
                 null,
-                PolicyApplicabilityEvaluator.time(START),
-                PolicyApplicabilityEvaluator.time(end),
+                PolicyTimes.formatTime(START),
+                PolicyTimes.formatTime(end),
                 policy.verifyType(),
                 policy.sceneTypes(),
                 policy.selections());
@@ -326,16 +325,16 @@ class PolicyRouteSummaryTest {
     }
 
     @Test
-    void bindingCapSuppressesArithmeticTotalAndUnlimitedDetailsSurviveThePreviewLimit() {
+    void fixedPoliciesAddTheirPerUnitAmountsOnEachOfThePreviewedSegments() {
         var a = policy("A", 1, FIXED, 0);
-        var b = policy("B", 1, new SubsidyPlan("c", "FIXED", "30.20", "15", null, null), 0);
+        var b = policy("B", 1, new SubsidyPlan("c", "FIXED", "30.20", null, null, null), 0);
         var segments =
                 java.util.stream.IntStream.range(0, 4)
                         .mapToObj(
                                 i ->
                                         PolicyExecutionChange.compare(
                                                 "BILLION",
-                                                new Scope("PDD", null, 5L, "12GB", "256GB"),
+                                                Scope.forGoods("BILLION", "PDD", 8001L),
                                                 START.plusDays(i),
                                                 START.plusDays(i).plusSeconds(1),
                                                 List.of(a),
@@ -344,8 +343,8 @@ class PolicyRouteSummaryTest {
         var result = PolicyRouteSummary.from(segments, List.of());
         assertThat(result.changes()).hasSize(4);
         assertThat(result.summary())
-                .contains("整组配置", "申报浮光白", "上限 15 元", "另有 1 段")
-                .doesNotContain("合计", "2026-12-04");
+                .contains("浮光白", "固定补贴合计 50.3 元/台", "另有 1 段")
+                .doesNotContain("上限", "2026-12-04");
     }
 
     private static Policy policy(String id, int round, SubsidyPlan plan, Integer quantity) {

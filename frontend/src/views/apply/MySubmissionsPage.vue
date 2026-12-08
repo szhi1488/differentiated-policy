@@ -1,53 +1,56 @@
 <script setup>
+import WorkspacePageHeading from '../../components/WorkspacePageHeading.vue'
 import { inject, onScopeDispose, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/message-box/style/css'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import PolicyEndAdjustmentEditor from './components/PolicyEndAdjustmentEditor.vue'
-import { createRequestId } from '../../utils/request-id'
-import { RequestError } from '../../api/request'
-import {
-  applyPolicyTimeAdjustments,
-  listPolicyTimeAdjustmentOptions,
-  previewPolicyTimeAdjustments,
-} from '../../api/policies'
+import { isWriteOutcomeUnknown } from '../../utils/request-outcome'
+import { usePolicyTimeAdjustments } from '../../composables/usePolicyTimeAdjustments'
 import { usePolicySubmissions } from '../../composables/usePolicySubmissions'
 import {
   CHANNEL_LABELS,
   PLATFORM_LABELS,
   POLICY_STATUS_LABELS,
   POLICY_STATUS_TYPES,
+  EXECUTION_STATUS_LABELS,
+  policyCanWithdraw,
   policyStatusLabel,
   policyIsEditable,
 } from '../../constants/policy'
 import { policyTime } from '../../utils/policy-adapter'
-import { readSubmissionPreview } from '../../utils/policy-applicability'
 import PolicySubmissionCoverage from './components/PolicySubmissionCoverage.vue'
 import PolicySubmissionDrawer from './components/PolicySubmissionDrawer.vue'
+import PolicyWithdrawalDialog from './components/PolicyWithdrawalDialog.vue'
 
 const router = useRouter()
 const { busy, confirming, writing, preparePolicyEdit, deleteDraft } = inject('policyForm')
 const { filters, data, error, loading, refresh, setFilter } = usePolicySubmissions()
 const selected = ref(null)
 const detailOpen = ref(false)
+const detailRevision = ref(0)
+const withdrawal = ref(null)
+const withdrawWriting = ref(false)
 const deleteTarget = ref(null)
-const adjustmentOptions = ref(null)
-const loadingOptions = ref(false)
-const applying = ref(false)
-const optionsError = ref('')
-const scopePreview = ref(null)
-let finishScope
-let approvalRequest
+const {
+  adjustmentOptions,
+  loadingOptions,
+  applying,
+  optionsError,
+  scopePreview,
+  openAdjustment,
+  reviewAdjustments,
+  closeScope,
+  applyAdjustments,
+} = usePolicyTimeAdjustments((count) => {
+  ElMessage.success(`已通过 ${count} 张政策的时间调整`)
+  void refresh()
+})
 let active = true
-let optionsController
-let previewController
-onBeforeRouteLeave(() => !applying.value)
+onBeforeRouteLeave(() => !applying.value && !withdrawWriting.value)
 onScopeDispose(() => {
   active = false
-  optionsController?.abort()
-  previewController?.abort()
-  finishScope?.(null)
 })
 watch(writing, (value, previous) => {
   if (previous === 'delete' && value !== 'delete') {
@@ -65,102 +68,16 @@ function openDetail(row) {
   detailOpen.value = true
 }
 
-async function loadAdjustmentOptions() {
-  optionsController = new AbortController()
-  const result = await listPolicyTimeAdjustmentOptions(optionsController.signal)
-  if (!Array.isArray(result)) {
-    throw new Error('未能读取可调整的政策，请重试。')
+function refreshWithdrawal() {
+  if (selected.value?.id === withdrawal.value?.id) {
+    detailRevision.value++
   }
-  if (active) {
-    adjustmentOptions.value = result
-  }
+  void refresh()
 }
-
-async function openAdjustment() {
-  if (loadingOptions.value || adjustmentOptions.value) {
-    return
-  }
-  approvalRequest = null
-  loadingOptions.value = true
-  optionsError.value = ''
-  try {
-    await loadAdjustmentOptions()
-  } catch (cause) {
-    if (active) {
-      optionsError.value = cause.message
-    }
-  } finally {
-    loadingOptions.value = false
-  }
-}
-
-async function reviewAdjustments(changes) {
-  approvalRequest = null
-  previewController = new AbortController()
-  try {
-    const preview = await previewPolicyTimeAdjustments(changes, previewController.signal)
-    if (!active) {
-      return false
-    }
-    const coverage = readSubmissionPreview(preview)
-    if (!preview.confirmationToken) {
-      throw new Error('未收到本次调整的确认凭证，请重新核对。')
-    }
-    const decisions = coverage
-      ? await new Promise((resolve) => {
-          finishScope = resolve
-          scopePreview.value = coverage
-        })
-      : []
-    if (!decisions || !active) {
-      return false
-    }
-    approvalRequest = {
-      body: { endAdjustments: changes, confirmationToken: preview.confirmationToken, decisions },
-      key: createRequestId(),
-    }
-    return true
-  } catch (cause) {
-    if (cause.status === 409 && active) {
-      await loadAdjustmentOptions()
-    }
-    throw cause
-  }
-}
-
-function closeScope(decisions) {
-  scopePreview.value = null
-  finishScope(decisions)
-  finishScope = null
-}
-
-async function applyAdjustments() {
-  applying.value = true
-  try {
-    const { body, key } = approvalRequest
-    const approved = await applyPolicyTimeAdjustments(body, key)
-    if (
-      !Array.isArray(approved) ||
-      approved.length !== body.endAdjustments.length ||
-      !body.endAdjustments.every(({ target }) =>
-        approved.some((record) => record?.id === target.policyId && record.status === 'APPROVED'),
-      )
-    ) {
-      throw new RequestError('调整回执不完整。', 'parse')
-    }
-    ElMessage.success(`已通过 ${body.endAdjustments.length} 张政策的时间调整`)
-    void refresh()
-  } catch (cause) {
-    if (cause.status === 409) {
-      await loadAdjustmentOptions()
-    }
-    if (['network', 'timeout', 'parse'].includes(cause.kind) || cause.status >= 500) {
-      throw new Error('调整结果待核对。再次确认将使用同一个提交编号。')
-    }
-    throw cause
-  } finally {
-    applying.value = false
-  }
+function finishWithdrawal() {
+  refreshWithdrawal()
+  withdrawal.value = null
+  ElMessage.success('本轮申请已撤回')
 }
 
 async function edit(row) {
@@ -198,7 +115,7 @@ async function removeDraft(row) {
     }
   } catch (cause) {
     if (active) {
-      const unknown = ['network', 'timeout', 'parse'].includes(cause.kind) || cause.status >= 500
+      const unknown = isWriteOutcomeUnknown(cause)
       ElMessage.error(unknown ? '删除结果待核对，请刷新列表确认。' : cause.message)
     }
   } finally {
@@ -209,100 +126,126 @@ async function removeDraft(row) {
 
 <template>
   <section class="submissions-panel" aria-labelledby="submissions-title">
-    <header class="submissions-header">
-      <h2 id="submissions-title">我的提交</h2>
-      <el-button @click="refresh">刷新</el-button>
+    <header class="submissions-header workspace-page-banner">
+      <WorkspacePageHeading title="我的提交" heading-id="submissions-title" icon="list" />
+      <div class="submissions-actions">
+        <el-button @click="refresh">刷新</el-button>
+        <el-button
+          class="submissions-adjust"
+          type="primary"
+          :loading="loadingOptions"
+          :disabled="busy || confirming"
+          @click="openAdjustment"
+        >
+          调整政策时间
+        </el-button>
+      </div>
     </header>
 
-    <div class="submissions-filters">
-      <el-select
-        v-for="{ key, label, options } in filterOptions"
-        :key="key"
-        :model-value="filters[key]"
-        :aria-label="label"
-        :placeholder="`全部${label}`"
-        clearable
-        @update:model-value="setFilter(key, $event)"
-      >
-        <el-option v-for="(name, value) in options" :key="value" :label="name" :value="value" />
-      </el-select>
-      <el-button
-        class="submissions-adjust"
-        type="primary"
-        :loading="loadingOptions"
-        :disabled="busy || confirming"
-        @click="openAdjustment"
-      >
-        调整政策时间
-      </el-button>
+    <div class="submissions-list">
+      <div class="submissions-filters">
+        <el-select
+          v-for="{ key, label, options } in filterOptions"
+          :key="key"
+          :model-value="filters[key]"
+          :aria-label="label"
+          :placeholder="`全部${label}`"
+          clearable
+          @update:model-value="setFilter(key, $event)"
+        >
+          <el-option v-for="(name, value) in options" :key="value" :label="name" :value="value" />
+        </el-select>
+      </div>
+      <el-alert
+        v-if="optionsError"
+        :title="optionsError"
+        type="error"
+        :closable="false"
+        show-icon
+      />
+
+      <p v-if="loading" class="submissions-message" role="status">正在读取申请…</p>
+      <el-alert v-else-if="error" type="error" :closable="false" show-icon :title="error.message" />
+      <el-empty v-else-if="!data?.items.length" description="没有符合条件的申请" :image-size="90" />
+      <template v-else>
+        <el-table :data="data.items" row-key="id">
+          <el-table-column prop="policyCode" label="申请单号" min-width="196" />
+          <el-table-column label="申请状态" width="120">
+            <template #default="{ row }">
+              <el-tag :type="POLICY_STATUS_TYPES[row.status]">
+                {{ policyStatusLabel(row) }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="执行状态" width="90">
+            <template #default="{ row }">
+              {{ EXECUTION_STATUS_LABELS[row.executionStatus] ?? '—' }}
+            </template>
+          </el-table-column>
+          <el-table-column label="渠道" width="110">
+            <template #default="{ row }">{{ CHANNEL_LABELS[row.perspective] }}</template>
+          </el-table-column>
+          <el-table-column label="整单平台" min-width="135">
+            <template #default="{ row }">
+              {{
+                row.selectedPlatforms.map((code) => PLATFORM_LABELS[code] ?? code).join('、') || '—'
+              }}
+            </template>
+          </el-table-column>
+          <el-table-column label="更新时间" width="174">
+            <template #default="{ row }">
+              {{ policyTime(row.updatedAt).replace('T', ' ') }}
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" fixed="right" width="195">
+            <template #default="{ row }">
+              <el-button link type="primary" @click="openDetail(row)">详情</el-button>
+              <el-button
+                v-if="policyCanWithdraw(row)"
+                link
+                type="danger"
+                :disabled="busy || confirming"
+                @click="withdrawal = row"
+              >
+                撤回申请
+              </el-button>
+              <el-button
+                v-if="policyIsEditable(row.status)"
+                link
+                type="primary"
+                :disabled="busy || confirming"
+                @click="edit(row)"
+              >
+                继续编辑
+              </el-button>
+              <el-button
+                v-if="row.status === 'DRAFT' && row.submissionVersion === 0"
+                link
+                type="danger"
+                :disabled="busy || confirming"
+                :loading="writing === 'delete' && deleteTarget === row.id"
+                :aria-label="`删除草稿 ${row.policyCode}`"
+                @click="removeDraft(row)"
+              >
+                删除
+              </el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+
+        <footer class="submissions-footer">
+          <span>共 {{ data.total }} 条</span>
+          <el-pagination
+            v-if="data.total > data.pageSize"
+            v-model:current-page="filters.page"
+            :page-size="data.pageSize"
+            :total="data.total"
+            :pager-count="5"
+            layout="prev, pager, next"
+          />
+        </footer>
+      </template>
     </div>
-    <el-alert v-if="optionsError" :title="optionsError" type="error" :closable="false" show-icon />
-
-    <p v-if="loading" class="submissions-message" role="status">正在读取申请…</p>
-    <el-alert v-else-if="error" type="error" :closable="false" show-icon :title="error.message" />
-    <el-empty v-else-if="!data?.items.length" description="没有符合条件的申请" :image-size="90" />
-    <template v-else>
-      <el-table :data="data.items" row-key="id">
-        <el-table-column prop="policyCode" label="申请单号" min-width="196" />
-        <el-table-column label="状态" width="120">
-          <template #default="{ row }">
-            <el-tag :type="POLICY_STATUS_TYPES[row.status]">
-              {{ policyStatusLabel(row) }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column label="渠道" width="110">
-          <template #default="{ row }">{{ CHANNEL_LABELS[row.perspective] }}</template>
-        </el-table-column>
-        <el-table-column label="整单平台" min-width="135">
-          <template #default="{ row }">
-            {{
-              row.selectedPlatforms.map((code) => PLATFORM_LABELS[code] ?? code).join('、') || '—'
-            }}
-          </template>
-        </el-table-column>
-        <el-table-column label="更新时间" width="174">
-          <template #default="{ row }">{{ policyTime(row.updatedAt).replace('T', ' ') }}</template>
-        </el-table-column>
-        <el-table-column label="操作" fixed="right" width="195">
-          <template #default="{ row }">
-            <el-button link type="primary" @click="openDetail(row)">详情</el-button>
-            <el-button
-              v-if="policyIsEditable(row.status)"
-              link
-              type="primary"
-              :disabled="busy || confirming"
-              @click="edit(row)"
-            >
-              继续编辑
-            </el-button>
-            <el-button
-              v-if="row.status === 'DRAFT' && row.submissionVersion === 0"
-              link
-              type="danger"
-              :disabled="busy || confirming"
-              :loading="writing === 'delete' && deleteTarget === row.id"
-              :aria-label="`删除草稿 ${row.policyCode}`"
-              @click="removeDraft(row)"
-            >
-              删除
-            </el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-
-      <footer class="submissions-footer">
-        <span>共 {{ data.total }} 条</span>
-        <el-pagination
-          v-if="data.total > data.pageSize"
-          v-model:current-page="filters.page"
-          :page-size="data.pageSize"
-          :total="data.total"
-          :pager-count="5"
-          layout="prev, pager, next"
-        />
-      </footer>
-    </template>
 
     <PolicyEndAdjustmentEditor
       v-if="adjustmentOptions"
@@ -328,24 +271,36 @@ async function removeDraft(row) {
       destroy-on-close
     >
       <PolicySubmissionDrawer
-        :key="selected.id"
+        :key="`${selected.id}/${detailRevision}`"
         :id="selected.id"
         :edit-disabled="busy || confirming"
         @edit="edit"
+        @withdraw="withdrawal = $event"
       />
     </el-drawer>
+    <PolicyWithdrawalDialog
+      v-if="withdrawal"
+      :policy="withdrawal"
+      @close="withdrawal = null"
+      @withdrawn="finishWithdrawal"
+      @refresh="refreshWithdrawal"
+      @writing="withdrawWriting = $event"
+    />
   </section>
 </template>
 
 <style scoped>
 .submissions-panel {
-  padding: clamp(14px, 2vw, 24px);
+  display: grid;
+  gap: 12px;
   min-width: 0;
-  min-height: 400px;
-  border: 1px solid var(--el-border-color-light);
-  border-radius: 10px;
+}
+.submissions-list {
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--erp-border);
+  border-radius: var(--erp-panel-radius);
   background: #fff;
-  overflow: hidden;
 }
 .submissions-header,
 .submissions-footer {
@@ -355,23 +310,24 @@ async function removeDraft(row) {
   gap: 12px;
   flex-wrap: wrap;
 }
-.submissions-header h2 {
-  margin: 0;
-  font-size: 18px;
+.submissions-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 .submissions-filters {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  margin: 18px 0;
+  margin-bottom: 14px;
 }
 .submissions-filters .el-select {
   flex: 0 1 156px;
   max-width: 100%;
 }
-.submissions-adjust {
-  margin-inline-start: auto;
+.submissions-actions .el-button {
+  margin: 0;
 }
 @media (max-width: 660px) {
   .submissions-filters .el-select {

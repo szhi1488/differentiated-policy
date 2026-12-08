@@ -1,8 +1,6 @@
 package com.company.policy.service.impl;
 
-import static com.company.policy.service.impl.PolicyApplyServiceImpl.formatTime;
-import static com.company.policy.service.impl.PolicyApplyServiceImpl.now;
-import static com.company.policy.service.impl.PolicyApplyServiceImpl.policyNumber;
+import static com.company.policy.support.policy.PolicyTimes.formatTime;
 
 import com.company.policy.common.exception.ApiException;
 import com.company.policy.dto.ChannelPlatform;
@@ -18,23 +16,31 @@ import com.company.policy.mapper.PolicyReviewMapper;
 import com.company.policy.mapper.PolicyTimeChangeMapper;
 import com.company.policy.mapper.UserPlatformMapper;
 import com.company.policy.service.PolicyCoverageService;
+import com.company.policy.support.policy.PolicyAmendmentScope;
 import com.company.policy.support.policy.PolicyApplicabilityEvaluator;
 import com.company.policy.support.policy.PolicyBatchExtensions;
+import com.company.policy.support.policy.PolicyBatchExtensions.Planned;
+import com.company.policy.support.policy.PolicyClosureProjection;
 import com.company.policy.support.policy.PolicyConfirmation;
 import com.company.policy.support.policy.PolicyEffectivePeriods;
 import com.company.policy.support.policy.PolicyEndTimes;
+import com.company.policy.support.policy.PolicyExecutionState;
 import com.company.policy.support.policy.PolicyFormValidation;
+import com.company.policy.support.policy.PolicyNumber;
 import com.company.policy.support.policy.PolicyRouteSummary;
 import com.company.policy.support.policy.PolicySnapshotCodec;
 import com.company.policy.support.policy.PolicyTimelineBuilder;
+import com.company.policy.support.policy.PolicyTimes;
 import com.company.policy.support.policy.PolicyWorkflowProposals;
 import com.company.policy.vo.PolicyApplicability;
 import com.company.policy.vo.PolicyApplicability.AdjustmentOption;
 import com.company.policy.vo.PolicyResponse.Snapshot;
 import com.company.policy.vo.PolicyReviewResponse.Applied;
 import com.company.policy.vo.PolicyReviewResponse.Effective;
+import com.company.policy.vo.PolicyReviewResponse.ExecutionClosure;
 import com.company.policy.vo.PolicyReviewResponse.Winner;
 import com.company.policy.vo.PolicySubsidyTimeline;
+import com.company.policy.vo.PolicySubsidyTimeline.ConfigurationProduct;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -44,6 +50,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
@@ -57,6 +64,7 @@ class PolicyCoverageServiceImpl implements PolicyCoverageService {
     private final PolicySnapshotCodec snapshots;
     private final PolicyBatchExtensions extensions;
     private final com.fasterxml.jackson.databind.ObjectMapper json;
+    private final PolicyTimes policyTimes;
 
     PolicyCoverageServiceImpl(
             PolicyReviewMapper reviews,
@@ -64,7 +72,9 @@ class PolicyCoverageServiceImpl implements PolicyCoverageService {
             UserPlatformMapper platforms,
             PolicySnapshotCodec snapshots,
             PolicyBatchExtensions extensions,
-            com.fasterxml.jackson.databind.ObjectMapper json) {
+            com.fasterxml.jackson.databind.ObjectMapper json,
+            PolicyTimes policyTimes) {
+        this.policyTimes = policyTimes;
         this.reviews = reviews;
         this.timeChanges = timeChanges;
         this.platforms = platforms;
@@ -74,9 +84,117 @@ class PolicyCoverageServiceImpl implements PolicyCoverageService {
     }
 
     @Override
+    public PolicyAmendmentScope amendmentScope(
+            PolicyApply entry,
+            Snapshot before,
+            Snapshot proposed,
+            String terminalDirection,
+            LocalDateTime terminalEnd,
+            LocalDateTime asOf) {
+        var first =
+                java.util.stream.Stream.of(before, proposed)
+                        .map(s -> PolicyFormValidation.time(s.form().startTime()))
+                        .min(LocalDateTime::compareTo)
+                        .orElseThrow();
+        var last =
+                java.util.stream.Stream.of(before, proposed)
+                        .map(PolicyApplicabilityEvaluator::originalThrough)
+                        .max(LocalDateTime::compareTo)
+                        .orElseThrow();
+        var evaluator = PolicyApplicabilityEvaluator.forClosure(before, first, last);
+        includeHistory(entry.getTenantKey(), 0, before.form().perspective(), asOf, evaluator, true);
+        return PolicyAmendmentScope.calculate(
+                evaluator, before, proposed, terminalDirection, terminalEnd);
+    }
+
+    @Override
+    public PolicyClosureProjection closure(
+            PolicyApply entry, Snapshot approved, LocalDateTime asOf) {
+        var evaluator =
+                PolicyApplicabilityEvaluator.forClosure(
+                        approved,
+                        PolicyFormValidation.time(approved.form().startTime()),
+                        entry.getEndTime());
+        includeHistory(
+                entry.getTenantKey(), 0, approved.form().perspective(), asOf, evaluator, true);
+        return evaluator.closure(approved.id());
+    }
+
+    @Override
+    public List<ExecutionClosure> approvalClosures(
+            PolicyApply entry,
+            Snapshot pending,
+            PolicyAuditLog log,
+            List<Planned> changes,
+            LocalDateTime at) {
+        var terminal =
+                changes.stream()
+                        .filter(p -> PolicyExecutionState.status(p.change().getDirection()) != null)
+                        .toList();
+        if (terminal.isEmpty()) return List.of();
+        var ids = changes.stream().map(p -> p.change().getPolicyId()).toList();
+        var histories = new HashMap<Long, List<PolicyEffectivePeriods.Change>>();
+        for (int i = 0; i < ids.size(); i += 500) {
+            for (var row :
+                    timeChanges.through(
+                            entry.getTenantKey(),
+                            at,
+                            ids.subList(i, Math.min(i + 500, ids.size()))))
+                histories
+                        .computeIfAbsent(row.getAuditLogId(), unused -> new ArrayList<>())
+                        .add(replayChange(row));
+        }
+        // 同秒内本批流水晚于库中已有流水，本批内部仍按实际写入顺序回放；父轮次使用真实审核日志 ID。
+        long sequence = Long.MAX_VALUE - changes.size();
+        for (var plan : changes)
+            histories
+                    .computeIfAbsent(plan.log().getId(), unused -> new ArrayList<>())
+                    .add(replayChange(plan.change(), ++sequence));
+        var adjustedIds =
+                ids.stream().map(Object::toString).collect(java.util.stream.Collectors.toSet());
+        var closures = new ArrayList<ExecutionClosure>();
+        for (var target : terminal) {
+            var row = target.change();
+            var channel = target.source().form().perspective();
+            var before =
+                    PolicyApplicabilityEvaluator.forClosure(
+                            target.source(), row.getEffectiveAt(), row.getPreviousEnd());
+            includeHistory(entry.getTenantKey(), entry.getId(), channel, at, before, true);
+            var after = before.beforeApproval(channel, adjustedIds);
+            for (var plan : changes) {
+                if (!channel.equals(plan.source().form().perspective())) continue;
+                var sourceLog = plan.log();
+                histories
+                        .get(sourceLog.getId())
+                        .forEach(c -> after.includeTimeChange(sourceLog.getId(), c));
+                after.include(
+                        plan.source(),
+                        sourceLog.getId(),
+                        sourceLog.getCreatedAt(),
+                        sourceLog.getAuditTime());
+            }
+            if (channel.equals(pending.form().perspective()))
+                after.include(pending, log.getId(), log.getCreatedAt(), at);
+            after.completeFiledEnds(
+                    missing -> selectedEnds(entry.getTenantKey(), channel, at, missing));
+            var impacts = before.closure(target.source().id(), after).impacts();
+            if (impacts.isEmpty()) throw reconfirmWorkflow();
+            closures.add(
+                    new ExecutionClosure(
+                            target.source().id(),
+                            target.source().policyCode(),
+                            row.getReason(),
+                            row.getDirection(),
+                            formatTime(row.getEffectiveAt()),
+                            impacts));
+        }
+        return List.copyOf(closures);
+    }
+
+    @Override
     public PolicyApplicability applicability(
             PolicyApply entry, Snapshot snapshot, LocalDateTime asOf) {
-        return applicability(entry, snapshot, asOf, asOf, Long.MAX_VALUE);
+        return compareProposals(entry, snapshot, asOf, asOf, Long.MAX_VALUE, null);
     }
 
     @Override
@@ -104,7 +222,7 @@ class PolicyCoverageServiceImpl implements PolicyCoverageService {
         var current = compareProposals(entry, confirmed, asOf, asOf, Long.MAX_VALUE, evaluation);
         if (current.status() == PolicyApplicability.Status.NO_EFFECTIVE_PERIOD) {
             throw new ApiException(
-                    HttpStatus.CONFLICT, "POLICY_NO_EFFECTIVE_PERIOD", "已无可生效时段，请调整截止时间后重新核对。");
+                    HttpStatus.CONFLICT, "POLICY_NO_EFFECTIVE_PERIOD", "本次时段已无法办理，请核对申报起止时间及随单改期。");
         }
         if (PolicyConfirmation.requiresResubmission(consent, current)
                 || !new HashSet<>(consent.comparedRounds())
@@ -181,16 +299,11 @@ class PolicyCoverageServiceImpl implements PolicyCoverageService {
             long auditId,
             Map<Target, AdjustmentOption> options,
             PolicyRouteSummary.Evaluation evaluation,
-            com.company.policy.entity.PolicyConsent consent) {
+            PolicyConsent consent) {
         var proposed = groups.stream().flatMap(List::stream).toList();
         var scopes = new ArrayList<PolicyApplicability.ScopeResult>();
-        var status = PolicyApplicability.Status.DIRECT;
-        var first =
-                proposed.stream()
-                        .map(p -> PolicyFormValidation.time(p.form().startTime()))
-                        .min(LocalDateTime::compareTo)
-                        .orElseThrow();
-        if (first.isBefore(asOf)) first = asOf;
+        boolean noEffectivePeriod = false;
+        String first = null;
         var through =
                 proposed.stream()
                         .map(PolicyApplicabilityEvaluator::originalThrough)
@@ -205,19 +318,26 @@ class PolicyCoverageServiceImpl implements PolicyCoverageService {
                     asOf,
                     evaluator,
                     evaluation != null);
-            scopes.addAll(evaluator.result(options).scopes());
+            var result = evaluator.result(options);
+            if (result.status() == PolicyApplicability.Status.NO_EFFECTIVE_PERIOD)
+                noEffectivePeriod = true;
+            if (first == null || result.effectiveFrom().compareTo(first) < 0)
+                first = result.effectiveFrom();
+            scopes.addAll(result.scopes());
             if (evaluation != null) {
                 evaluator.workflowSegments(consent, options, evaluation);
             }
         }
-        if (!scopes.isEmpty()) status = PolicyApplicability.Status.NEEDS_CONFIRMATION;
-        if (proposed.stream()
-                .anyMatch(p -> PolicyApplicabilityEvaluator.originalThrough(p).isBefore(asOf)))
-            status = PolicyApplicability.Status.NO_EFFECTIVE_PERIOD;
+        var status =
+                noEffectivePeriod
+                        ? PolicyApplicability.Status.NO_EFFECTIVE_PERIOD
+                        : scopes.isEmpty()
+                                ? PolicyApplicability.Status.DIRECT
+                                : PolicyApplicability.Status.NEEDS_CONFIRMATION;
         return new PolicyApplicability(
                 "SNAPSHOT_DATES",
                 formatTime(asOf),
-                formatTime(first),
+                first,
                 formatTime(through),
                 status,
                 status == PolicyApplicability.Status.DIRECT,
@@ -245,7 +365,6 @@ class PolicyCoverageServiceImpl implements PolicyCoverageService {
                         brandId,
                         seriesId)) {
             var start = approvedTime(old.startTime());
-            if (start.isBefore(old.auditTime())) start = old.auditTime();
             var id = Long.toString(old.policyId());
             var auditId = Long.toString(old.auditId());
             var through = old.endTime();
@@ -263,7 +382,7 @@ class PolicyCoverageServiceImpl implements PolicyCoverageService {
                     target,
                     new AdjustmentOption(
                             target,
-                            policyNumber(old.policyId()),
+                            PolicyNumber.format(old.policyId()),
                             canShorten ? formatTime(start.minusSeconds(1)) : null,
                             canShorten ? formatTime(through.minusSeconds(1)) : null,
                             old.perspective(),
@@ -300,6 +419,10 @@ class PolicyCoverageServiceImpl implements PolicyCoverageService {
     }
 
     private PolicyEffectivePeriods.Change replayChange(PolicyTimeChange row) {
+        return replayChange(row, row.getId());
+    }
+
+    private PolicyEffectivePeriods.Change replayChange(PolicyTimeChange row, long order) {
         try {
             var consent = json.readValue(row.getConsentJson(), PolicyConsent.class);
             if (consent == null
@@ -307,15 +430,16 @@ class PolicyCoverageServiceImpl implements PolicyCoverageService {
                     || consent.comparedRounds() == null
                     || consent.decisions() == null) throw reconfirmWorkflow();
             return new PolicyEffectivePeriods.Change(
-                    row.getId(),
-                    "EXTEND".equals(row.getDirection()),
+                    "AMEND".equals(row.getDirection())
+                            ? row.getPrecedingExtensionId()
+                            : ("EXTEND".equals(row.getDirection()) ? order : 0),
+                    row.getDirection(),
                     row.getEffectiveAt(),
                     row.getActualEnd(),
                     row.getChangedAt(),
                     consent.decisions(),
-                    consent.comparedRounds().stream()
-                            .map(PolicyConsent.ComparedRound::policyId)
-                            .collect(java.util.stream.Collectors.toUnmodifiableSet()));
+                    Set.copyOf(consent.comparedRounds()),
+                    "AMEND".equals(row.getDirection()) ? row.getId() : 0);
         } catch (com.fasterxml.jackson.core.JsonProcessingException error) {
             throw reconfirmWorkflow();
         }
@@ -375,21 +499,15 @@ class PolicyCoverageServiceImpl implements PolicyCoverageService {
             long goodsId,
             LocalDateTime requestedAt,
             List<String> brandNames) {
-        var clock = now();
-        var at = requestedAt == null ? clock : requestedAt;
-        var config = reviews.configuration(goodsId);
-        requireReadableBrand(brandNames, config == null ? null : config.brandName());
-        if (config == null) return new Effective(formatTime(at), List.of());
-        PolicyApplicability.Scope scope;
-        if ("RETAIL".equals(channel))
-            scope = new PolicyApplicability.Scope(platform, goodsId, null, null, null);
-        else {
-            scope =
-                    new PolicyApplicability.Scope(
-                            platform, null, config.spuId(), config.ram(), config.rom());
-        }
+        var asOf = policyTimes.now();
+        var at = requestedAt == null ? asOf : requestedAt;
+        var brand = reviews.goodsBrandName(goodsId);
+        requireReadableBrand(brandNames, brand);
+        if (brand == null) return new Effective(formatTime(at), List.of());
+        var scope = PolicyApplicability.Scope.forGoods(channel, platform, goodsId);
         var evaluator = new PolicyApplicabilityEvaluator(channel, scope, at);
-        var history = includeHistory(tenant, 0, channel, at, evaluator, false);
+        // 使用查询办理时已经获批的快照，按申报时段回看指定业务秒。
+        var history = includeHistory(tenant, 0, channel, asOf, evaluator, false);
         var applied =
                 evaluator.effectivePolicies(scope).stream()
                         .map(
@@ -421,10 +539,11 @@ class PolicyCoverageServiceImpl implements PolicyCoverageService {
             long policyId,
             String channel,
             List<PolicyApplicability.Scope> scopes,
-            LocalDateTime at) {
+            LocalDateTime businessAt,
+            LocalDateTime knownAt) {
         if (scopes.isEmpty()) return List.of();
-        var evaluator = new PolicyApplicabilityEvaluator(channel, scopes, at);
-        includeHistory(tenant, 0, channel, at, evaluator, false);
+        var evaluator = new PolicyApplicabilityEvaluator(channel, scopes, businessAt);
+        includeHistory(tenant, 0, channel, knownAt, evaluator, false);
         String id = Long.toString(policyId);
         return scopes.stream()
                 .filter(
@@ -442,14 +561,15 @@ class PolicyCoverageServiceImpl implements PolicyCoverageService {
             List<String> brandNames) {
         if (brandNames != null)
             requireReadableBrand(brandNames, reviews.modelBrandName(query.spuId()));
-        var asOf = now();
-        if (scopes.isEmpty()) return new PolicySubsidyTimeline(formatTime(asOf), 0, List.of());
+        var asOf = policyTimes.now();
+        if (scopes.isEmpty())
+            return new PolicySubsidyTimeline(formatTime(asOf), List.of(), List.of());
         var goods = reviews.configurationGoods(query.spuId(), query.ram(), query.rom());
-        if (goods.isEmpty()) return new PolicySubsidyTimeline(formatTime(asOf), 0, List.of());
+        if (goods.isEmpty()) return new PolicySubsidyTimeline(formatTime(asOf), goods, List.of());
         var index = reviews.timelineIndex(tenant, query, scopes, asOf);
         var ids = timelineAuditIds(index, query.dateFrom(), query.dateTo(), asOf);
-        if (ids.isEmpty())
-            return new PolicySubsidyTimeline(formatTime(asOf), goods.size(), List.of());
+        if (ids.isEmpty()) return new PolicySubsidyTimeline(formatTime(asOf), goods, List.of());
+        var goodsIds = goods.stream().map(ConfigurationProduct::goodsId).toList();
         var timelines = new LinkedHashMap<String, PolicyTimelineBuilder>();
         for (var channel : List.of("RETAIL", "BILLION")) {
             var codes =
@@ -463,19 +583,46 @@ class PolicyCoverageServiceImpl implements PolicyCoverageService {
                         new PolicyTimelineBuilder(
                                 channel,
                                 codes,
-                                query.spuId(),
-                                query.ram(),
-                                query.rom(),
-                                goods,
+                                goodsIds,
                                 query.dateFrom().atStartOfDay(),
                                 query.dateTo().atTime(23, 59, 59),
                                 asOf));
             }
         }
+        includeTimelineHistory(tenant, ids, asOf, timelines);
+        var tracks = timelines.values().stream().flatMap(t -> t.tracks().stream()).toList();
+        return new PolicySubsidyTimeline(formatTime(asOf), goods, tracks);
+    }
+
+    @Override
+    public List<PolicySubsidyTimeline.Track> financeTracks(
+            String tenant,
+            List<PolicyApplicability.Scope> scopes,
+            List<Long> auditIds,
+            LocalDateTime asOf) {
+        var timelines = new LinkedHashMap<String, PolicyTimelineBuilder>();
+        for (var channel : List.of("RETAIL", "BILLION")) {
+            var selected =
+                    scopes.stream().filter(scope -> channel.equals(scope.perspective())).toList();
+            if (!selected.isEmpty())
+                timelines.put(
+                        channel,
+                        new PolicyTimelineBuilder(
+                                channel, selected, LocalDateTime.MIN, LocalDateTime.MAX, asOf));
+        }
+        includeTimelineHistory(tenant, auditIds, asOf, timelines);
+        return timelines.values().stream().flatMap(t -> t.goodsTracks().stream()).toList();
+    }
+
+    private void includeTimelineHistory(
+            String tenant,
+            List<Long> ids,
+            LocalDateTime asOf,
+            Map<String, PolicyTimelineBuilder> timelines) {
         for (int i = 0; i < ids.size(); i += 500) {
             var logs =
-                    reviews.coverageSnapshots(
-                            tenant, ids.subList(i, Math.min(i + 500, ids.size())));
+                    reviews.coverageSnapshotsAt(
+                            tenant, ids.subList(i, Math.min(i + 500, ids.size())), asOf);
             if (logs.isEmpty()) continue;
             for (var row :
                     timeChanges.through(
@@ -493,12 +640,17 @@ class PolicyCoverageServiceImpl implements PolicyCoverageService {
                 var snapshot = snapshots.read(log.getSnapshotData());
                 var timeline = timelines.get(snapshot.form().perspective());
                 if (timeline != null) {
+                    if (log.getOriginalFiledEnd() != null)
+                        timeline.includeFiledEnd(
+                                snapshot.id(), approvedTime(log.getOriginalFiledEnd()));
                     timeline.include(snapshot, log.getId(), log.getCreatedAt(), log.getAuditTime());
                 }
             }
         }
-        var tracks = timelines.values().stream().flatMap(t -> t.tracks().stream()).toList();
-        return new PolicySubsidyTimeline(formatTime(asOf), goods.size(), tracks);
+        timelines.forEach(
+                (channel, timeline) ->
+                        timeline.completeFiledEnds(
+                                missing -> selectedEnds(tenant, channel, asOf, missing)));
     }
 
     private record IndexedPeriod(long id, LocalDate first, LocalDate last) {
@@ -564,7 +716,7 @@ class PolicyCoverageServiceImpl implements PolicyCoverageService {
         var ids = List.copyOf(auditIds);
         for (int offset = 0; offset < ids.size(); offset += 500) {
             var batch = ids.subList(offset, Math.min(offset + 500, ids.size()));
-            var logs = reviews.coverageSnapshots(tenant, batch);
+            var logs = reviews.coverageSnapshotsAt(tenant, batch, asOf);
             if (workflow && logs.size() != batch.size()) throw reconfirmWorkflow();
             if (logs.isEmpty()) continue;
             for (var row :
@@ -579,7 +731,26 @@ class PolicyCoverageServiceImpl implements PolicyCoverageService {
                 history.put(prior.id(), prior);
             }
         }
+        evaluator.completeFiledEnds(missing -> selectedEnds(tenant, channel, asOf, missing));
         return history;
+    }
+
+    private Map<String, LocalDateTime> selectedEnds(
+            String tenant, String channel, LocalDateTime asOf, List<Long> ids) {
+        var ends = new HashMap<String, LocalDateTime>();
+        for (int offset = 0; offset < ids.size(); offset += 500) {
+            var batch = ids.subList(offset, Math.min(offset + 500, ids.size()));
+            for (var row : reviews.selectedPolicyEnds(tenant, channel, asOf, batch)) {
+                var filed = approvedTime(row.filedEnd());
+                if (row.amendedEnd() != null && row.amendedEnd().isAfter(filed))
+                    filed = row.amendedEnd();
+                var extended = row.extendedEnd();
+                ends.put(
+                        Long.toString(row.policyId()),
+                        extended != null && extended.isAfter(filed) ? extended : filed);
+            }
+        }
+        return ends;
     }
 
     private Snapshot replayHistory(
@@ -589,6 +760,8 @@ class PolicyCoverageServiceImpl implements PolicyCoverageService {
             PolicyApplicabilityEvaluator evaluator) {
         try {
             var prior = snapshots.read(log.getSnapshotData());
+            if (log.getOriginalFiledEnd() != null)
+                evaluator.includeFiledEnd(prior.id(), approvedTime(log.getOriginalFiledEnd()));
             if (workflow) {
                 if (!prior.id().equals(String.valueOf(log.getPolicyId()))
                         || prior.submissionVersion() != log.getVersion()

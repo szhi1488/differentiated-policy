@@ -6,7 +6,7 @@
   display: grid;
   gap: 16px;
   min-width: 0;
-  --subsidy-line: #e2eaf5;
+  --subsidy-line: var(--erp-border);
 }
 .model-subsidy-header {
   display: flex;
@@ -15,9 +15,8 @@
 .model-subsidy-surface {
   background: #fff;
   border: 1px solid var(--subsidy-line);
-  border-radius: 9px;
+  border-radius: var(--erp-panel-radius);
   min-width: 0;
-  box-shadow: 0 3px 12px #1f539505;
 }
 .model-subsidy-query {
   padding: 17px 18px;
@@ -72,16 +71,23 @@
   padding: 16px 18px;
   color: #536981;
 }
-.model-subsidy-estimate {
+.model-subsidy-estimate,
+.model-subsidy-content-scene {
   display: inline-block;
   white-space: nowrap;
   padding: 1px 5px;
   border-radius: 3px;
-  color: #594184;
-  background: #eeeafa;
   font-size: 11px;
   font-weight: 500;
   line-height: 1.5;
+}
+.model-subsidy-estimate {
+  color: #594184;
+  background: #eeeafa;
+}
+.model-subsidy-content-scene {
+  color: #155e67;
+  background: #e0f3f3;
 }
 .model-subsidy-fill-key {
   width: 12px;
@@ -113,25 +119,6 @@
   grid-template-areas: 'charts detail';
   align-items: start;
   gap: 16px;
-}
-.model-subsidy-section-heading,
-.model-subsidy-section-heading h2 {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-}
-.model-subsidy-section-heading {
-  justify-content: space-between;
-  flex-wrap: wrap;
-}
-.model-subsidy-section-heading svg {
-  color: #347cff;
-}
-.model-subsidy-detail-at {
-  font-size: 12px;
-  color: #5d6e85;
-  margin: 12px 0;
-  font-variant-numeric: tabular-nums;
 }
 .model-subsidy-source .fixed {
   color: #275eaa;
@@ -196,31 +183,43 @@
   padding: 17px;
   scroll-margin-top: 72px;
 }
+.model-subsidy-decisions > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  list-style: none;
+  font-weight: 600;
+}
+.model-subsidy-configuration ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+  list-style: none;
+  margin: 7px 0 0;
+  padding: 0;
+}
+.model-subsidy-configuration li {
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: #eef3f9;
+  color: #344c69;
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.model-subsidy-decisions > summary::-webkit-details-marker {
+  display: none;
+}
+.model-subsidy-decisions[open] > summary svg {
+  transform: rotate(180deg);
+}
 .model-subsidy-source p {
   margin: 4px 0 0;
   font-size: 12px;
   line-height: 1.6;
   overflow-wrap: anywhere;
-}
-.model-subsidy-detail-card dl {
-  margin: 10px 0 0;
-  display: grid;
-  gap: 4px;
-  font-size: 12px;
-  line-height: 1.6;
-}
-.model-subsidy-detail-card dl > div {
-  display: grid;
-  grid-template-columns: 6em minmax(0, 1fr);
-  gap: 7px;
-}
-.model-subsidy-detail-card dt {
-  color: #65758c;
-}
-.model-subsidy-detail-card dd {
-  margin: 0;
-  color: #344c69;
-  font-variant-numeric: tabular-nums;
 }
 .model-subsidy-source-heading,
 .model-subsidy-upcoming h3 {
@@ -229,6 +228,12 @@
   border-top: 1px solid #e2eaf5;
   font-size: 13px;
   color: #283e5b;
+}
+.model-subsidy-detail-card > :first-child > .model-subsidy-source-heading,
+.model-subsidy-upcoming:first-child h3 {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
 }
 .model-subsidy-source-heading small {
   font-size: 11px;
@@ -266,18 +271,20 @@
 }
 .model-subsidy-source header {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 6px;
+  gap: 2px 6px;
   font-size: 12px;
-  white-space: nowrap;
-  overflow-x: auto;
+  overflow-wrap: anywhere;
 }
 .model-subsidy-source header small {
   font-size: 11px;
 }
 .model-subsidy-source header .ratio,
 .model-subsidy-source header .fixed {
-  margin-inline-start: auto;
+  flex-basis: 100%;
+  font-weight: 600;
+  line-height: 1.6;
 }
 @media (max-width: 1100px) {
   .model-subsidy-workspace {

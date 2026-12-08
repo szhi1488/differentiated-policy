@@ -17,13 +17,17 @@ public class PolicyApply {
     private String writeOffType;
     private String sceneTypes;
     private Boolean isEstimated;
+    private Boolean isContentScene;
     private LocalDateTime startTime;
     private LocalDateTime endTime;
     private String remark;
     private String goodsFormJson;
     private String attachmentUrls;
     private String status;
+    private String executionDirection;
+    private LocalDateTime executionFrom;
     private String reviewStage;
+    private boolean canWithdraw;
     private String productReviewerName;
     private LocalDateTime productReviewedAt;
     private int currentVersion;

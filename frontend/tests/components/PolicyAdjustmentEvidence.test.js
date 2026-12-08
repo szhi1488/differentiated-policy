@@ -20,14 +20,14 @@ const file = { type: 'FILE', id: 'proof-1', originalName: '活动延期.pdf' }
 let wrapper
 afterEach(() => {
   wrapper?.unmount()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
 })
-it('同一原单详情同时列出首次及当前截止、历次改期和各自的证明', () => {
-  const initialEnd = '2026-12-30T00:00:00+08:00'
+it('运营详情保留首次及当前截止，改期页只列延期、提前结束及各自的证明', async () => {
+  const initialEnd = '2026-12-03T23:59:59+08:00'
   const extendedEnd = '2026-12-31T00:00:00+08:00'
   const currentEnd = '2026-12-29T12:30:00+08:00'
-  const common = { actorName: '经办人', changedAt: '2026-12-01T08:00:00+08:00' }
   wrapper = mount(PolicySubmissionContent, {
     props: {
       detail: {
@@ -43,29 +43,32 @@ it('同一原单详情同时列出首次及当前截止、历次改期和各自�
           endTime: initialEnd,
         },
         goods: [],
+        executionClosure: null,
         timeHistory: {
           initialEnd,
           currentEnd,
           changes: [
             {
-              ...common,
+              actorName: '经办人',
+              changedAt: '2026-12-11T08:00:00+08:00',
               id: '8',
               direction: 'SHORTEN',
               previousEnd: extendedEnd,
               requestedEnd: currentEnd,
               actualEnd: currentEnd,
-              effectiveAt: currentEnd,
+              effectiveAt: '2026-12-29T12:30:01+08:00',
               reason: '平台活动收官',
               attachmentInfo: [],
             },
             {
-              ...common,
+              actorName: '经办人',
+              changedAt: '2026-12-10T08:00:00+08:00',
               id: '7',
               direction: 'EXTEND',
               previousEnd: initialEnd,
               requestedEnd: extendedEnd,
               actualEnd: extendedEnd,
-              effectiveAt: '2026-12-30T00:00:01+08:00',
+              effectiveAt: '2026-12-04T00:00:00+08:00',
               reason: '活动延续',
               attachmentInfo: [file],
             },
@@ -74,21 +77,40 @@ it('同一原单详情同时列出首次及当前截止、历次改期和各自�
       },
     },
   })
-  expect(wrapper.text()).toContain('首次获批截止2026-12-30 00:00:00')
+  expect(wrapper.text()).toContain('首次获批截止2026-12-03 23:59:59')
   expect(wrapper.text()).toContain('当前截止2026-12-29 12:30:00')
-  const records = wrapper.get('[aria-label="时间调整记录"]').findAll('article')
+  const tab = (name) => wrapper.findAll('[role=tab]').find((item) => item.text() === name)
+  expect(wrapper.text()).not.toContain('平台活动收官')
+  await tab('时间调整记录').trigger('click')
+  const ledger = wrapper.get('table[aria-label="时间调整明细"]')
+  expect(ledger.findAll('thead th').map((header) => header.text())).toEqual([
+    '调整类型',
+    '调整前截止',
+    '调整后截止',
+    '调整生效首秒',
+    '办理人',
+    '办理时间',
+  ])
+  const records = ledger.findAll('tbody')
   expect(records).toHaveLength(2)
   expect(records[0].text()).toContain('提前结束')
   expect(records[0].text()).toContain('平台活动收官')
+  expect(records[0].text()).toContain('调整生效首秒2026-12-29 12:30:01')
+  expect(records[0].findComponent(AttachmentDownload).exists()).toBe(false)
   expect(records[1].text()).toContain('活动延续')
   expect(records[1].text()).toContain('经办人')
-  expect(wrapper.getComponent(AttachmentDownload).props('url')).toBe(
+  expect(records[1].text()).toContain('调整生效首秒2026-12-04 00:00:00')
+  expect(records[1].text()).toContain('办理时间2026-12-10 08:00:00')
+  expect(records[1].getComponent(AttachmentDownload).props('url')).toBe(
     '/api/policy-reviews/24/time-changes/7/attachments/proof-1/content?submissionVersion=2',
   )
+  await tab('撤销记录').trigger('click')
+  expect(wrapper.text()).toContain('暂无撤销记录')
+  expect(wrapper.text()).not.toContain('平台活动收官')
 })
 const button = (title) => wrapper.findAll('button').find((b) => b.text() === title)
-async function openEditor() {
-  const base = { scopes: [], ranges: [], options: [extension] }
+async function openEditor(option = extension) {
+  const base = { scopes: [], ranges: [], options: [option] }
   const recalculate = vi.fn(async () => ({ ...base, confirmationToken: 'time-change' }))
   wrapper = mount(PolicySubmissionCoverage, {
     props: { preview: { ...base, recalculate } },
@@ -110,6 +132,25 @@ async function selectProof() {
   })
   await picker.trigger('change')
 }
+
+it('到期后延期可选办理当秒，提前一秒会提示并阻止核对', async () => {
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-10T09:00:07+08:00'))
+  const option = {
+    ...extension,
+    target: { ...extension.target, previousEnd: '2026-12-05T23:59:59+08:00' },
+  }
+  await openEditor(option)
+  const picker = wrapper.getComponent(ElDatePicker)
+  picker.vm.$emit('update:modelValue', '2026-12-10T09:00:06')
+  await flushPromises()
+  expect(button('核对调整').element.disabled).toBe(true)
+  await vi.waitFor(() =>
+    expect(wrapper.get('.end-rows').text()).toContain('请选择允许范围内的截止时间'),
+  )
+  picker.vm.$emit('update:modelValue', '2026-12-10T09:00:07')
+  await flushPromises()
+  expect(button('核对调整').element.disabled).toBe(false)
+})
 
 it('仅可延期时限制新增区间，上传中及失败阻止确认，重试后按目标保留文件', async () => {
   const recalculate = await openEditor()

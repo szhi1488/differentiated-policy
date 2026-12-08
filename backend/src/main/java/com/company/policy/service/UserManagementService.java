@@ -13,6 +13,20 @@ public interface UserManagementService {
     void updatePlatforms(
             CurrentUserResponse session, ChannelPlatform platform, UserPlatformsUpdate request);
 
+    /** 读取指定平台的全部替班办理记录。 */
+    List<PlatformTeam.Delegation> delegations(CurrentUserResponse session, ChannelPlatform scope);
+
+    /** 立即启用一名合格候选并登记本次替班的截止时间。 */
+    void startDelegation(
+            CurrentUserResponse session, ChannelPlatform scope, PlatformDelegationRequest request);
+
+    /** 按平台版本提前结束指定的有效替班。 */
+    void endDelegation(
+            CurrentUserResponse session,
+            ChannelPlatform scope,
+            long id,
+            PlatformDelegationRequest.End request);
+
     /** 分页查询可担任平台成员或提交人的账号。 */
     PageResponse<PlatformTeam.Candidate> platformCandidates(
             CurrentUserResponse session, String keyword, int page, int pageSize);
@@ -35,7 +49,7 @@ public interface UserManagementService {
     /** 查询指定公司账号详情。 */
     UserDetailResponse detail(CurrentUserResponse session, long id);
 
-    /** 按账号版本替换其全部角色。 */
+    /** 按账号版本将岗位替换为指定的单个角色。 */
     UserDetailResponse updateRole(CurrentUserResponse session, long id, UserRoleUpdate request);
 
     /** 按账号版本启用或停用账号。 */

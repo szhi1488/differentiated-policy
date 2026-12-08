@@ -1,5 +1,6 @@
 package com.company.policy.dto;
 
+import com.company.policy.common.api.JsonStringId;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
@@ -10,11 +11,11 @@ import org.hibernate.validator.constraints.CodePointLength;
 
 public record CatalogGoodsWrite(
         @NotBlank @CodePointLength(max = 512) String name,
-        @NotNull @Positive Long brandId,
-        @NotNull @Positive Long seriesId,
+        @NotNull @Positive @JsonStringId Long brandId,
+        @NotNull @Positive @JsonStringId Long seriesId,
         @NotBlank @Size(max = 100) String modelName,
-        @Size(max = 64) String edition,
         @NotBlank @Size(max = 20) String ram,
         @NotBlank @Size(max = 20) String rom,
-        @NotNull @Positive Long colorId,
-        @Min(1) @Max(4) Integer status) {}
+        @NotNull @Positive @JsonStringId Long colorId,
+        @Min(1) @Max(4) Integer status,
+        @CodePointLength(max = 1024) String policyName) {}

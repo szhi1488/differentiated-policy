@@ -11,7 +11,7 @@ const props = defineProps({
   sidebarId: { type: String, required: true },
   menuExpanded: Boolean,
 })
-const emit = defineEmits(['toggle-menu', 'navigate'])
+const emit = defineEmits(['toggle-menu', 'navigate', 'logout'])
 const route = useRoute()
 const keyword = ref('')
 const avatarFailed = ref(false)
@@ -120,19 +120,32 @@ function navigate(item) {
           </p>
         </div>
       </el-popover>
-      <div class="workspace-user" :aria-label="`当前用户：${displayName}`">
-        <span class="workspace-user-avatar" aria-hidden="true">
-          <img
-            v-if="avatarUrl && !avatarFailed"
-            :src="avatarUrl"
-            alt=""
-            referrerpolicy="no-referrer"
-            @error="avatarFailed = true"
-          />
-          <template v-else>{{ initial }}</template>
-        </span>
-        <span class="workspace-user-name">{{ displayName }}</span>
-      </div>
+      <el-dropdown trigger="click" placement="bottom-end" :persistent="false">
+        <button
+          type="button"
+          class="workspace-user"
+          :aria-label="`${displayName}的账号菜单`"
+          title="账号菜单"
+        >
+          <span class="workspace-user-avatar" aria-hidden="true">
+            <img
+              v-if="avatarUrl && !avatarFailed"
+              :src="avatarUrl"
+              alt=""
+              referrerpolicy="no-referrer"
+              @error="avatarFailed = true"
+            />
+            <template v-else>{{ initial }}</template>
+          </span>
+          <span class="workspace-user-name">{{ displayName }}</span>
+          <AppIcon class="workspace-user-chevron" name="chevron" :size="18" />
+        </button>
+        <template #dropdown>
+          <el-dropdown-menu>
+            <el-dropdown-item @click="emit('logout')">退出登录</el-dropdown-item>
+          </el-dropdown-menu>
+        </template>
+      </el-dropdown>
     </div>
   </header>
 </template>
@@ -148,7 +161,7 @@ function navigate(item) {
   min-height: 54px;
   padding: 8px 20px;
   background: #fff;
-  border-bottom: 1px solid #e8eef8;
+  border-bottom: 1px solid var(--erp-border);
 }
 .workspace-topbar .el-button {
   margin: 0;
@@ -173,7 +186,7 @@ function navigate(item) {
   min-width: 0;
 }
 .workspace-menu-search {
-  width: 220px;
+  width: clamp(170px, 18vw, 248px);
 }
 .workspace-menu-search :deep(.el-autocomplete) {
   width: 100%;
@@ -185,8 +198,25 @@ function navigate(item) {
   min-width: 0;
   max-width: 180px;
   height: 36px;
-  padding: 2px 4px;
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
   color: #25334b;
+  font: inherit;
+  cursor: pointer;
+}
+.workspace-user:hover,
+.workspace-user:focus-visible,
+.workspace-user[aria-expanded='true'] {
+  background: var(--erp-subtle);
+}
+.workspace-user:focus-visible {
+  outline: 2px solid var(--erp-primary);
+}
+.workspace-user-chevron {
+  flex: none;
+  color: #52637e;
 }
 .workspace-user-avatar {
   display: grid;
@@ -196,8 +226,8 @@ function navigate(item) {
   height: 30px;
   border-radius: 50%;
   overflow: hidden;
-  background: #e8effb;
-  color: #4e6c9b;
+  background: #eaf0f9;
+  color: var(--erp-primary);
   font-weight: 600;
 }
 .workspace-user-avatar img {

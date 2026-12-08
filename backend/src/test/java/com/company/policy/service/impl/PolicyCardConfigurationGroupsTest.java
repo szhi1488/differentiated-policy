@@ -21,7 +21,6 @@ class PolicyCardConfigurationGroupsTest {
     private static final Product WHITE = product("101", "白");
     private static final Product BLACK = product("102", "黑");
     private static final Product OTHER_BLACK = product("103", "黑");
-    private static final Scope CONFIGURATION = new Scope("JD", null, 8L, "12GB", "256GB");
 
     @Test
     void retailColorsAppearOnceAsAWholeWithEvidenceFromOneAdoptedPolicy() {
@@ -72,6 +71,35 @@ class PolicyCardConfigurationGroupsTest {
     }
 
     @Test
+    void goodsWithTheSameRatioButDifferentPerUnitAmountCapsKeepSeparateTerms() {
+        var white =
+                billion(
+                        WHITE,
+                        common("A", "10.00", 2, WHITE),
+                        policy("B", ratioSelection(WHITE, "9.0")));
+        for (var cap : List.of("9.00", "8.00")) {
+            var black =
+                    billion(
+                            BLACK,
+                            common("A", "10.00", 2, BLACK),
+                            policy("B", ratioSelection(BLACK, cap)));
+            var groups = PolicyCardConfigurationGroups.group(List.of(white, black));
+            if ("9.00".equals(cap)) {
+                assertThat(groups).extracting(Group::wholeConfiguration).containsExactly(true);
+            } else {
+                assertThat(groups)
+                        .extracting(Group::wholeConfiguration)
+                        .containsExactly(false, false);
+            }
+        }
+    }
+
+    private static Selection ratioSelection(Product product, String cap) {
+        var plan = new SubsidyPlan("plan", "RATIO", null, cap, "5.00", "RETAIL_PRICE");
+        return new Selection("SPECIFIED", List.of(product), plan, 3, null);
+    }
+
+    @Test
     void aSingleGoodsConfigurationAlsoRequiresPositiveFrozenEvidence() {
         var single = retail("JD", WHITE, 0, 10, "B", "12.00", 1);
         var unknown = retail("JD", WHITE, 0, 10, "B", "12.00", null);
@@ -85,62 +113,56 @@ class PolicyCardConfigurationGroupsTest {
 
     @Test
     void billionRequiresIdenticalActualGoodsAndAWholeConfigurationCount() {
-        var whole = common("A", "10.00", 2, WHITE, BLACK);
-        var unmarked = common("B", "12.00", null, BLACK, WHITE);
-        var full = segment(CONFIGURATION, 0, 10, whole, unmarked);
-        assertThat(PolicyCardConfigurationGroups.group(List.of(full)))
+        var white =
+                billion(WHITE, common("A", "10.00", 2, WHITE), common("B", "12.00", null, WHITE));
+        var black =
+                billion(BLACK, common("A", "10.00", 2, BLACK), common("B", "12.00", null, BLACK));
+        assertThat(PolicyCardConfigurationGroups.group(List.of(white, black)))
                 .extracting(Group::wholeConfiguration)
                 .containsExactly(true);
-
-        var partial =
-                segment(
-                        CONFIGURATION,
-                        0,
-                        10,
-                        common("A", "10.00", 2, WHITE),
-                        common("B", "12.00", null, WHITE));
-        var differentId =
-                segment(CONFIGURATION, 0, 10, whole, common("B", "12.00", 2, WHITE, OTHER_BLACK));
-        var inconsistentCount =
-                segment(CONFIGURATION, 0, 10, whole, common("B", "12.00", 3, WHITE, BLACK));
-        assertThat(
-                        PolicyCardConfigurationGroups.group(
-                                List.of(partial, differentId, inconsistentCount)))
+        assertThat(PolicyCardConfigurationGroups.group(List.of(white)))
                 .extracting(Group::wholeConfiguration)
-                .containsExactly(false, false, false);
+                .containsExactly(false);
+        for (var invalid :
+                List.of(common("B", "12.00", 2, OTHER_BLACK), common("B", "12.00", 3, BLACK))) {
+            var mismatch = billion(BLACK, common("A", "10.00", 2, BLACK), invalid);
+            assertThat(PolicyCardConfigurationGroups.group(List.of(white, mismatch)))
+                    .extracting(Group::wholeConfiguration)
+                    .containsExactly(false, false);
+        }
     }
 
     @Test
     void billionCanGroupIndividuallyDeclaredGoodsWhenEveryItemHasTheSameTerms() {
-        var whole = common("A", "10.00", 2, WHITE, BLACK);
         var white = specified(WHITE, "12.00", 3);
         var black = specified(BLACK, "12.00", 3);
-        var byItem = policy("B", white, black);
-        var complete = segment(CONFIGURATION, 0, 10, whole, byItem);
-        assertThat(PolicyCardConfigurationGroups.group(List.of(complete)))
+        var whiteChange = billion(WHITE, common("A", "10.00", 2, WHITE), policy("B", white));
+        var blackBase = common("A", "10.00", 2, BLACK);
+        var blackChange = billion(BLACK, blackBase, policy("B", black));
+        assertThat(PolicyCardConfigurationGroups.group(List.of(whiteChange, blackChange)))
                 .extracting(Group::wholeConfiguration)
                 .containsExactly(true);
-        assertThat(PolicyChangeDescription.cardTerms(byItem, false, true, Set.of()))
+        assertThat(
+                        PolicyChangeDescription.cardTerms(
+                                policy("B", white, black), false, true, Set.of()))
                 .containsOnlyOnce("固定金额 12 元/台")
                 .containsOnlyOnce("每件申报数量 3 台");
+        for (var terms : List.of(specified(BLACK, "15.00", 3), specified(BLACK, "12.00", 4))) {
+            var different = billion(BLACK, blackBase, policy("B", terms));
+            assertThat(PolicyCardConfigurationGroups.group(List.of(whiteChange, different)))
+                    .extracting(Group::wholeConfiguration)
+                    .containsExactly(false, false);
+        }
+    }
 
-        var differentAmount =
-                segment(
-                        CONFIGURATION,
-                        0,
-                        10,
-                        whole,
-                        policy("B", white, specified(BLACK, "15.00", 3)));
-        var differentQuantity =
-                segment(
-                        CONFIGURATION,
-                        0,
-                        10,
-                        whole,
-                        policy("B", white, specified(BLACK, "12.00", 4)));
-        assertThat(PolicyCardConfigurationGroups.group(List.of(differentAmount, differentQuantity)))
-                .extracting(Group::wholeConfiguration)
-                .containsExactly(false, false);
+    private static PolicyExecutionChange billion(Product item, Policy first, Policy second) {
+        return segment(
+                "BILLION",
+                Scope.forGoods("BILLION", "JD", Long.valueOf(item.goodsId())),
+                0,
+                10,
+                first,
+                second);
     }
 
     @Test
@@ -162,8 +184,9 @@ class PolicyCardConfigurationGroupsTest {
 
     private static PolicyExecutionChange retailWithSpecified(
             Product item, String amount, Integer quantity) {
-        var scope = new Scope("JD", Long.valueOf(item.goodsId()), null, null, null);
+        var scope = Scope.forGoods("RETAIL", "JD", Long.valueOf(item.goodsId()));
         return segment(
+                "RETAIL",
                 scope,
                 0,
                 10,
@@ -184,9 +207,10 @@ class PolicyCardConfigurationGroupsTest {
             String secondPolicyId,
             String secondAmount,
             Integer count) {
-        var scope = new Scope(platform, Long.valueOf(item.goodsId()), null, null, null);
+        var scope = Scope.forGoods("RETAIL", platform, Long.valueOf(item.goodsId()));
         // A 的旧快照未记录整组标记，B 的冻结件数可供本段核实。
         return segment(
+                "RETAIL",
                 scope,
                 from,
                 through,
@@ -195,10 +219,10 @@ class PolicyCardConfigurationGroupsTest {
     }
 
     private static PolicyExecutionChange segment(
-            Scope scope, int from, int through, Policy first, Policy second) {
+            String channel, Scope scope, int from, int through, Policy first, Policy second) {
         var selected = List.of(first, second);
         return PolicyExecutionChange.compare(
-                scope.goodsId() == null ? "BILLION" : "RETAIL",
+                channel,
                 scope,
                 START.plusSeconds(from),
                 START.plusSeconds(through),
@@ -220,6 +244,6 @@ class PolicyCardConfigurationGroupsTest {
     }
 
     private static Product product(String id, String color) {
-        return new Product(id, null, color, "8", "Reno", null, "12GB", "256GB");
+        return new Product(id, null, color, "8", "Reno", "12GB", "256GB");
     }
 }

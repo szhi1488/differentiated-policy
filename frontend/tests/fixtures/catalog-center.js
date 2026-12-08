@@ -250,7 +250,6 @@ export const catalogCenterSamples = products.map(
     source,
     sku,
     name: model.startsWith(brand) ? model : brand + ' ' + model,
-    version: '大陆版',
     date: '2026-11-' + String(12 - Math.floor(index / 4)).padStart(2, '0'),
     time: ['16:42', '15:26', '11:38', '09:15'][index % 4],
   }),

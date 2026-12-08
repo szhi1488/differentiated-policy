@@ -4,14 +4,16 @@ import WorkspacePageHeading from '../../components/WorkspacePageHeading.vue'
 import PolicySubmissionContent from './components/PolicySubmissionContent.vue'
 import { usePolicySubmissions } from '../../composables/usePolicySubmissions'
 import { useLatestQuery } from '../../composables/useLatestQuery'
+import { useSubsidyUpdates } from '../../composables/useSubsidyUpdates'
 import {
   listSharedPolicies,
-  readMemberPlatforms,
   readSharedPolicy,
+  readSharedPolicyPlatforms,
   sharedPolicyAttachmentUrl,
 } from '../../api/policies'
 import {
   CHANNEL_LABELS,
+  EXECUTION_STATUS_LABELS,
   PLATFORM_LABELS,
   POLICY_STATUS_LABELS,
   policyStatusLabel,
@@ -20,12 +22,17 @@ const { data, loading, error, filters, setFilter, refresh } =
   usePolicySubmissions(listSharedPolicies)
 const scopes = useLatestQuery()
 const detail = useLatestQuery()
-void scopes.run(readMemberPlatforms)
+void scopes.run(readSharedPolicyPlatforms)
 const selected = ref(null)
 function open(row) {
   selected.value = row
   void detail.run((signal) => readSharedPolicy(row.id, signal))
 }
+useSubsidyUpdates(() => {
+  if (selected.value) {
+    open(selected.value)
+  }
+})
 function chooseScope(key) {
   const [channel = '', platform = ''] = (key || '').split('/')
   setFilter('perspective', channel)
@@ -41,8 +48,8 @@ function chooseScope(key) {
       <div class="filters">
         <el-select
           clearable
-          placeholder="全部负责平台"
-          aria-label="负责平台"
+          placeholder="全部可查平台"
+          aria-label="可查平台"
           :model-value="
             filters.platformCode ? filters.perspective + '/' + filters.platformCode : ''
           "
@@ -63,7 +70,7 @@ function chooseScope(key) {
           @update:model-value="setFilter('status', $event || '')"
         >
           <el-option
-            v-for="status in ['PENDING', 'APPROVED', 'REJECTED']"
+            v-for="status in ['PENDING', 'APPROVED', 'REJECTED', 'WITHDRAWN']"
             :key="status"
             :value="status"
             :label="POLICY_STATUS_LABELS[status]"
@@ -77,7 +84,7 @@ function chooseScope(key) {
         type="error"
         :closable="false"
       >
-        <el-button link @click="scopes.run(readMemberPlatforms)">重试平台</el-button>
+        <el-button link @click="scopes.run(readSharedPolicyPlatforms)">重试平台</el-button>
       </el-alert>
       <el-alert v-if="error" :title="error.message" type="error" :closable="false">
         <el-button link @click="refresh">重试</el-button>
@@ -87,7 +94,7 @@ function chooseScope(key) {
         v-loading="loading"
         :data="data?.items ?? []"
         row-key="id"
-        empty-text="暂无负责平台的已提交政策"
+        empty-text="暂无可查阅的已提交政策"
       >
         <el-table-column label="政策单号" prop="policyCode" min-width="130" />
         <el-table-column label="渠道">
@@ -98,8 +105,13 @@ function chooseScope(key) {
             {{ row.selectedPlatforms?.map((p) => PLATFORM_LABELS[p] ?? p).join('、') }}
           </template>
         </el-table-column>
-        <el-table-column label="状态">
+        <el-table-column label="申请状态" min-width="112">
           <template #default="{ row }">{{ policyStatusLabel(row) }}</template>
+        </el-table-column>
+        <el-table-column label="执行状态" min-width="85">
+          <template #default="{ row }">
+            {{ EXECUTION_STATUS_LABELS[row.executionStatus] ?? '—' }}
+          </template>
         </el-table-column>
         <el-table-column label="操作" width="85">
           <template #default="{ row }">
@@ -152,8 +164,8 @@ function chooseScope(key) {
   min-width: 0;
   padding: 18px;
   background: white;
-  border: 1px solid #dfe7f3;
-  border-radius: 10px;
+  border: 1px solid var(--erp-border);
+  border-radius: var(--erp-panel-radius);
 }
 .filters {
   display: flex;

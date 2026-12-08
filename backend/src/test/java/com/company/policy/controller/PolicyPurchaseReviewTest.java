@@ -10,9 +10,11 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.company.policy.common.exception.ApiException;
 import com.company.policy.dto.PolicyReviewRequest;
+import com.company.policy.mapper.CatalogGoodsMapper;
 import com.company.policy.service.LoginSessionService;
 import com.company.policy.service.PolicyReviewNotifications;
 import com.company.policy.service.PolicyReviewService;
+import com.company.policy.vo.ApplicantCatalogResponse;
 import com.company.policy.vo.AuthSessionResponse;
 import com.company.policy.vo.CurrentUserResponse;
 import com.company.policy.vo.PolicyReviewResponse.Review;
@@ -57,6 +59,7 @@ class PolicyPurchaseReviewTest {
     private static final String PATH = "/api/admin/policies";
     @Autowired MockMvc mvc;
     @Autowired JdbcTemplate jdbc;
+    @Autowired CatalogGoodsMapper catalog;
     @Autowired ObjectMapper json;
     @Autowired LoginSessionService sessions;
     @Autowired PolicyReviewService reviews;
@@ -140,6 +143,20 @@ class PolicyPurchaseReviewTest {
             review(purchaser, other, "REJECT").andExpect(status().isNotFound());
             assertThat(decisions(other)).isZero();
         }
+        mvc.perform(
+                        get(PATH)
+                                .session(oppoBuyer.session())
+                                .param("page", "2147483647")
+                                .param("pageSize", "100")
+                                .param("status", "PENDING"))
+                .andExpect(status().isOk())
+                .andExpect(
+                        content()
+                                .json(
+                                        """
+                        {"items":[],"total":1,"page":2147483647,"pageSize":100,"counts":{"PENDING":1}}
+                        """,
+                                        org.springframework.test.json.JsonCompareMode.STRICT));
         for (var assignment : assignments) {
             review(assignment.buyer(), assignment.own(), "APPROVE")
                     .andExpect(status().isOk())
@@ -733,7 +750,7 @@ class PolicyPurchaseReviewTest {
                 goods);
         jdbc.update("INSERT INTO color_dict (id,color_name) VALUES (?,?)", goods, color);
         jdbc.update(
-                "INSERT INTO goods (id,brand_id,series_id,spu_id,color_id,goods_name,ram,rom,status) VALUES (?,?,?,?,?,'测试机','12GB','256GB',1)",
+                "INSERT INTO goods (id,brand_id,series_id,spu_id,color_id,goods_name,policy_name,ram,rom,status) VALUES (?,?,?,?,?,'测试机','测试机型 12+256','12GB','256GB',1)",
                 goods,
                 goods,
                 goods,
@@ -750,11 +767,8 @@ class PolicyPurchaseReviewTest {
                                         "SELECT snapshot_data FROM policy_audit_log WHERE policy_id=?",
                                         String.class,
                                         id));
-        snapshot.putArray("goods")
-                .addObject()
-                .put("brandId", Long.toString(goods))
-                .put("seriesId", Long.toString(goods))
-                .put("goodsId", Long.toString(goods));
+        var selected = ApplicantCatalogResponse.from(catalog.findForPolicy(List.of(goods)).get(0));
+        snapshot.set("goods", json.valueToTree(List.of(selected)));
         jdbc.update("UPDATE policy_apply SET brand_id=?,series_id=? WHERE id=?", goods, goods, id);
         jdbc.update(
                 "UPDATE policy_audit_log SET brand_id=?,series_id=? WHERE policy_id=?",
@@ -892,12 +906,12 @@ class PolicyPurchaseReviewTest {
                 owner.id());
         var snapshot =
                 """
-            {"id":"%d","applicantId":"%d","applicantName":"申请人","submissionVersion":1,
-             "form":{"perspective":"RETAIL","selectedPlatforms":["JD"],"verifyType":"SALES","sceneTypes":["LOCAL_SUB"],
+            {"id":"%d","policyCode":"ZC-%06d","applicantId":"%d","applicantName":"申请人","submissionVersion":1,
+             "form":{"perspective":"RETAIL","selectedPlatforms":["JD"],"verifyType":"SALES","sceneTypes":["LOCAL_SUB"],"estimated":false,"contentScene":false,
                 "startTime":"2099-04-01T00:00:00+08:00","endTime":"2099-04-05T23:59:59+08:00","goodsForm":{"cards":[]}},
              "goods":[{"brandId":"80000","seriesId":"80000"}],"consent":{"ruleVersion":2,"comparedRounds":[],"decisions":[]}}
             """
-                        .formatted(id, owner.id());
+                        .formatted(id, id, owner.id());
         jdbc.update(
                 "INSERT INTO policy_audit_log (brand_id,series_id,perspective,tenant_key,policy_id,version,snapshot_data) VALUES (80000,80000,'RETAIL',?,?,1,?)",
                 TENANT,

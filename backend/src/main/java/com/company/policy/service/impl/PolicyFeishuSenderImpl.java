@@ -1,17 +1,16 @@
 package com.company.policy.service.impl;
 
-import static com.company.policy.service.impl.PolicyApplyServiceImpl.policyNumber;
-
 import com.company.policy.common.config.FeishuProperties;
 import com.company.policy.mapper.PolicyDeliveryAudienceMapper;
 import com.company.policy.service.ExecutionNotices;
 import com.company.policy.service.FeishuWorkflowClient;
 import com.company.policy.service.PolicyDeliveryAttemptGuard;
 import com.company.policy.service.PolicyFeishuSender;
+import com.company.policy.support.policy.PolicyNumber;
+import com.company.policy.support.policy.PolicyTimes;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import java.time.ZoneId;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -30,6 +29,7 @@ class PolicyFeishuSenderImpl implements PolicyFeishuSender {
     private final ObjectMapper json;
     private final ExecutionNotices notices;
     private final PolicyApprovalMessage approvals;
+    private final PolicyTimes policyTimes;
 
     @Override
     public String send(Delivery item) {
@@ -38,13 +38,16 @@ class PolicyFeishuSenderImpl implements PolicyFeishuSender {
                 item.policyId(), item.action(), item.payload())) {
             case "SEND_CARD" ->
                     item.policyId() == 0
-                            ? sendExpiryReminder(item)
+                            ? sendPrivateNotice(item)
                             : sendCard(
                                     item,
                                     "PRODUCT".equals(item.group())
                                             ? card(item)
                                             : personalNotice(item));
-            case "UPDATE_CARD" -> client.updateCard(item.priorReceipt(), card(item));
+            case "UPDATE_CARD" ->
+                    client.updateCard(
+                            item.priorReceipt(),
+                            "WITHDRAWN".equals(item.event()) ? withdrawnCard(item) : card(item));
             case "GROUP_MESSAGE" -> sendGroup(item);
             case "CREATE_TASK" -> {
                 String title =
@@ -53,7 +56,7 @@ class PolicyFeishuSenderImpl implements PolicyFeishuSender {
                             case "PURCHASE_REVIEW" -> "采购终审";
                             default -> throw failed("无法识别个人待办的业务节点。");
                         };
-                String summary = policyNumber(item.policyId()) + " " + title;
+                String summary = PolicyNumber.format(item.policyId()) + " " + title;
                 yield client.createTask(
                         item.openId(),
                         summary,
@@ -64,7 +67,7 @@ class PolicyFeishuSenderImpl implements PolicyFeishuSender {
                     client.closeTask(
                             item.priorReceipt(),
                             item.payload().path("reason").asText("ERP 已结办"),
-                            item.createdAt().atZone(ZoneId.of("Asia/Shanghai")).toInstant());
+                            item.createdAt().atZone(PolicyTimes.BEIJING).toInstant());
             default -> throw failed("无法识别飞书投递动作。");
         };
     }
@@ -87,10 +90,19 @@ class PolicyFeishuSenderImpl implements PolicyFeishuSender {
                 cards.build(item.tenant(), item.policyId(), item.version(), item.memberId()));
     }
 
+    private JsonNode withdrawnCard(Delivery item) {
+        return readOnlyCard(
+                item,
+                item.openId(),
+                "申请已撤回 · " + PolicyNumber.format(item.policyId()) + " · 第 " + item.version() + " 轮",
+                "申请人已撤回本轮政策，本轮审核已结束。",
+                "grey");
+    }
+
     private JsonNode personalNotice(Delivery item) {
         boolean revision = "REVISION".equals(item.group());
         boolean productDecided = "PRODUCT_DECIDED".equals(item.event());
-        String policyCode = policyNumber(item.policyId());
+        String policyCode = PolicyNumber.format(item.policyId());
         String title;
         String text;
         if (revision) {
@@ -118,13 +130,7 @@ class PolicyFeishuSenderImpl implements PolicyFeishuSender {
     private JsonNode readOnlyCard(
             Delivery item, String openId, String title, String text, String template) {
         var heading = Map.of("tag", "plain_text", "content", title);
-        String marker =
-                PolicyFeishuSender.noticeElementId(
-                        openId,
-                        item.idempotencyKey(),
-                        item.memberId(),
-                        item.policyId(),
-                        item.version());
+        String marker = noticeMarker(item, openId);
         var paragraph =
                 Map.of(
                         "tag",
@@ -157,12 +163,21 @@ class PolicyFeishuSenderImpl implements PolicyFeishuSender {
         return name;
     }
 
+    private static String noticeMarker(Delivery item, String openId) {
+        return PolicyFeishuSender.noticeElementId(
+                openId, item.idempotencyKey(), item.memberId(), item.policyId(), item.version());
+    }
+
     private String sendGroup(Delivery item) {
         if (item.policyId() == 0 && "CLEAN".equals(item.payload().path("kind").asText()))
             throw new Failure(Kind.OBSOLETE, "商品清洗结果仅在清洗记录中查看。");
         if (!StringUtils.hasText(feishu.getPolicyChatId()))
             throw failed("未配置 FEISHU_POLICY_CHAT_ID，无法发送业务群消息。");
-        if (item.policyId() == 0) return sendNotice(item);
+        if (item.policyId() == 0)
+            return sendToGroup(
+                    item,
+                    PolicyGroupCard.forNotice(item.payload().path("kind").asText()),
+                    noticeContent(item));
         if (!"PURCHASE_DECIDED".equals(item.event())
                 || !"APPROVE".equals(item.payload().path("decision").asText()))
             throw new Failure(Kind.OBSOLETE, "此审核节点仅通过机器人私聊通知。");
@@ -190,50 +205,69 @@ class PolicyFeishuSenderImpl implements PolicyFeishuSender {
                         signer(item),
                         execution.text(),
                         text ->
-                                FeishuGroupPost.fits(
+                                PolicyGroupCard.APPROVED.fits(
                                         json, chatId, text, mentions, item.idempotencyKey()));
-        return client.sendGroup(
-                chatId,
-                summary,
-                mentions,
-                item.idempotencyKey(),
-                () -> prepare(item, chatId, List.of(summary, mentions, "")));
+        return sendToGroup(item, PolicyGroupCard.APPROVED, new NoticeContent(summary, mentions));
     }
 
-    private String sendNotice(Delivery item) {
-        var content = noticeContent(item);
+    private String sendToGroup(Delivery item, PolicyGroupCard style, NoticeContent content) {
         String chat = feishu.getPolicyChatId();
-        return client.sendGroup(
-                chat,
-                content.summary(),
-                content.openIds(),
-                item.idempotencyKey(),
+        var card = style == null ? null : style.render(json, content.summary(), content.openIds());
+        Runnable beforePost =
                 () -> {
-                    if (!content.equals(noticeContent(item)))
+                    if (item.policyId() == 0 && !content.equals(noticeContent(item)))
                         throw new Failure(Kind.RETRYABLE, "业务情况或收件人已变化，重新核对。");
-                    prepare(item, chat, List.of(content.summary(), content.openIds(), ""));
-                });
+                    prepare(
+                            item,
+                            chat,
+                            card != null
+                                    ? card
+                                    : List.of(content.summary(), content.openIds(), ""));
+                };
+        if (card != null)
+            return client.sendGroupCard(
+                    chat, card, content.openIds(), item.idempotencyKey(), beforePost);
+        return client.sendGroup(
+                chat, content.summary(), content.openIds(), item.idempotencyKey(), beforePost);
     }
 
-    private String sendExpiryReminder(Delivery item) {
+    private String sendPrivateNotice(Delivery item) {
         var content = noticeContent(item);
-        String applicant = content.openIds().get(0);
-        var card = readOnlyCard(item, applicant, "政策临期提醒", content.summary(), "orange");
+        String recipient = content.openIds().get(0);
+        boolean late =
+                ExecutionNotices.LATE_SUBMISSION.equals(item.payload().path("kind").asText());
+        // 已入队的旧私聊沿用已冻结的文本，结果未知时重试仍使用原请求指纹。
+        var card =
+                late && item.payload().has("subtitle")
+                        ? PolicyLateSubmissionCard.render(
+                                json, item.payload(), noticeMarker(item, recipient))
+                        : readOnlyCard(
+                                item,
+                                recipient,
+                                late ? "政策补提提醒" : "政策临期提醒",
+                                content.summary(),
+                                "orange");
         return client.sendCard(
-                applicant,
+                recipient,
                 card,
                 item.idempotencyKey(),
                 () -> {
                     if (!content.equals(noticeContent(item)))
-                        throw new Failure(Kind.RETRYABLE, "政策截止或原申请人身份已变化，重新核对。");
-                    prepare(item, applicant, card);
+                        throw new Failure(Kind.RETRYABLE, "提醒内容或收件人身份已变化，重新核对。");
+                    prepare(item, recipient, card);
                 });
     }
 
     private record NoticeContent(String summary, List<String> openIds) {}
 
     private NoticeContent noticeContent(Delivery item) {
-        var notice = notices.message(item.tenant(), item.payload(), PolicyApplyServiceImpl.now());
+        var notice = notices.message(item.tenant(), item.payload(), policyTimes.now());
+        if (ExecutionNotices.LATE_SUBMISSION.equals(item.payload().path("kind").asText())) {
+            var recipient = audience.lateRecipient(item.tenant(), notice.users().get(0));
+            if (recipient == null || !StringUtils.hasText(recipient.openId()))
+                throw failed("本轮统筹人已停用、已失去管理员资格或缺少飞书身份，无法私发补提通知。");
+            return new NoticeContent(notice.text(), List.of(recipient.openId()));
+        }
         String permission =
                 "IMPORT".equals(item.payload().path("kind").asText()) ? "catalog.import" : null;
         var people =
@@ -248,7 +282,7 @@ class PolicyFeishuSenderImpl implements PolicyFeishuSender {
             throw failed("本项缺少有效的" + (permission != null ? "商品批次负责人" : "执行负责人或申请人") + "，请核对身份和分工。");
         var missing = new LinkedHashSet<>(notice.users());
         valid.forEach(u -> missing.remove(u.id()));
-        String summary = notice.text() + (missing.isEmpty() ? "" : " 未能点名的账号：" + missing + "。");
+        String missingText = missing.isEmpty() ? "" : " 未能点名的账号：" + missing + "。";
         var body = (ObjectNode) item.payload();
         body.remove("unreachableUserIds");
         if (!missing.isEmpty()) body.set("unreachableUserIds", json.valueToTree(missing));
@@ -257,7 +291,23 @@ class PolicyFeishuSenderImpl implements PolicyFeishuSender {
                         .map(PolicyDeliveryAudienceMapper.Recipient::openId)
                         .distinct()
                         .toList();
-        return new NoticeContent(summary, mentions);
+        String summary = notice.text();
+        if ("START".equals(body.path("kind").asText())) {
+            summary =
+                    approvals.started(
+                            item.tenant(),
+                            body.path("policy").asLong(),
+                            body.path("version").asInt(),
+                            notice.text(),
+                            text ->
+                                    PolicyGroupCard.START.fits(
+                                            json,
+                                            feishu.getPolicyChatId(),
+                                            text + missingText,
+                                            mentions,
+                                            item.idempotencyKey()));
+        }
+        return new NoticeContent(summary + missingText, mentions);
     }
 
     private void prepare(Delivery item, String recipient, Object content) {

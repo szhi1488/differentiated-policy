@@ -1,5 +1,5 @@
 import { computed, ref, watch } from 'vue'
-import { timelineTimeFromValue, timelineTimeValue } from '../utils/subsidy-timeline'
+import { timelineTimeValue, timelineZoomRange } from '../utils/subsidy-timeline'
 
 /** 两张时间轴共用时间指针和缩放状态，回写相同缩放值时不重复更新。 */
 export function useSubsidyTimelineNavigation(
@@ -10,17 +10,7 @@ export function useSubsidyTimelineNavigation(
   const cursorAt = ref('')
   const zoom = ref({ start: 0, end: 100 })
   const hasRange = computed(() => range.value[0] <= range.value[1])
-  const viewRange = computed(() => {
-    if (!hasRange.value) {
-      return []
-    }
-    const start = timelineTimeValue(range.value[0])
-    const span = timelineTimeValue(range.value[1]) - start
-    return [
-      timelineTimeFromValue(Math.ceil((start + (span * zoom.value.start) / 100) / 1000) * 1000),
-      timelineTimeFromValue(start + (span * zoom.value.end) / 100),
-    ]
-  })
+  const viewRange = computed(() => timelineZoomRange(range.value, zoom.value))
   function setCursor(value) {
     if (!hasRange.value || !value || !Number.isFinite(timelineTimeValue(value))) {
       return

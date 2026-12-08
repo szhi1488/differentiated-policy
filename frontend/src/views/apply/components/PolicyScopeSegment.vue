@@ -2,7 +2,8 @@
 import { computed } from 'vue'
 import CoverageComparison from './CoverageComparison.vue'
 import ScopeProductList from './ScopeProductList.vue'
-import { SCENE_LABELS, VERIFY_LABELS } from '../../../constants/policy'
+import { VERIFY_LABELS } from '../../../constants/policy'
+import { policySceneLabel } from '../../../utils/policy-adapter'
 import { subsidyText } from '../../../utils/policy-coverage'
 
 const props = defineProps({
@@ -10,25 +11,26 @@ const props = defineProps({
   commonConfiguration: Boolean,
   showSubset: Boolean,
   partlyConfirmed: Boolean,
-  choice: { type: [String, Array], default: '' },
-  retailSelections: { type: Array, required: true },
+  choice: { type: Array, default: () => [] },
+  memberSelections: { type: Array, required: true },
 })
-const emit = defineEmits(['choose', 'selectRetail'])
+const emit = defineEmits(['selectPolicy'])
+const retail = computed(() => props.range.action === 'SELECT_RETAIL_POLICIES')
+const selectionGroups = computed(() =>
+  retail.value ? props.range.groups : [{ policyIds: props.range.eligiblePolicyIds }],
+)
 const codes = (ids) => ids.map((id) => props.range.byId.get(id).policyCode).join('、')
 const checkedCounts = computed(() => {
   const counts = new Map()
-  for (const selection of props.retailSelections) {
+  for (const selection of props.memberSelections) {
     for (const id of selection) {
       counts.set(id, (counts.get(id) || 0) + 1)
     }
   }
   return counts
 })
-// 零售每个范围对应一个具体商品和一个平台方案，可直接比较原补贴和本次补贴。
+// 每个范围对应一个具体商品和一个平台方案，可直接比较原补贴和本次补贴。
 const comparisonPolicy = computed(() => {
-  if (!props.range.scope.goodsId) {
-    return null
-  }
   const pending = props.range.participants.filter((policy) => policy.proposed)
   if (pending.length) {
     return pending.length === 1 ? pending[0] : null
@@ -94,49 +96,33 @@ const proposedPlan = computed(() => comparisonPolicy.value?.selections[0]?.subsi
       <span v-if="partlyConfirmed" class="partial-choice">
         本段商品的勾选结果不同，请核对本段选择。
       </span>
-      <template v-if="range.action === 'SELECT_RETAIL_POLICIES'">
-        <p>勾选本段执行的政策。同组最多选一张，跨组选多张可叠加。</p>
-        <div class="segment-groups">
-          <fieldset
-            v-for="group in range.groups"
-            :key="group.sceneTypes.join('+') + '/' + group.verifyType"
-          >
-            <legend>
-              {{ group.sceneTypes.map((scene) => SCENE_LABELS[scene]).join('＋') }} ·
-              {{ VERIFY_LABELS[group.verifyType] }}
-            </legend>
-            <el-checkbox
-              v-for="id in group.policyIds"
-              :key="id"
-              :value="id"
-              :model-value="checkedCounts.get(id) === range.members.length"
-              :indeterminate="checkedCounts.has(id) && checkedCounts.get(id) < range.members.length"
-              @change="emit('selectRetail', group.policyIds, id, $event)"
-            >
-              {{ range.byId.get(id).policyCode }}
-            </el-checkbox>
-          </fieldset>
-        </div>
-        <strong v-if="choice.length" aria-live="polite">
-          {{ choice.length === 1 ? '本段仅执行' : '本段叠加执行' }} {{ codes(choice) }}
-        </strong>
-      </template>
-      <template v-else>
-        <el-radio-group
-          :model-value="choice"
-          :aria-label="range.fromText + ' 至 ' + range.throughText + ' 的适用决定'"
-          @change="emit('choose', $event)"
+      <p v-if="retail">勾选本段执行的政策。同组最多选一张，跨组选多张可叠加。</p>
+      <p v-else>至少勾选一张本段执行的政策，勾选多张可叠加。</p>
+      <div class="segment-groups">
+        <fieldset
+          v-for="group in selectionGroups"
+          :key="group.policyIds[0]"
+          :aria-label="retail ? undefined : '本段候选政策'"
         >
-          <el-radio value="STACK">同意叠加 {{ codes(range.eligiblePolicyIds) }}</el-radio>
-          <el-radio
-            v-for="policy in range.eligible"
-            :key="policy.policyId"
-            :value="policy.policyId"
+          <legend v-if="retail">
+            {{ policySceneLabel(group, '—', '＋') }} ·
+            {{ VERIFY_LABELS[group.verifyType] }}
+          </legend>
+          <el-checkbox
+            v-for="id in group.policyIds"
+            :key="id"
+            :value="id"
+            :model-value="checkedCounts.get(id) === range.members.length"
+            :indeterminate="checkedCounts.has(id) && checkedCounts.get(id) < range.members.length"
+            @change="emit('selectPolicy', retail ? group.policyIds : [], id, $event)"
           >
-            仅适用 {{ policy.policyCode }}
-          </el-radio>
-        </el-radio-group>
-      </template>
+            {{ range.byId.get(id).policyCode }}
+          </el-checkbox>
+        </fieldset>
+      </div>
+      <strong v-if="choice.length" aria-live="polite">
+        {{ choice.length === 1 ? '本段仅执行' : '本段叠加执行' }} {{ codes(choice) }}
+      </strong>
     </div>
   </article>
 </template>
@@ -227,10 +213,6 @@ const proposedPlan = computed(() => comparisonPolicy.value?.selections[0]?.subsi
   flex-wrap: wrap;
   gap: 6px 12px;
 }
-.segment-decision :deep(.el-radio-group) {
-  gap: 4px 14px;
-}
-.segment-decision :deep(.el-radio),
 .segment-decision :deep(.el-checkbox) {
   white-space: normal;
   margin: 0;
@@ -238,7 +220,6 @@ const proposedPlan = computed(() => comparisonPolicy.value?.selections[0]?.subsi
   min-height: 34px;
   max-width: 100%;
 }
-.segment-decision :deep(.el-radio__label),
 .segment-decision :deep(.el-checkbox__label) {
   line-height: 1.6;
   overflow-wrap: anywhere;
@@ -247,12 +228,7 @@ const proposedPlan = computed(() => comparisonPolicy.value?.selections[0]?.subsi
   .scope-segment {
     padding: 12px;
   }
-  .segment-decision :deep(.el-radio-group) {
-    display: grid;
-  }
-  .segment-decision :deep(.el-radio),
-  .segment-decision :deep(.el-checkbox),
-  .segment-decision :deep(.el-button) {
+  .segment-decision :deep(.el-checkbox) {
     min-height: 40px;
   }
 }

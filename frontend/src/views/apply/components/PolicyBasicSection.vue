@@ -6,7 +6,7 @@ import {
   SCENE_LABELS,
   SCENE_CODES,
 } from '../../../constants/policy'
-defineProps({
+const props = defineProps({
   form: { type: Object, required: true },
   platforms: { type: Array, required: true },
   assigned: Array,
@@ -14,7 +14,19 @@ defineProps({
   removedPlatforms: { type: Array, required: true },
   readOnly: Boolean,
 })
-defineEmits(['update-field', 'switch-channel', 'toggle-platform', 'select-all', 'retry-platforms'])
+const emit = defineEmits([
+  'update-field',
+  'switch-channel',
+  'toggle-platform',
+  'select-all',
+  'retry-platforms',
+])
+
+function updateScenes(options) {
+  // 仅在勾选控件中用 false 表示「无」，表单和草稿始终只保存实际场景编码。
+  const choseNone = options.includes(false) && props.form.scenes?.length !== 0
+  emit('update-field', 'scenes', choseNone ? [] : options.filter((code) => code !== false))
+}
 </script>
 <template>
   <section class="form-section" aria-labelledby="basic-title">
@@ -55,13 +67,23 @@ defineEmits(['update-field', 'switch-channel', 'toggle-platform', 'select-all', 
           </el-button>
           <template v-if="platformError">
             <span>{{ platformError.message }}</span>
-            <el-button link type="primary" @click="$emit('retry-platforms')">
-              重新读取负责平台
-            </el-button>
           </template>
-          <span v-else-if="!assigned">正在读取负责平台…</span>
-          <span v-else-if="!assigned.length">尚未分配负责平台，请联系管理员。</span>
-          <span v-else-if="!platforms.length">本渠道没有分配给你的平台，请切换渠道。</span>
+          <span v-else-if="!assigned">正在读取提报平台…</span>
+          <span v-else-if="removedPlatforms.length">
+            部分平台的提报资格已变化，当前输入已保留。可移除下列平台，或在恢复资格后重新读取。
+          </span>
+          <span v-else-if="!assigned.length">
+            当前没有可提报的平台，请联系管理员核对分工或替班安排。
+          </span>
+          <span v-else-if="!platforms.length">本渠道暂无可提报的平台，请切换渠道。</span>
+          <el-button
+            v-if="platformError || (assigned && (!assigned.length || removedPlatforms.length))"
+            link
+            type="primary"
+            @click="$emit('retry-platforms')"
+          >
+            重新读取提报平台
+          </el-button>
           <el-button
             v-for="code in removedPlatforms"
             :key="code"
@@ -70,7 +92,7 @@ defineEmits(['update-field', 'switch-channel', 'toggle-platform', 'select-all', 
             size="small"
             @click="$emit('toggle-platform', code)"
           >
-            移除已移交的{{ PLATFORM_LABELS[code] }}
+            移除{{ PLATFORM_LABELS[code] }}
           </el-button>
         </div>
       </el-form-item>
@@ -89,20 +111,21 @@ defineEmits(['update-field', 'switch-channel', 'toggle-platform', 'select-all', 
         <el-form-item label="涉及场景" required>
           <div class="policy-scene-options" role="group" aria-label="涉及场景">
             <el-checkbox
-              :model-value="form.scenes.length === SCENE_CODES.length"
-              :indeterminate="form.scenes.length > 0 && form.scenes.length < SCENE_CODES.length"
+              :model-value="form.scenes?.length === SCENE_CODES.length"
+              :indeterminate="form.scenes?.length > 0 && form.scenes.length < SCENE_CODES.length"
               @change="$emit('update-field', 'scenes', $event ? [...SCENE_CODES] : [])"
             >
               全部
             </el-checkbox>
             <el-checkbox-group
-              :model-value="form.scenes"
+              :model-value="form.scenes?.length === 0 ? [false] : (form.scenes ?? [])"
               aria-label="具体场景"
-              @update:model-value="$emit('update-field', 'scenes', $event)"
+              @update:model-value="updateScenes"
             >
               <el-checkbox v-for="(label, code) in SCENE_LABELS" :key="code" :value="code">
                 {{ label }}
               </el-checkbox>
+              <el-checkbox :value="false">无</el-checkbox>
             </el-checkbox-group>
           </div>
         </el-form-item>
@@ -111,6 +134,16 @@ defineEmits(['update-field', 'switch-channel', 'toggle-platform', 'select-all', 
             :model-value="form.estimated"
             @update:model-value="$emit('update-field', 'estimated', $event)"
             aria-label="是否为预估政策"
+          >
+            <el-radio :value="true">是</el-radio>
+            <el-radio :value="false">否</el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="是否为内容场" required>
+          <el-radio-group
+            :model-value="form.contentScene"
+            @update:model-value="$emit('update-field', 'contentScene', $event)"
+            aria-label="是否为内容场"
           >
             <el-radio :value="true">是</el-radio>
             <el-radio :value="false">否</el-radio>

@@ -16,11 +16,19 @@ import { copyText } from '../../../utils/clipboard'
 import CatalogDictionaryPanel from './CatalogDictionaryPanel.vue'
 import CatalogPhonePreview from './CatalogPhonePreview.vue'
 import CatalogProductEditor from './CatalogProductEditor.vue'
+import CatalogBatchStatusDialog from './CatalogBatchStatusDialog.vue'
 import CatalogBrandScopeNotice from './CatalogBrandScopeNotice.vue'
 import './catalog-center.css'
 
 const canManage = computed(() => authSession.user.value?.permissions?.includes('catalog.manage'))
 const canImport = computed(() => canOpen(authSession.user.value, 'catalog-sources'))
+const canBatchStatus = computed(() => {
+  const user = authSession.user.value
+  return (
+    canManage.value ||
+    (user?.roleCodes?.includes('PURCHASE') && user.permissions?.includes('catalog.import'))
+  )
+})
 const {
   names: importBrands,
   error: brandError,
@@ -76,8 +84,24 @@ const {
 } = useCatalogCenter()
 const { loading: listLoading, error: listError } = list
 const { loading: summaryLoading, error: summaryError } = summary
+const batchBrands = computed(() => (canManage.value ? brands.value : (assignedBrands.value ?? [])))
+const hasBatchSeries = computed(() =>
+  stats.value.series?.some((series) => batchBrands.value.includes(series.brandName)),
+)
 const { data: detail, loading: detailLoading, error: detailError } = detailQuery
 const unknownStatus = { label: '未知', type: 'info' }
+const emptyGoodsText = computed(() => {
+  if (listLoading.value) {
+    return '正在读取商品…'
+  }
+  if (listError.value) {
+    return '商品列表读取失败'
+  }
+  if (canManage.value && !canImport.value && summary.data.value?.total === 0) {
+    return '暂无标准商品。负责品牌的采购可在源商品库导入，清洗建档后商品会在这里待上架。'
+  }
+  return '暂无符合条件的商品'
+})
 
 const moreFilters = ref(false)
 const activeTab = ref('products')
@@ -87,11 +111,10 @@ const expandedSeries = ref(new Set())
 const selected = ref([])
 const table = ref()
 const dialogOpen = ref(false)
-const dialogTitle = ref('')
-const dialogNote = ref('')
 const manualCopyNo = ref('')
 const manualCopyInput = ref(null)
 const productEditor = ref(null)
+const batchStatusOpen = ref(false)
 const deletingProductId = ref('')
 const unassigned = computed(() => assignedBrands.value?.length === 0)
 watch(assignedBrands, (names, previous) => {
@@ -107,7 +130,7 @@ function refreshScope() {
   void loadSummary()
   void loadBrands()
 }
-if (canImport.value) {
+if (canImport.value || (canBatchStatus.value && !canManage.value)) {
   window.addEventListener('focus', loadSummary)
   onScopeDispose(() => window.removeEventListener('focus', loadSummary))
 }
@@ -140,14 +163,14 @@ const metrics = computed(() => [
     note: '历史机型 / 已终止销售',
   },
 ])
+const pageSizes = [10, 20, 30]
 const productColumns = [
-  ['policyName', '政策名', 140],
-  ['brand', '品牌', 49],
-  ['series', '系列', 67],
-  ['model', '机型', 70],
-  ['config', '配置', 82],
+  ['policyName', '政策名', 136],
+  ['brand', '品牌', 52],
+  ['series', '系列', 68],
+  ['model', '机型', 124],
+  ['config', '配置', 84],
   ['color', '颜色', 65],
-  ['version', '版本', 54],
 ]
 const detailFields = computed(() => {
   const row = detail.value
@@ -157,9 +180,9 @@ const detailFields = computed(() => {
         ['货号', row.productNo ?? '—'],
         ['来源名称', row.source || '—'],
         ['品牌 / 系列', `${row.brand} / ${row.series}`],
+        ['机型', row.model],
         ['配置', specLabel(row.config)],
         ['颜色', row.color],
-        ['版本', row.version || '—'],
         ['更新时间', `${row.date} ${row.time}`],
       ]
     : []
@@ -186,16 +209,12 @@ function selectSeries(brand, series) {
 
 function showDetail(row) {
   detailId.value = row.id
-  dialogTitle.value = '商品详情'
-  dialogNote.value = ''
   dialogOpen.value = true
 }
 
-function showNote(title, note) {
-  detailId.value = ''
-  dialogTitle.value = title
-  dialogNote.value = note
-  dialogOpen.value = true
+function matchesProductCode(code) {
+  const keyword = applied.value.keyword
+  return Boolean(keyword && code?.toLowerCase().includes(keyword.toLowerCase()))
 }
 
 function downloadProducts(products, filename) {
@@ -208,7 +227,6 @@ function downloadProducts(products, filename) {
     '机型',
     '配置',
     '颜色',
-    '版本',
   ]
   const rows =
     products?.map((row) => [
@@ -220,7 +238,6 @@ function downloadProducts(products, filename) {
       row.model,
       specLabel(row.config),
       row.color,
-      row.version,
     ]) ?? []
   const csvCell = (value) => {
     const cell = String(value ?? '')
@@ -312,6 +329,14 @@ function onProductSaved() {
   ElMessage.success(productEditor.value.product ? '商品修改已保存' : '商品已新增')
 }
 
+function onBatchStatusSaved(count) {
+  batchStatusOpen.value = false
+  table.value?.clearSelection()
+  void load()
+  void loadSummary()
+  ElMessage.success(`已修改 ${count} 件商品的销售状态`)
+}
+
 async function confirmDeleteProduct(row) {
   if (deletingProductId.value) {
     return
@@ -356,20 +381,13 @@ async function confirmDeleteProduct(row) {
           导入商品
         </el-button>
         <el-button
-          v-if="canManage"
+          v-if="canBatchStatus"
           size="small"
-          @click="downloadProducts(null, '商品导入模板-示例.csv')"
+          :disabled="summaryLoading || !hasBatchSeries"
+          @click="batchStatusOpen = true"
         >
-          <AppIcon name="download" :size="14" />
-          下载导入模板
-        </el-button>
-        <el-button
-          v-if="canManage"
-          size="small"
-          @click="showNote('批量导入', '批量导入待接入，可先下载导入模板查看字段。')"
-        >
-          <AppIcon name="upload" :size="14" />
-          批量导入
+          <AppIcon name="list" :size="14" />
+          批量改状态
         </el-button>
         <el-button v-if="canManage" type="primary" size="small" @click="openProductEditor()">
           <AppIcon name="plus" :size="14" />
@@ -382,6 +400,12 @@ async function confirmDeleteProduct(row) {
           </el-button>
           <template #dropdown>
             <el-dropdown-menu>
+              <el-dropdown-item
+                v-if="canManage"
+                @click="downloadProducts(null, '商品导入模板-示例.csv')"
+              >
+                下载导入模板
+              </el-dropdown-item>
               <el-dropdown-item
                 :disabled="!visibleRows.length"
                 @click="downloadProducts(visibleRows, '商品中心-当前页.csv')"
@@ -422,6 +446,7 @@ async function confirmDeleteProduct(row) {
     <el-tabs
       v-model="activeTab"
       class="catalog-center-tabs"
+      :class="{ 'catalog-center-product-view': activeTab === 'products' }"
       aria-label="商品中心视图"
       @tab-change="(tab) => tab === 'dictionary' && refreshDictionary()"
     >
@@ -437,16 +462,13 @@ async function confirmDeleteProduct(row) {
           <el-button link type="primary" @click="loadSummary">重试读取商品统计</el-button>
         </el-alert>
         <div class="catalog-center-grid">
-          <el-collapse
-            v-model="categoryPanels"
-            class="catalog-center-panel catalog-center-categories"
-          >
+          <el-collapse v-model="categoryPanels" class="catalog-center-categories">
             <el-collapse-item name="categories">
               <template #title>
                 <AppIcon name="box" :size="16" />
                 商品分类 / 品牌系列
               </template>
-              <div class="catalog-center-category-body">
+              <div class="catalog-center-category-controls">
                 <el-input
                   v-model="categoryKeyword"
                   size="small"
@@ -465,6 +487,8 @@ async function confirmDeleteProduct(row) {
                     @change="applyAndClear(toggleActiveOnly, $event)"
                   />
                 </label>
+              </div>
+              <div class="catalog-center-category-list">
                 <el-button
                   class="catalog-center-tree-row"
                   text
@@ -502,10 +526,14 @@ async function confirmDeleteProduct(row) {
                     <el-button
                       class="catalog-center-tree-row"
                       text
-                      :aria-pressed="applied.brand === branch.brand && !applied.series"
+                      :aria-pressed="
+                        !singleBrand && applied.brand === branch.brand && !applied.series
+                      "
                       @click="applyAndClear(selectCategory, branch.brand)"
                     >
-                      {{ branch.brand }}
+                      <span class="catalog-center-category-name" :title="branch.brand">
+                        {{ branch.brand }}
+                      </span>
                       <small>{{ branch.count }}</small>
                     </el-button>
                   </div>
@@ -561,8 +589,9 @@ async function confirmDeleteProduct(row) {
 
           <div class="catalog-center-results">
             <el-form
-              class="catalog-center-panel catalog-center-filters"
-              size="small"
+              class="catalog-center-filters"
+              role="search"
+              aria-label="商品搜索"
               @submit.prevent="applyAndClear(search)"
             >
               <div class="catalog-center-filter-row">
@@ -575,8 +604,9 @@ async function confirmDeleteProduct(row) {
                     placeholder="搜索商品、机型、货号或 SKU"
                     @clear="applyAndClear(search)"
                   >
-                    <template #prefix><AppIcon name="search" :size="14" /></template>
+                    <template #prefix><AppIcon name="search" :size="16" /></template>
                   </el-input>
+                  <el-button type="primary" native-type="submit">查询</el-button>
                 </el-form-item>
                 <el-form-item label="品牌">
                   <el-select
@@ -607,29 +637,26 @@ async function confirmDeleteProduct(row) {
                     />
                   </el-select>
                 </el-form-item>
-                <el-button
-                  :aria-expanded="moreFilters"
-                  aria-controls="catalog-center-more-filters"
-                  @click="moreFilters = !moreFilters"
-                >
-                  <AppIcon name="filter" :size="14" />
-                  更多筛选
-                </el-button>
                 <div class="catalog-center-filter-actions">
                   <el-button
+                    :aria-expanded="moreFilters"
+                    aria-controls="catalog-center-more-filters"
+                    @click="moreFilters = !moreFilters"
+                  >
+                    <AppIcon name="filter" :size="14" />
+                    {{ moreFilters ? '收起筛选' : '更多筛选' }}
+                  </el-button>
+                  <el-button
+                    title="导出已选商品"
                     :disabled="!selected.length || listLoading"
                     @click="downloadProducts(selected, '商品中心-已选商品.csv')"
                   >
                     <AppIcon name="download" :size="14" />
                     导出
                   </el-button>
-                  <el-button @click="applyAndClear(reset)">
+                  <el-button text @click="applyAndClear(reset)">
                     <AppIcon name="sync" :size="14" />
                     重置
-                  </el-button>
-                  <el-button type="primary" native-type="submit">
-                    <AppIcon name="search" :size="14" />
-                    查询
                   </el-button>
                 </div>
               </div>
@@ -675,7 +702,7 @@ async function confirmDeleteProduct(row) {
               </div>
             </el-form>
 
-            <div class="catalog-center-panel catalog-center-table">
+            <div class="catalog-center-table">
               <el-alert
                 v-if="listError"
                 :title="listError.message"
@@ -692,14 +719,9 @@ async function confirmDeleteProduct(row) {
                 row-key="id"
                 size="small"
                 border
+                scrollbar-always-on
                 aria-label="商品列表"
-                :empty-text="
-                  listLoading
-                    ? '正在读取商品…'
-                    : listError
-                      ? '商品列表读取失败'
-                      : '暂无符合条件的商品'
-                "
+                :empty-text="emptyGoodsText"
                 :default-sort="{ prop: 'date', order: 'descending' }"
                 @sort-change="sort"
                 @selection-change="selected = $event"
@@ -707,7 +729,7 @@ async function confirmDeleteProduct(row) {
                 <el-table-column type="selection" width="35" :resizable="false" reserve-selection />
                 <el-table-column
                   label="商品信息"
-                  min-width="160"
+                  min-width="154"
                   label-class-name="catalog-center-resizable"
                 >
                   <template #default="{ row }">
@@ -715,9 +737,18 @@ async function confirmDeleteProduct(row) {
                       class="catalog-center-item"
                       :title="`SKU ID ${row.sku ?? '—'} · 货号 ${row.productNo ?? '—'}`"
                     >
-                      <strong>{{ row.sku ?? '—' }}</strong>
+                      <strong>
+                        <component :is="matchesProductCode(row.sku) ? 'mark' : 'span'">
+                          {{ row.sku ?? '—' }}
+                        </component>
+                      </strong>
                       <div class="catalog-center-product-no">
-                        <small>货号 {{ row.productNo ?? '—' }}</small>
+                        <small>
+                          货号
+                          <component :is="matchesProductCode(row.productNo) ? 'mark' : 'span'">
+                            {{ row.productNo ?? '—' }}
+                          </component>
+                        </small>
                         <el-button
                           v-if="row.productNo"
                           link
@@ -739,7 +770,7 @@ async function confirmDeleteProduct(row) {
                   label-class-name="catalog-center-resizable"
                 >
                   <template #default="{ row }">
-                    <strong>{{ row.name }}</strong>
+                    <strong class="catalog-center-product-name">{{ row.name }}</strong>
                   </template>
                 </el-table-column>
                 <el-table-column
@@ -760,7 +791,7 @@ async function confirmDeleteProduct(row) {
                 </el-table-column>
                 <el-table-column
                   label="商品状态"
-                  min-width="73"
+                  min-width="88"
                   label-class-name="catalog-center-resizable"
                 >
                   <template #default="{ row }">
@@ -777,7 +808,7 @@ async function confirmDeleteProduct(row) {
                 <el-table-column
                   label="更新时间"
                   prop="date"
-                  min-width="88"
+                  min-width="90"
                   label-class-name="catalog-center-resizable"
                   sortable="custom"
                   :sort-orders="['descending', 'ascending']"
@@ -789,7 +820,7 @@ async function confirmDeleteProduct(row) {
                 </el-table-column>
                 <el-table-column
                   label="操作"
-                  :width="canManage ? 102 : 60"
+                  :width="canManage ? 106 : 52"
                   fixed="right"
                   :resizable="false"
                 >
@@ -823,17 +854,28 @@ async function confirmDeleteProduct(row) {
                 </el-table-column>
               </el-table>
               <footer v-show="!listLoading && !listError" class="catalog-center-footer">
-                <span aria-live="polite">
-                  共
-                  <strong>{{ total }}</strong>
-                  条商品
-                  <span v-if="selected.length">· 已选 {{ selected.length }} 条</span>
-                </span>
+                <div class="catalog-center-result-summary" role="status" aria-atomic="true">
+                  <span
+                    v-if="applied.keyword"
+                    class="catalog-center-match"
+                    :title="applied.keyword"
+                  >
+                    “{{ applied.keyword }}” 的搜索结果
+                  </span>
+                  <span>
+                    共
+                    <strong>{{ total }}</strong>
+                    件商品
+                  </span>
+                  <span v-if="selected.length" class="catalog-center-selected-count">
+                    已选 {{ selected.length }} 件
+                  </span>
+                </div>
                 <el-pagination
                   v-model:current-page="page"
                   :page-size="size"
                   :total="total"
-                  :page-sizes="[10, 20, 30]"
+                  :page-sizes="pageSizes"
                   :pager-count="5"
                   layout="prev, pager, next, sizes"
                   size="small"
@@ -857,6 +899,18 @@ async function confirmDeleteProduct(row) {
       </el-tab-pane>
     </el-tabs>
 
+    <CatalogBatchStatusDialog
+      v-if="canBatchStatus && batchStatusOpen"
+      :summary="stats"
+      :brands="batchBrands"
+      :initial-filters="applied"
+      :initial-selection="selected"
+      :checking-scope="summaryLoading"
+      :scope-error="summaryError?.message"
+      @refresh-scope="loadSummary"
+      @saved="onBatchStatusSaved"
+      @close="batchStatusOpen = false"
+    />
     <CatalogProductEditor
       v-if="canManage && productEditor"
       :key="productEditor.product?.id ?? 'new-product'"
@@ -890,7 +944,7 @@ async function confirmDeleteProduct(row) {
 
     <el-dialog
       v-model="dialogOpen"
-      :title="dialogTitle"
+      title="商品详情"
       width="min(520px, calc(100% - 24px))"
       destroy-on-close
       @close="detailId = ''"
@@ -915,7 +969,6 @@ async function confirmDeleteProduct(row) {
           {{ (statuses[detail.status] ?? unknownStatus).label }}
         </el-tag>
       </div>
-      <p v-if="dialogNote">{{ dialogNote }}</p>
       <dl v-if="detailId && detail" class="catalog-center-fields">
         <div class="catalog-center-policy-name">
           <dt>政策名</dt>

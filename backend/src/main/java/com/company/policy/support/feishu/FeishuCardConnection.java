@@ -31,10 +31,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
+import org.springframework.boot.web.context.WebServerGracefulShutdownLifecycle;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.stereotype.Component;
 
-/** 服务端主动建立飞书长连接，应用退出时中断等待并释放本次连接。 */
+/** 服务端主动建立飞书长连接，关服时等已受理的回调写库并发回回执。 */
 @Component
 @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
 class FeishuCardConnection implements SmartLifecycle {
@@ -44,7 +45,8 @@ class FeishuCardConnection implements SmartLifecycle {
     private final ObjectMapper json;
     private final FeishuProperties feishu;
     private final PolicyCardCallback callback;
-    private volatile Thread runner;
+    private ThreadPoolExecutor handlers;
+    private CompletableFuture<Void> stopped = CompletableFuture.completedFuture(null);
 
     @Autowired
     FeishuCardConnection(
@@ -83,55 +85,77 @@ class FeishuCardConnection implements SmartLifecycle {
         if (!isAutoStartup() || isRunning()) return;
         if (!feishu.isConfigured() || !feishu.hasCompanyTenant())
             throw new IllegalStateException("启用飞书长连接需要本企业的应用凭证及企业标识。");
-        runner = new Thread(this::runConnections, "feishu-policy-card");
+        var drained = new CompletableFuture<Void>();
+        var disconnected = new CompletableFuture<Void>();
+        var pool = callbackPool(drained);
+        var runner =
+                new Thread(
+                        () -> {
+                            try {
+                                connectLoop(pool);
+                            } finally {
+                                pool.shutdown();
+                                disconnected.complete(null);
+                            }
+                        },
+                        "feishu-policy-card");
         runner.setDaemon(true);
+        // 已受理的回调保留原连接发送 ACK；全部返回后再唤醒接收线程关闭连接。
+        drained.thenRun(runner::interrupt);
+        handlers = pool;
+        stopped = CompletableFuture.allOf(drained, disconnected);
         runner.start();
     }
 
     @Override
-    public synchronized void stop() {
-        var worker = runner;
-        runner = null;
-        if (worker == null) return;
-        worker.interrupt();
-        try {
-            worker.join(3000);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
+    public int getPhase() {
+        return WebServerGracefulShutdownLifecycle.SMART_LIFECYCLE_PHASE;
     }
 
     @Override
-    public boolean isRunning() {
-        var worker = runner;
-        return worker != null && worker.isAlive();
+    public void stop() {
+        stopAccepting().join();
     }
 
-    private void runConnections() {
+    @Override
+    public void stop(Runnable callback) {
+        stopAccepting().thenRun(callback);
+    }
+
+    private synchronized CompletableFuture<Void> stopAccepting() {
+        if (handlers != null) handlers.shutdown();
+        return stopped;
+    }
+
+    @Override
+    public synchronized boolean isRunning() {
+        return !stopped.isDone();
+    }
+
+    private static ThreadPoolExecutor callbackPool(CompletableFuture<Void> drained) {
         // 审核事务可能等待行锁。控制并发且不排队，给其他单据及心跳保留接收机会。
-        var handlers =
-                new ThreadPoolExecutor(
-                        0,
-                        8,
-                        30,
-                        TimeUnit.SECONDS,
-                        new SynchronousQueue<>(),
-                        work -> {
-                            var thread = new Thread(work, "feishu-card-action");
-                            thread.setDaemon(true);
-                            return thread;
-                        });
-        try {
-            connectLoop(handlers);
-        } finally {
-            handlers.shutdownNow();
-        }
+        return new ThreadPoolExecutor(
+                0,
+                8,
+                30,
+                TimeUnit.SECONDS,
+                new SynchronousQueue<>(),
+                work -> {
+                    var thread = new Thread(work, "feishu-card-action");
+                    thread.setDaemon(true);
+                    return thread;
+                }) {
+            @Override
+            protected void terminated() {
+                drained.complete(null);
+            }
+        };
     }
 
-    private void connectLoop(Executor handlers) {
+    private void connectLoop(ThreadPoolExecutor handlers) {
         var schedule = new Timing();
         int retries = 0;
-        while (runner == Thread.currentThread()) {
+        while (!handlers.isShutdown()) {
             var session = new Session(schedule, handlers);
             try {
                 URI endpoint = endpoint(schedule);
@@ -151,7 +175,7 @@ class FeishuCardConnection implements SmartLifecycle {
             } finally {
                 session.close();
             }
-            if (runner != Thread.currentThread()) return;
+            if (handlers.isShutdown()) return;
             if (session.connected) retries = 0;
             if (schedule.retries >= 0 && retries >= schedule.retries) {
                 log.warn("已达到飞书指定的重连次数，卡片回调连接已停止。");

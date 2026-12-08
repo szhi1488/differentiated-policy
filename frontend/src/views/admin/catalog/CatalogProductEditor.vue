@@ -26,13 +26,13 @@ const [ram = '', rom = ''] = props.product
 
 const initial = {
   name: props.product?.goodsName ?? '',
+  policyName: props.product?.policyName ?? '',
   brandId: props.product?.brandId ?? '',
   seriesId: props.product?.seriesId ?? '',
   model: props.product?.model ?? '',
   ram,
   rom,
   colorId: props.product?.colorId ?? '',
-  version: props.product?.version ?? '',
   status: props.product ? props.product.status : 'pending',
 }
 const draft = reactive({ ...initial })
@@ -51,6 +51,7 @@ const rules = {
     required('商品名称'),
     { pattern: /^[\s\S]{1,512}$/u, message: '商品名称最多 512 个字符', trigger: 'blur' },
   ],
+  policyName: { pattern: /^[\s\S]{0,1024}$/u, message: '政策名最多 1024 个字符', trigger: 'blur' },
   brandId: { required: true, message: '请选择品牌', trigger: 'change' },
   seriesId: { required: true, message: '请选择系列', trigger: 'change' },
   model: required('机型'),
@@ -81,10 +82,12 @@ async function save() {
     }
     await props.saveProduct({
       name: draft.name,
+      ...(!sourceBound && draft.policyName !== initial.policyName
+        ? { policyName: draft.policyName }
+        : {}),
       brandId: draft.brandId.slice('brand-'.length),
       seriesId: draft.seriesId.slice('series-'.length),
       modelName: draft.model.trim(),
-      edition: draft.version.trim(),
       ram: draft.ram.trim(),
       rom: draft.rom.trim(),
       colorId: draft.colorId.slice('color-'.length),
@@ -157,6 +160,14 @@ async function close(done) {
         <el-form-item label="商品名称" prop="name" class="catalog-product-editor-wide">
           <el-input v-model="draft.name" />
         </el-form-item>
+        <el-form-item
+          v-if="!sourceBound"
+          label="政策名"
+          prop="policyName"
+          class="catalog-product-editor-wide"
+        >
+          <el-input v-model="draft.policyName" placeholder="填写财经使用的机型配置原名" />
+        </el-form-item>
         <el-form-item label="品牌" prop="brandId">
           <el-select
             :model-value="draft.brandId"
@@ -214,9 +225,6 @@ async function close(done) {
               :value="item.id"
             />
           </el-select>
-        </el-form-item>
-        <el-form-item label="版本" prop="version">
-          <el-input v-model="draft.version" maxlength="64" placeholder="可选" />
         </el-form-item>
         <el-form-item label="商品状态" prop="status" class="catalog-product-editor-wide">
           <el-select

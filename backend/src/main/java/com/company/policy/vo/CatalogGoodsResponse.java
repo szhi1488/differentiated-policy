@@ -17,19 +17,18 @@ public record CatalogGoodsResponse(
         String skuId,
         String productNo,
         String goodsName,
-        @Schema(description = "政策名，清洗或审核通过时保存的来源 goodsField1 原文。") String policyName,
+        @Schema(description = "财经机型配置原名。来源商品取 goodsField1，手工商品由管理员填写。") String policyName,
         String brandId,
         String brandName,
         String seriesId,
         String seriesName,
         String spuId,
         String modelName,
-        String edition,
         String ram,
         String rom,
         String colorId,
         String colorName,
-        Integer status,
+        @Schema(description = "销售状态。吉客云来源新建商品为 2 待上架，上架后为 1 在售。3 已下架，4 已停产，空值表示未知。") Integer status,
         @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss") LocalDateTime updatedAt,
         String sourceSkuId,
         String sourceName,
@@ -48,7 +47,6 @@ public record CatalogGoodsResponse(
                 goods.seriesName(),
                 Long.toString(goods.spuId()),
                 goods.modelName(),
-                goods.edition(),
                 goods.ram(),
                 goods.rom(),
                 Long.toString(goods.colorId()),
@@ -68,6 +66,7 @@ public record CatalogGoodsResponse(
                         Long.toString(goods.id()),
                         Objects.toString(goods.skuId(), ""),
                         goods.goodsName(),
+                        Objects.toString(goods.policyName(), ""),
                         Long.toString(goods.spuId()),
                         goods.ram(),
                         goods.rom(),
@@ -84,6 +83,7 @@ public record CatalogGoodsResponse(
         }
     }
 
+    @Schema(name = "CatalogGoodsSummary")
     public record Summary(
             long total,
             long active,
@@ -102,11 +102,13 @@ public record CatalogGoodsResponse(
 
     public record Memory(String ram, String rom) {}
 
+    public record StatusBatchPreview(
+            @Schema(description = "当前范围及来源状态命中的商品数") long matchedCount,
+            @Schema(description = "其中销售状态需要改变的商品数") long changeCount,
+            @Schema(description = "本次预览的范围及商品状态版本") String scopeVersion) {}
+
+    public record StatusBatchResult(long changedCount) {}
+
     public record ModelCount(
-            String seriesId,
-            String spuId,
-            String modelName,
-            String edition,
-            long total,
-            long active) {}
+            String seriesId, String spuId, String modelName, long total, long active) {}
 }

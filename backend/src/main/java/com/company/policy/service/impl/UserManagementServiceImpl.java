@@ -1,5 +1,6 @@
 package com.company.policy.service.impl;
 
+import com.company.policy.common.api.Pagination;
 import com.company.policy.common.exception.ApiException;
 import com.company.policy.dto.*;
 import com.company.policy.entity.UserInfo;
@@ -7,8 +8,10 @@ import com.company.policy.mapper.*;
 import com.company.policy.mapper.UserManagementMapper.DetailRow;
 import com.company.policy.service.*;
 import com.company.policy.support.PlatformAccess;
+import com.company.policy.support.policy.PolicyTimes;
 import com.company.policy.vo.*;
-import java.time.*;
+import java.time.DateTimeException;
+import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.stream.Collectors;
@@ -25,9 +28,10 @@ public class UserManagementServiceImpl implements UserManagementService {
     private final UserManagementMapper users;
     private final RoleAccessMapper roles;
     private final UserPlatformMapper platforms;
+    private final PlatformDelegationMapper delegations;
     private final PlatformAccess platformAccess;
     private final ExecutionNotices notices;
-    private final Clock clock;
+    private final PolicyTimes policyTimes;
     private static final DateTimeFormatter TIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
@@ -75,19 +79,12 @@ public class UserManagementServiceImpl implements UserManagementService {
             int page,
             int size) {
         String tenant = access.requirePermission(session, "review.manage").getTenantKey();
-        if (!"PRODUCT".equals(group) && !"PURCHASE".equals(group))
-            throw invalid("USER_LIST_INVALID_REQUEST", "审核岗位无效。");
+        if (!"PRODUCT".equals(group) && !"PURCHASE".equals(group) && !"ADMIN".equals(group))
+            throw invalid("USER_LIST_INVALID_REQUEST", "人员岗位无效。");
         long start = offset(page, size);
         var query =
                 new UserListQuery(
-                        page,
-                        size,
-                        null,
-                        null,
-                        "ENABLED",
-                        pattern(name),
-                        pattern(department),
-                        null);
+                        page, size, null, null, "ENABLED", pattern(name), pattern(department));
         long total = users.countReviewCandidates(tenant, query, group);
         return new PageResponse<>(
                 start >= total ? List.of() : users.reviewCandidates(tenant, query, group, start),
@@ -97,18 +94,9 @@ public class UserManagementServiceImpl implements UserManagementService {
     public PageResponse<PlatformTeam.Candidate> platformCandidates(
             CurrentUserResponse session, String keyword, int page, int size) {
         String tenant = access.requirePermission(session, "platforms.manage").getTenantKey();
-        var query =
-                new UserListQuery(
-                        page,
-                        size,
-                        pattern(keyword),
-                        null,
-                        "ENABLED",
-                        null,
-                        null,
-                        "PLATFORM_MEMBER");
+        var query = new UserListQuery(page, size, pattern(keyword), null, "ENABLED");
         long start = offset(page, size);
-        long total = users.count(tenant, query);
+        long total = users.countPlatformCandidates(tenant, query);
         return new PageResponse<>(
                 start >= total ? List.of() : users.platformCandidates(tenant, query, start), total);
     }
@@ -154,13 +142,14 @@ public class UserManagementServiceImpl implements UserManagementService {
                 || input == null
                 || input.expectedVersion() == null
                 || input.roleCodes() == null
+                || input.roleCodes().size() != 1
                 || input.roleCodes().stream()
                         .anyMatch(
                                 code ->
                                         code == null
                                                 || !code.matches(
                                                         RoleDefinitionUpdate.CODE_PATTERN)))
-            throw invalid("USER_ROLE_INVALID_REQUEST", "请提供目标用户、岗位列表和账号版本。");
+            throw invalid("USER_ROLE_INVALID_REQUEST", "请提供目标用户、一个角色和账号版本。");
         var actor = managementActor(session, "users.manage");
         var tenant = actor.getTenantKey();
         var u = lock(tenant, actor.getId(), id, input.expectedVersion(), "USER_ROLE_CONFLICT");
@@ -187,9 +176,9 @@ public class UserManagementServiceImpl implements UserManagementService {
                 throw new ApiException(HttpStatus.FORBIDDEN, "ROLE_FORBIDDEN", "无权授予或撤销该岗位。");
         }
         roles.removeRoles(tenant, id);
-        for (String code : desired) roles.grantRole(tenant, id, roles.roleId(tenant, code));
+        roles.grantRole(tenant, id, roles.roleId(tenant, desired.first()));
         advance(tenant, u, u.isDeleted(), "USER_ROLE_CONFLICT");
-        platformAccess.reconcile(tenant, id, actor.getId());
+        platformAccess.reconcile(tenant, id, actor);
         return response(tenant, users.detail(tenant, id));
     }
 
@@ -216,7 +205,7 @@ public class UserManagementServiceImpl implements UserManagementService {
         if (id == actor.getId() && deleted == 1)
             throw conflict("USER_STATUS_SELF_FORBIDDEN", "不能停用本人。");
         advance(tenant, u, deleted, "USER_STATUS_CONFLICT");
-        if (deleted == 1) platformAccess.reconcile(tenant, id, actor.getId());
+        if (deleted == 1) platformAccess.reconcile(tenant, id, actor);
         return response(tenant, users.detail(tenant, id));
     }
 
@@ -232,14 +221,8 @@ public class UserManagementServiceImpl implements UserManagementService {
     }
 
     private void advance(String tenant, DetailRow u, int deleted, String code) {
-        if (users.change(
-                        tenant,
-                        u.id(),
-                        deleted,
-                        u.authVersion(),
-                        LocalDateTime.ofInstant(clock.instant(), ZoneId.of("Asia/Shanghai"))
-                                .withNano(0))
-                != 1) throw conflict(code, "账号已更新，请重新核对。");
+        if (users.change(tenant, u.id(), deleted, u.authVersion(), policyTimes.now()) != 1)
+            throw conflict(code, "账号已更新，请重新核对。");
     }
 
     private void preserveAdmin(String tenant) {
@@ -257,6 +240,13 @@ public class UserManagementServiceImpl implements UserManagementService {
                                                 new ChannelPlatform(
                                                         m.perspective(), m.platformCode())));
         var teams = new ArrayList<PlatformTeam>();
+        var at = policyTimes.now();
+        var active =
+                delegations.active(tenant, at).stream()
+                        .collect(
+                                Collectors.toMap(
+                                        r -> new ChannelPlatform(r.perspective(), r.platformCode()),
+                                        r -> r.view(at)));
         for (var team : platforms.teams(tenant)) {
             var scope = new ChannelPlatform(team.perspective(), team.platformCode());
             var members =
@@ -267,11 +257,30 @@ public class UserManagementServiceImpl implements UserManagementService {
                                                     m.userId(),
                                                     m.name(),
                                                     m.memberKind(),
-                                                    m.canSubmit()))
+                                                    m.canSubmit(),
+                                                    m.eligible()))
                             .toList();
+            var shift = active.get(scope);
+            String current =
+                    shift == null
+                            ? members.stream()
+                                    .filter(
+                                            m ->
+                                                    "SUBMITTER".equals(m.memberKind())
+                                                            && m.eligible()
+                                                            && m.canSubmit())
+                                    .map(PlatformTeam.Member::userId)
+                                    .findFirst()
+                                    .orElse(null)
+                            : shift.backupUserId();
             teams.add(
                     new PlatformTeam(
-                            scope.perspective(), scope.platformCode(), team.version(), members));
+                            scope.perspective(),
+                            scope.platformCode(),
+                            team.version(),
+                            members,
+                            current,
+                            shift));
         }
         return teams;
     }
@@ -288,7 +297,7 @@ public class UserManagementServiceImpl implements UserManagementService {
         for (var m : input.members()) {
             if (m == null
                     || m.memberKind() == null
-                    || !Set.of("MEMBER", "SUBMITTER").contains(m.memberKind())
+                    || !Set.of("MEMBER", "SUBMITTER", "BACKUP").contains(m.memberKind())
                     || m.userId() == null
                     || !m.userId().matches("[1-9][0-9]{0,18}"))
                 throw invalid("USER_PLATFORMS_INVALID", "请核对成员和职责。");
@@ -300,7 +309,7 @@ public class UserManagementServiceImpl implements UserManagementService {
             }
         }
         if (!desired.isEmpty() && Collections.frequency(desired.values(), "SUBMITTER") != 1)
-            throw invalid("USER_PLATFORMS_INVALID", "每个平台需要指定一位提交人。");
+            throw invalid("USER_PLATFORMS_INVALID", "每个平台需要指定一位日常主办。");
         var actor = managementActor(session, "platforms.manage");
         String tenant = actor.getTenantKey();
         var previous =
@@ -309,24 +318,29 @@ public class UserManagementServiceImpl implements UserManagementService {
                                 Collectors.toMap(
                                         UserPlatformMapper.MemberRow::userId,
                                         UserPlatformMapper.MemberRow::memberKind));
-        var accounts = new TreeSet<>(previous.keySet());
-        accounts.addAll(desired.keySet());
-        accounts.add(actor.getId());
-        for (long id : accounts) {
-            var account = users.lockUser(tenant, id);
-            if (!desired.containsKey(id)) continue;
+        var ids = new TreeSet<>(previous.keySet());
+        ids.addAll(desired.keySet());
+        ids.add(actor.getId());
+        var accounts = lockAccounts(tenant, ids);
+        lockTeamVersion(tenant, scope, input.expectedVersion());
+        for (long id : desired.keySet()) {
+            var account = accounts.get(id);
             boolean submit = roles.hasPermission(tenant, id, "policy.apply") > 0;
             if (account == null
                     || account.isDeleted() != 0
+                    || !platformAccess.isOperations(tenant, id)
                     || (!submit
-                            && ("SUBMITTER".equals(desired.get(id))
+                            && (!"MEMBER".equals(desired.get(id))
                                     || !platformAccess.canRead(tenant, id))))
-                throw invalid("USER_PLATFORMS_INVALID", "成员的账号或岗位不符合该项分工。");
+                throw invalid("USER_PLATFORMS_INVALID", "平台成员须为具备对应权限的启用运营。");
         }
-        Integer version = platforms.lockTeam(tenant, scope);
-        if (version == null || !version.equals(input.expectedVersion()))
-            throw conflict("USER_PLATFORMS_CONFLICT", "平台分工已更新，请重新核对。");
         if (previous.equals(desired)) return;
+        var shift = delegations.open(tenant, scope);
+        if (shift != null
+                && (!"SUBMITTER".equals(desired.get(shift.primaryUserId()))
+                        || !"BACKUP".equals(desired.get(shift.backupUserId()))))
+            platformAccess.finishDelegation(
+                    tenant, scope, shift, policyTimes.now(), "QUALIFICATION_CHANGED", actor);
         platforms.clearTeam(tenant, scope);
         desired.forEach((id, kind) -> platforms.assign(tenant, id, scope, kind));
         platforms.advance(tenant, scope, actor.getId());
@@ -343,10 +357,124 @@ public class UserManagementServiceImpl implements UserManagementService {
                 .orElse(null);
     }
 
-    private static long offset(int p, int size) {
-        if (p < 1 || size < 1 || size > 100)
-            throw invalid("USER_LIST_INVALID_REQUEST", "页码须为正数，每页 1 至 100 条。");
-        return (p - 1L) * size;
+    public List<PlatformTeam.Delegation> delegations(
+            CurrentUserResponse session, ChannelPlatform scope) {
+        String tenant = access.requirePermission(session, "platforms.manage").getTenantKey();
+        if (!scope.valid()) throw invalid("USER_PLATFORMS_INVALID", "请选择有效的渠道和平台。");
+        LocalDateTime at = policyTimes.now();
+        return delegations.history(tenant, scope).stream().map(row -> row.view(at)).toList();
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void startDelegation(
+            CurrentUserResponse session, ChannelPlatform scope, PlatformDelegationRequest input) {
+        var actor = managementActor(session, "platforms.manage");
+        if (!scope.valid()
+                || input == null
+                || input.expectedVersion() == null
+                || input.backupUserId() == null
+                || !input.backupUserId().matches("[1-9][0-9]{0,18}"))
+            throw invalid("USER_PLATFORMS_INVALID", "请核对渠道、平台、备班人和分工版本。");
+        long backup;
+        try {
+            backup = Long.parseLong(input.backupUserId());
+        } catch (NumberFormatException ex) {
+            throw invalid("USER_PLATFORMS_INVALID", "备班人编号无效。");
+        }
+        LocalDateTime end = delegationEnd(input.endAt());
+        var tenant = actor.getTenantKey();
+        var members = platforms.teamMembers(tenant, scope);
+        Long primary =
+                members.stream()
+                        .filter(m -> "SUBMITTER".equals(m.memberKind()))
+                        .map(UserPlatformMapper.MemberRow::userId)
+                        .findFirst()
+                        .orElse(null);
+        var accounts = lockAccounts(tenant, Arrays.asList(primary, backup, actor.getId()));
+        lockTeamVersion(tenant, scope, input.expectedVersion());
+        if (primary == null
+                || members.stream()
+                        .noneMatch(m -> m.userId() == backup && "BACKUP".equals(m.memberKind())))
+            throw invalid("USER_PLATFORMS_INVALID", "请选择本平台已有日常主办和合格的备班候选。");
+        for (long id : List.of(primary, backup)) {
+            var u = accounts.get(id);
+            if (u == null
+                    || u.isDeleted() != 0
+                    || !platformAccess.isOperations(tenant, id)
+                    || roles.hasPermission(tenant, id, "policy.apply") == 0)
+                throw invalid("USER_PLATFORMS_INVALID", "主办和备班人须是有填报权限的启用运营。");
+        }
+        LocalDateTime at = policyTimes.now();
+        if (!end.isAfter(at)) throw invalid("USER_PLATFORMS_INVALID", "替班截止时间须晚于当前时间。");
+        var previous = delegations.open(tenant, scope);
+        if (previous != null) {
+            if (!at.isAfter(previous.endAt()))
+                throw conflict("USER_PLATFORMS_CONFLICT", "该平台已有替班，请先结束当前安排。");
+            platformAccess.finishDelegation(tenant, scope, previous, at, "EXPIRED", actor);
+        }
+        delegations.insert(
+                tenant,
+                scope,
+                primary,
+                accounts.get(primary).name(),
+                backup,
+                accounts.get(backup).name(),
+                actor.getId(),
+                actor.getName(),
+                at,
+                end);
+        platforms.advance(tenant, scope, actor.getId());
+    }
+
+    private static LocalDateTime delegationEnd(String raw) {
+        if (raw != null && raw.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}")) {
+            try {
+                var end = LocalDateTime.parse(raw);
+                if (end.getYear() >= 1000 && end.plusSeconds(1).getYear() <= 9999) return end;
+            } catch (DateTimeException ignored) {
+                /* 由下方统一返回中文提示。 */
+            }
+        }
+        throw invalid("USER_PLATFORMS_INVALID", "请提供有效的北京时间截止秒。");
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void endDelegation(
+            CurrentUserResponse session,
+            ChannelPlatform scope,
+            long id,
+            PlatformDelegationRequest.End input) {
+        var actor = managementActor(session, "platforms.manage");
+        if (!scope.valid() || input == null || input.expectedVersion() == null || id <= 0)
+            throw invalid("USER_PLATFORMS_INVALID", "请核对平台、替班记录和分工版本。");
+        var tenant = actor.getTenantKey();
+        var shift = delegations.open(tenant, scope);
+        if (shift == null || shift.id() != id)
+            throw conflict("USER_PLATFORMS_CONFLICT", "替班已变更，请重新核对。");
+        lockAccounts(tenant, List.of(shift.primaryUserId(), shift.backupUserId(), actor.getId()));
+        lockTeamVersion(tenant, scope, input.expectedVersion());
+        var at = policyTimes.now();
+        if (!shift.activeAt(at)) throw conflict("USER_PLATFORMS_CONFLICT", "当前替班已结束，请重新核对。");
+        platformAccess.finishDelegation(tenant, scope, shift, at, "MANUAL", actor);
+        platforms.advance(tenant, scope, actor.getId());
+    }
+
+    private Map<Long, DetailRow> lockAccounts(String tenant, Collection<Long> ids) {
+        var accounts = new HashMap<Long, DetailRow>();
+        for (long id : ids.stream().filter(Objects::nonNull).distinct().sorted().toList())
+            accounts.put(id, users.lockUser(tenant, id));
+        return accounts;
+    }
+
+    private void lockTeamVersion(String tenant, ChannelPlatform scope, int expectedVersion) {
+        Integer version = platforms.lockTeam(tenant, scope);
+        if (version == null || version != expectedVersion)
+            throw conflict("USER_PLATFORMS_CONFLICT", "平台分工已更新，请重新核对。");
+    }
+
+    private static long offset(int page, int size) {
+        return Pagination.offset(
+                page, size, () -> invalid("USER_LIST_INVALID_REQUEST", "页码须为正数，每页 1 至 100 条。"));
     }
 
     private static String optional(String s) {

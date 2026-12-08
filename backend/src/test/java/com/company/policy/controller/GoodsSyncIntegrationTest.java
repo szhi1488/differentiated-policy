@@ -2,6 +2,7 @@ package com.company.policy.controller;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.contains;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
@@ -13,18 +14,22 @@ import com.company.policy.dto.GoodsSyncRequest;
 import com.company.policy.dto.JackyunGoodsQuery;
 import com.company.policy.dto.JackyunGoodsQuery.Phase;
 import com.company.policy.dto.PolicyReviewRequest;
+import com.company.policy.mapper.GoodsSyncJobMapper;
 import com.company.policy.mapper.PolicyApplyMapper;
 import com.company.policy.mapper.PolicyReviewMapper;
+import com.company.policy.mapper.UserPlatformMapper;
 import com.company.policy.service.CatalogCleaningWorker;
 import com.company.policy.service.GoodsSyncService;
 import com.company.policy.service.JackyunGoodsService;
 import com.company.policy.service.LoginSessionService;
 import com.company.policy.service.PolicyCoverageService;
 import com.company.policy.service.PolicyReviewService;
+import com.company.policy.service.PolicyReviewWorkflow;
 import com.company.policy.service.UserInfoService;
 import com.company.policy.support.policy.PolicyExecutionChange.Kind;
 import com.company.policy.support.policy.PolicyRouteSummary;
 import com.company.policy.support.policy.PolicySnapshotCodec;
+import com.company.policy.support.policy.PolicyTimes;
 import com.company.policy.vo.AuthSessionResponse;
 import com.company.policy.vo.CurrentUserResponse;
 import com.company.policy.vo.JackyunGoodsPage;
@@ -33,7 +38,9 @@ import com.company.policy.vo.PolicyApplicability.Policy;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -46,7 +53,11 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -56,6 +67,9 @@ import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.test.json.JsonCompareMode;
+import org.springframework.test.util.AopTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -74,11 +88,15 @@ import org.springframework.transaction.support.TransactionTemplate;
         })
 @AutoConfigureMockMvc
 class GoodsSyncIntegrationTest {
+    @Autowired UserPlatformMapper submissionPlatforms;
+    @MockitoSpyBean PolicyReviewWorkflow submissionWorkflow;
+    @MockitoSpyBean PolicyTimes policyTimes;
     @TempDir static Path attachmentDirectory;
     private static final String JOBS = "/api/admin/goods-sync/jobs";
     private static final String CLEANING = "/api/admin/catalog/cleaning";
     private static final String GOODS = "/api/admin/catalog/goods";
     private static final String SOURCES = "/api/admin/source-goods";
+    private static final String FINANCE = "policy_subsidy_detail";
     private static final String OPPO = "OPPO手机";
     private static final String ONEPLUS = "一加手机";
     private static final Goods ORIGINAL = goods(" 商品 ", "SAMPLE", "8+128", "分类", "", null, "标签");
@@ -100,6 +118,457 @@ class GoodsSyncIntegrationTest {
     @MockitoBean JackyunGoodsService upstream;
     private MockHttpSession admin;
     private CurrentUserResponse productReviewer;
+
+    private static final String STATUS_BATCH = GOODS + "/status-batch";
+
+    private ObjectNode batchScope(JsonNode good, String scope, int toStatus) {
+        var body =
+                json.createObjectNode()
+                        .put("scopeType", scope)
+                        .put("seriesId", good.path("seriesId").asText())
+                        .put("brandName", good.path("brandName").asText())
+                        .put("toStatus", toStatus);
+        if ("MODEL".equals(scope)) body.set("modelName", good.get("modelName"));
+        return body;
+    }
+
+    private ObjectNode previewStatusChange(ObjectNode scope, int matched, int changes)
+            throws Exception {
+        return previewStatusChange(admin, scope, matched, changes);
+    }
+
+    private ObjectNode previewStatusChange(
+            MockHttpSession actor, ObjectNode scope, int matched, int changes) throws Exception {
+        var response =
+                mvc.perform(
+                                mutation(STATUS_BATCH + "/preview")
+                                        .session(actor)
+                                        .content(scope.toString()))
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$.matchedCount").value(matched))
+                        .andExpect(jsonPath("$.changeCount").value(changes))
+                        .andReturn()
+                        .getResponse();
+        String version =
+                json.readTree(response.getContentAsByteArray()).path("scopeVersion").asText();
+        assertThat(version).matches("[0-9a-f]{64}");
+        return scope.deepCopy().put("expectedVersion", version);
+    }
+
+    private MockHttpSession assignedBatchBuyer(long brand) {
+        String openId = "status-batch-owner";
+        var buyer = session("test-tenant", openId, "PURCHASE");
+        jdbc.update(
+                "INSERT INTO policy_review_brand_owner(tenant_key,brand_id,purchase_user_id,product_mode) VALUES ('test-tenant',?,?,'BY_SERIES')",
+                brand,
+                accountId(openId));
+        return buyer;
+    }
+
+    @Test
+    void selectedGoodsStatusOnlyChangesExplicitGoodsAndBindsTheirIdsToPreview() throws Exception {
+        var first = importedGoodForEditing();
+        var buyer = assignedBatchBuyer(first.path("brandId").asLong());
+        addPendingVariants(first.path("id").asLong(), 2);
+        var ids = jdbc.queryForList("SELECT id FROM goods ORDER BY id", String.class);
+        var scope = json.createObjectNode().put("scopeType", "GOODS").put("toStatus", 1);
+        scope.putArray("goodsIds").add(ids.get(2)).add(ids.get(0));
+        var confirmed = previewStatusChange(buyer, scope, 2, 2);
+        var numericId = confirmed.deepCopy();
+        numericId.putArray("goodsIds").add(ids.get(2)).add(Long.parseLong(ids.get(0)));
+        mvc.perform(putGoods(STATUS_BATCH, numericId).session(buyer))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        var tampered = confirmed.deepCopy();
+        tampered.putArray("goodsIds").add(ids.get(0)).add(ids.get(1));
+        mvc.perform(putGoods(STATUS_BATCH, tampered).session(buyer))
+                .andExpect(status().isConflict());
+        confirmed.putArray("goodsIds").add(ids.get(0)).add(ids.get(2));
+        mvc.perform(putGoods(STATUS_BATCH, confirmed).session(buyer))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.changedCount").value(2));
+        assertThat(jdbc.queryForList("SELECT status FROM goods ORDER BY id", Integer.class))
+                .containsExactly(1, 2, 1);
+        scope.putArray("goodsIds").add(ids.get(1));
+        var single = previewStatusChange(buyer, scope, 1, 1);
+        jdbc.update("UPDATE goods SET status=4 WHERE id=?", ids.get(1));
+        mvc.perform(putGoods(STATUS_BATCH, single).session(buyer)).andExpect(status().isConflict());
+        var range = batchScope(first, "SERIES", 3);
+        range.putArray("excludedGoodsIds").add(Long.parseLong(ids.get(1)));
+        mvc.perform(mutation(STATUS_BATCH + "/preview").session(buyer).content(range.toString()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        range.putArray("excludedGoodsIds").add(ids.get(1));
+        var subset = previewStatusChange(buyer, range, 2, 2);
+        mvc.perform(putGoods(STATUS_BATCH, subset).session(buyer)).andExpect(status().isOk());
+        assertThat(jdbc.queryForList("SELECT status FROM goods ORDER BY id", Integer.class))
+                .containsExactly(3, 4, 3);
+        scope.putArray("goodsIds").add(ids.get(0)).add("9999999999");
+        mvc.perform(mutation(STATUS_BATCH + "/preview").session(buyer).content(scope.toString()))
+                .andExpect(status().is4xxClientError());
+        var empty = scope.deepCopy();
+        empty.putArray("goodsIds");
+        mvc.perform(mutation(STATUS_BATCH + "/preview").session(buyer).content(empty.toString()))
+                .andExpect(status().isBadRequest());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void batchStatusCoversAllConfigurationsOfTheExactModelAndAllModelsInTheSeries(boolean asBuyer)
+            throws Exception {
+        var imported = importedGoodForEditing();
+        long id = imported.path("id").asLong();
+        addPendingVariants(id, 100);
+        var product = (ObjectNode) editBody(imported).get("product");
+        product.put("rom", "1T");
+        mvc.perform(mutation(GOODS).content(product.toString())).andExpect(status().isCreated());
+        product.put("modelName", "Find X8 至尊版");
+        mvc.perform(mutation(GOODS).content(product.toString())).andExpect(status().isCreated());
+        long brand = imported.path("brandId").asLong();
+        var buyer = assignedBatchBuyer(brand);
+        var actor = asBuyer ? buyer : admin;
+        jdbc.update("INSERT INTO series (brand_id, name) VALUES (?, 'Reno系列')", brand);
+        long otherSeries =
+                jdbc.queryForObject(
+                        "SELECT id FROM series WHERE brand_id=? AND name='Reno系列'",
+                        Long.class,
+                        brand);
+        product.put("seriesId", Long.toString(otherSeries)).put("modelName", "Reno17");
+        mvc.perform(mutation(GOODS).content(product.toString())).andExpect(status().isCreated());
+        var fromPending = batchScope(imported, "MODEL", 1).put("fromStatus", 2);
+        var confirmed = previewStatusChange(actor, fromPending, 102, 102);
+        mvc.perform(putGoods(STATUS_BATCH, confirmed).session(actor))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.changedCount").value(102));
+        mvc.perform(get("/api/catalog/goods").session(admin))
+                .andExpect(jsonPath("$.total").value(102));
+        mvc.perform(putGoods(GOODS + "/" + id, editBody(imported)))
+                .andExpect(status().isConflict());
+        var allModels = batchScope(imported, "SERIES", 1);
+        var rest = previewStatusChange(actor, allModels, 103, 1);
+        mvc.perform(putGoods(STATUS_BATCH, rest).session(actor))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.changedCount").value(1));
+        var nothing = previewStatusChange(actor, allModels, 103, 0);
+        mvc.perform(putGoods(STATUS_BATCH, nothing).session(actor))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.changedCount").value(0));
+        assertThat(
+                        jdbc.queryForList(
+                                "SELECT status FROM goods WHERE series_id=?",
+                                Integer.class,
+                                otherSeries))
+                .containsExactly(2);
+    }
+
+    private void addPendingVariants(long id, int count) {
+        var parameters = new ArrayList<Object[]>();
+        for (int n = 1; n <= count; n++) {
+            parameters.add(new Object[] {Long.toString(800000L + n), id});
+        }
+        jdbc.batchUpdate(
+                """
+                INSERT INTO goods (sku_id,brand_id,series_id,spu_id,goods_name,ram,rom,color_id,status)
+                SELECT ?,brand_id,series_id,spu_id,goods_name,ram,rom,color_id,2 FROM goods WHERE id=?
+                """,
+                parameters);
+    }
+
+    @Test
+    void batchStatusRequiresPermissionExactScopeAndFreshPreview() throws Exception {
+        var imported = importedGoodForEditing();
+        var scope = batchScope(imported, "SERIES", 4).put("fromStatus", 2);
+        var buyer = session("test-tenant", "status-batch-buyer", "PURCHASE");
+        var operator = session("test-tenant", "status-batch-operator", "OPERATIONS");
+        var foreignAdmin = session("other-tenant", "status-batch-foreign", "ADMIN");
+        var confirm = previewStatusChange(scope, 1, 1);
+        for (var denied : List.of(buyer, operator, foreignAdmin)) {
+            mvc.perform(
+                            mutation(STATUS_BATCH + "/preview")
+                                    .session(denied)
+                                    .content(scope.toString()))
+                    .andExpect(status().isForbidden());
+            mvc.perform(putGoods(STATUS_BATCH, confirm).session(denied))
+                    .andExpect(status().isForbidden());
+        }
+        for (var invalid :
+                List.of(
+                        scope.deepCopy().put("brandName", ONEPLUS),
+                        scope.deepCopy().put("scopeType", "MODEL"),
+                        scope.deepCopy().put("scopeType", 0),
+                        scope.deepCopy().put("modelName", "Find X8"),
+                        scope.deepCopy().put("fromStatus", ""),
+                        scope.deepCopy().put("fromStatus", "null"),
+                        scope.deepCopy().put("toStatus", 2.9),
+                        scope.deepCopy().put("toStatus", 5),
+                        scope.deepCopy().put("seriesId", imported.path("seriesId").asLong()),
+                        scope.deepCopy().putNull("seriesId"))) {
+            mvc.perform(mutation(STATUS_BATCH + "/preview").content(invalid.toString()))
+                    .andExpect(status().is4xxClientError());
+        }
+        mvc.perform(putGoods(STATUS_BATCH, confirm.deepCopy().put("toStatus", 1)))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("CATALOG_GOODS_BATCH_CHANGED"));
+        // 件数相同但预览中的商品已上架，由另一件新商品补入待上架范围。
+        putOnSale(imported);
+        var product = (ObjectNode) editBody(imported).get("product");
+        product.put("modelName", "Find X8 Pro");
+        mvc.perform(mutation(GOODS).content(product.toString())).andExpect(status().isCreated());
+        mvc.perform(putGoods(STATUS_BATCH, confirm))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("CATALOG_GOODS_BATCH_CHANGED"));
+        assertThat(jdbc.queryForList("SELECT status FROM goods ORDER BY id", Integer.class))
+                .containsExactly(1, 2);
+    }
+
+    @Test
+    void batchStatusBuyerCannotTargetAnotherBrandOrForgeItsSeries() throws Exception {
+        var owned = importedGoodForEditing();
+        var buyer = assignedBatchBuyer(owned.path("brandId").asLong());
+        jdbc.update("INSERT INTO brand(name) VALUES (?)", ONEPLUS);
+        long brand = jdbc.queryForObject("SELECT id FROM brand WHERE name=?", Long.class, ONEPLUS);
+        jdbc.update(
+                "INSERT INTO series (brand_id,name) VALUES (?,?)",
+                brand,
+                owned.path("seriesName").asText());
+        long series =
+                jdbc.queryForObject("SELECT id FROM series WHERE brand_id=?", Long.class, brand);
+        var product = (ObjectNode) editBody(owned).get("product");
+        product.put("brandId", Long.toString(brand)).put("seriesId", Long.toString(series));
+        var created =
+                mvc.perform(mutation(GOODS).content(product.toString()))
+                        .andExpect(status().isCreated())
+                        .andReturn();
+        var foreign = json.readTree(created.getResponse().getContentAsByteArray());
+        var selection = json.createObjectNode().put("scopeType", "GOODS").put("toStatus", 1);
+        selection
+                .putArray("goodsIds")
+                .add(owned.path("id").asText())
+                .add(foreign.path("id").asText());
+        var allBrands = previewStatusChange(selection, 2, 2);
+        mvc.perform(
+                        mutation(STATUS_BATCH + "/preview")
+                                .session(buyer)
+                                .content(selection.toString()))
+                .andExpect(status().isConflict());
+        mvc.perform(putGoods(STATUS_BATCH, allBrands).session(buyer))
+                .andExpect(status().isConflict());
+        for (String type : List.of("SERIES", "MODEL")) {
+            var scope = batchScope(foreign, type, 1);
+            var confirmed = previewStatusChange(scope, 1, 1);
+            mvc.perform(
+                            mutation(STATUS_BATCH + "/preview")
+                                    .session(buyer)
+                                    .content(scope.toString()))
+                    .andExpect(status().isForbidden());
+            mvc.perform(putGoods(STATUS_BATCH, confirmed).session(buyer))
+                    .andExpect(status().isForbidden());
+            // 保留真实外部系列及其有效预览令牌，伪报成自己负责的品牌。
+            var forged = confirmed.deepCopy().put("brandName", owned.path("brandName").asText());
+            mvc.perform(
+                            mutation(STATUS_BATCH + "/preview")
+                                    .session(buyer)
+                                    .content(forged.toString()))
+                    .andExpect(status().is4xxClientError());
+            mvc.perform(putGoods(STATUS_BATCH, forged).session(buyer))
+                    .andExpect(status().is4xxClientError());
+        }
+        assertThat(jdbc.queryForList("SELECT status FROM goods", Integer.class))
+                .containsExactly(2, 2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void batchStatusRechecksPurchaseAssignmentAtCommitAfterPreview(boolean reassign)
+            throws Exception {
+        var owned = importedGoodForEditing();
+        long brand = owned.path("brandId").asLong();
+        var buyer = assignedBatchBuyer(brand);
+        var scope = batchScope(owned, "SERIES", 1);
+        var confirmed = previewStatusChange(buyer, scope, 1, 1);
+        if (reassign) {
+            var replacement = account("test-tenant", "status-batch-replacement", "PURCHASE");
+            jdbc.update(
+                    "UPDATE policy_review_brand_owner SET purchase_user_id=? WHERE tenant_key='test-tenant' AND brand_id=?",
+                    replacement.id(),
+                    brand);
+        } else {
+            jdbc.update(
+                    "DELETE FROM policy_review_brand_owner WHERE tenant_key='test-tenant' AND brand_id=?",
+                    brand);
+        }
+        mvc.perform(putGoods(STATUS_BATCH, confirmed).session(buyer))
+                .andExpect(status().isForbidden());
+        mvc.perform(mutation(STATUS_BATCH + "/preview").session(buyer).content(scope.toString()))
+                .andExpect(status().isForbidden());
+        mvc.perform(get(GOODS + "/" + owned.path("id").asText()).session(admin))
+                .andExpect(jsonPath("$.status").value(2))
+                .andExpect(jsonPath("$.editVersion").value(owned.path("editVersion").asText()));
+    }
+
+    @Test
+    void batchStatusRechecksPurchaseRoleEvenWhenAssignedUserKeepsImportPermission()
+            throws Exception {
+        var owned = importedGoodForEditing();
+        var buyer = assignedBatchBuyer(owned.path("brandId").asLong());
+        var scope = batchScope(owned, "MODEL", 1);
+        var confirmed = previewStatusChange(buyer, scope, 1, 1);
+        String role = "STATUS_BATCH_IMPORT_ONLY";
+        jdbc.update(
+                "INSERT INTO sys_role(tenant_key,role_code,role_name) VALUES ('test-tenant',?,'仅限导入')",
+                role);
+        long roleId =
+                jdbc.queryForObject(
+                        "SELECT id FROM sys_role WHERE tenant_key='test-tenant' AND role_code=?",
+                        Long.class,
+                        role);
+        try {
+            jdbc.update(
+                    "INSERT INTO sys_role_permission(tenant_key,role_id,permission_code) VALUES ('test-tenant',?,'catalog.import')",
+                    roleId);
+            var changed = account("test-tenant", "status-batch-owner", role);
+            assertThat(changed.roleCodes()).containsExactly(role);
+            assertThat(changed.permissions()).containsExactly("catalog.import");
+            // 沿用预览时的采购会话与令牌，即使品牌分工仍在也要重新验证岗位。
+            mvc.perform(putGoods(STATUS_BATCH, confirmed).session(buyer))
+                    .andExpect(status().isForbidden());
+            mvc.perform(
+                            mutation(STATUS_BATCH + "/preview")
+                                    .session(buyer)
+                                    .content(scope.toString()))
+                    .andExpect(status().isForbidden());
+            mvc.perform(get(GOODS + "/" + owned.path("id").asText()).session(admin))
+                    .andExpect(jsonPath("$.status").value(2));
+        } finally {
+            jdbc.update("DELETE FROM sys_user_role WHERE role_id=?", roleId);
+            jdbc.update("DELETE FROM sys_role_permission WHERE role_id=?", roleId);
+            jdbc.update("DELETE FROM sys_role WHERE id=?", roleId);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void batchStatusRequiresBothCurrentImportPermissionAndAnEnabledPurchaseRole(boolean disableRole)
+            throws Exception {
+        var owned = importedGoodForEditing();
+        var buyer = assignedBatchBuyer(owned.path("brandId").asLong());
+        var scope = batchScope(owned, "MODEL", 4);
+        var confirmed = previewStatusChange(buyer, scope, 1, 1);
+        long roleId =
+                jdbc.queryForObject(
+                        "SELECT id FROM sys_role WHERE tenant_key='test-tenant' AND role_code='PURCHASE'",
+                        Long.class);
+        if (disableRole) {
+            jdbc.update("UPDATE sys_role SET is_enabled=0 WHERE id=?", roleId);
+        } else {
+            jdbc.update(
+                    "DELETE FROM sys_role_permission WHERE role_id=? AND permission_code='catalog.import'",
+                    roleId);
+        }
+        try {
+            mvc.perform(putGoods(STATUS_BATCH, confirmed).session(buyer))
+                    .andExpect(status().isForbidden());
+            mvc.perform(
+                            mutation(STATUS_BATCH + "/preview")
+                                    .session(buyer)
+                                    .content(scope.toString()))
+                    .andExpect(status().isForbidden());
+        } finally {
+            if (disableRole) {
+                jdbc.update("UPDATE sys_role SET is_enabled=1 WHERE id=?", roleId);
+            } else {
+                jdbc.update(
+                        "INSERT INTO sys_role_permission(tenant_key,role_id,permission_code) VALUES ('test-tenant',?,'catalog.import')",
+                        roleId);
+            }
+        }
+        mvc.perform(get(GOODS + "/" + owned.path("id").asText()).session(admin))
+                .andExpect(jsonPath("$.status").value(2));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void concurrentBatchStatusCommitsApplyThePreviewOnlyOnce(boolean asBuyer) throws Exception {
+        var imported = importedGoodForEditing();
+        var actor = asBuyer ? assignedBatchBuyer(imported.path("brandId").asLong()) : admin;
+        var confirm =
+                previewStatusChange(
+                        actor, batchScope(imported, "MODEL", 1).put("fromStatus", 2), 1, 1);
+        var start = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            java.util.concurrent.Callable<Integer> apply =
+                    () -> {
+                        start.await(10, TimeUnit.SECONDS);
+                        return mvc.perform(putGoods(STATUS_BATCH, confirm).session(actor))
+                                .andReturn()
+                                .getResponse()
+                                .getStatus();
+                    };
+            var first = pool.submit(apply);
+            var second = pool.submit(apply);
+            start.countDown();
+            assertThat(List.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(200, 409);
+        } finally {
+            pool.shutdownNow();
+        }
+        assertThat(
+                        jdbc.queryForObject(
+                                "SELECT status FROM goods WHERE id=?",
+                                Integer.class,
+                                imported.path("id").asLong()))
+                .isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void batchStatusRollsBackAllWritesIfOneProductCannotChange(boolean selectedGoods)
+            throws Exception {
+        var imported = importedGoodForEditing();
+        // 让被约束拒绝的商品落入第二段 SQL，验证前一段已执行的更新也会回滚。
+        addPendingVariants(imported.path("id").asLong(), 499);
+        var product = (ObjectNode) editBody(imported).get("product");
+        product.put("modelName", "Find X8 Pro");
+        var created =
+                mvc.perform(mutation(GOODS).content(product.toString()))
+                        .andExpect(status().isCreated())
+                        .andReturn()
+                        .getResponse();
+        long second = json.readTree(created.getContentAsByteArray()).path("id").asLong();
+        jdbc.update("UPDATE goods SET status=NULL WHERE id=?", second);
+        var scope = batchScope(imported, "SERIES", 3);
+        if (selectedGoods) {
+            scope = json.createObjectNode().put("scopeType", "GOODS").put("toStatus", 3);
+            var ids = scope.putArray("goodsIds");
+            jdbc.queryForList("SELECT id FROM goods ORDER BY id", String.class).forEach(ids::add);
+        }
+        var confirm = previewStatusChange(scope, 501, 501);
+        jdbc.execute(
+                "ALTER TABLE goods ADD CONSTRAINT ck_test_batch_status CHECK (id <> "
+                        + second
+                        + " OR status <> 3)");
+        try {
+            mvc.perform(putGoods(STATUS_BATCH, confirm))
+                    .andExpect(
+                            result ->
+                                    assertThat(result.getResponse().getStatus())
+                                            .isGreaterThanOrEqualTo(400));
+            assertThat(
+                            jdbc.queryForObject(
+                                    "SELECT COUNT(*) FROM goods WHERE status=2", Integer.class))
+                    .isEqualTo(500);
+            assertThat(
+                            jdbc.queryForObject(
+                                    "SELECT status FROM goods WHERE id=?", Integer.class, second))
+                    .isNull();
+        } finally {
+            jdbc.execute("ALTER TABLE goods DROP CONSTRAINT ck_test_batch_status");
+        }
+        mvc.perform(putGoods(STATUS_BATCH, confirm))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.changedCount").value(501));
+    }
 
     @Test
     void rejectsCleaningPreviewWithoutBrand() throws Exception {
@@ -212,9 +681,11 @@ class GoodsSyncIntegrationTest {
                     .matches(
                             "(?i).*[\\\\/]\\.local-cache[\\\\/]catalog-import-mysql-[0-9]+[\\\\/]data[\\\\/]");
         }
+        jdbc.update("DELETE FROM platform_delegation");
         jdbc.update("DELETE FROM user_platform_assignment");
         for (String table :
                 List.of(
+                        FINANCE,
                         "policy_review_delivery",
                         "policy_review_decision",
                         "policy_review_member",
@@ -225,6 +696,7 @@ class GoodsSyncIntegrationTest {
             jdbc.update("DELETE FROM " + table);
         }
         jdbc.update("DELETE FROM policy_goods_detail");
+        jdbc.update("DELETE FROM policy_execution_closure");
         jdbc.update("DELETE FROM policy_time_change");
         jdbc.update("DELETE FROM policy_round_platform");
         jdbc.update("DELETE FROM policy_audit_log");
@@ -233,6 +705,7 @@ class GoodsSyncIntegrationTest {
         jdbc.update("DELETE FROM catalog_clean_job_item");
         jdbc.update("DELETE FROM source_goods_item");
         jdbc.update("DELETE FROM catalog_clean_job");
+        jdbc.update("DELETE FROM goods_sync_stage_item");
         jdbc.update("DELETE FROM goods_sync_job");
         jdbc.update("DELETE FROM goods");
         jdbc.update("DELETE FROM color_dict");
@@ -241,8 +714,27 @@ class GoodsSyncIntegrationTest {
         jdbc.update("DELETE FROM brand");
         admin = session("test-tenant", "admin", "ADMIN", "PURCHASE");
         productReviewer = account("test-tenant", "product-reviewer", "PRODUCT_OPS");
+        var lateRecipient = account("test-tenant", "late-recipient", "ADMIN");
         jdbc.update(
-                "INSERT INTO policy_review_settings(tenant_key,version) VALUES('test-tenant',1)");
+                "INSERT INTO policy_review_settings(tenant_key,version,late_recipient_user_id) VALUES('test-tenant',1,?)",
+                lateRecipient.id());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "/api/admin/catalog/goods,size,CATALOG_INVALID_FILTER,商品查询参数无效。",
+        "/api/admin/source-goods,size,CATALOG_INVALID_FILTER,品牌、关键词、建档日或分页参数无效。",
+        "/api/admin/catalog/cleaning/jobs,size,CATALOG_CLEAN_INVALID_REQUEST,分页页码从 1 开始，每页支持 1 至 100 条。",
+        "/api/admin/users,pageSize,USER_LIST_INVALID_REQUEST,页码须为正数，每页 1 至 100 条。",
+        "/api/admin/policies,pageSize,POLICY_VALIDATION_FAILED,页码须大于等于 1，每页条数须在 1 至 100 之间。"
+    })
+    void invalidPageSizePreservesEachEndpointsError(
+            String path, String parameter, String code, String message) throws Exception {
+        mvc.perform(get(path).session(admin).param(parameter, "101"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$", aMapWithSize(2)))
+                .andExpect(jsonPath("$.code").value(code))
+                .andExpect(jsonPath("$.message").value(message));
     }
 
     @Test
@@ -268,6 +760,15 @@ class GoodsSyncIntegrationTest {
         step(oppo);
         assertThat(cursor(oppo)).isEqualTo(CURSOR);
         assertThat(state(oppo)).isEqualTo("RUNNING");
+        mvc.perform(get(SOURCES).session(admin))
+                .andExpect(status().isOk())
+                .andExpect(content().json("{\"items\":[],\"total\":0}", JsonCompareMode.STRICT));
+        assertThat(
+                        jdbc.queryForList(
+                                "SELECT row_no FROM goods_sync_stage_item WHERE job_id=? AND page_no=1 ORDER BY row_no",
+                                Integer.class,
+                                oppo))
+                .containsExactly(0, 1, 2);
         assertThat(
                         jdbc.queryForObject(
                                 "SELECT content_count FROM goods_sync_job WHERE id=?",
@@ -276,6 +777,7 @@ class GoodsSyncIntegrationTest {
                 .isEqualTo(1);
         step(oppo);
         assertThat(state(oppo)).isEqualTo("SUCCEEDED");
+        assertThat(stageRows(oppo)).isZero();
 
         String oneplus = start(ONEPLUS, UUID.randomUUID().toString());
         when(upstream.queryPage(new JackyunGoodsQuery(ONEPLUS, 50, "0", true)))
@@ -331,6 +833,46 @@ class GoodsSyncIntegrationTest {
     }
 
     @Test
+    void purchaseSearchesImportedGoodsByNameOrGoodsNo() throws Exception {
+        var white =
+                new Goods(
+                        "一加Turbo 6Xs 白里挑一 6+256",
+                        "T6XS6256B",
+                        "6GB+256GB",
+                        "一加Turbo 6Xs",
+                        null,
+                        null,
+                        null,
+                        "2622065662893713408",
+                        "一加手机/一加Turbo系列/一加Turbo 6Xs",
+                        null,
+                        null,
+                        null,
+                        null);
+        importForCleaning(ONEPLUS, List.of(white));
+        importForCleaning(
+                List.of(goods(white.goodsName(), "T6XS6256B-OTHER", null, null, null, null, null)));
+        jdbc.update("INSERT INTO brand (name) VALUES (?)", ONEPLUS);
+        var buyer =
+                assignedBatchBuyer(
+                        jdbc.queryForObject(
+                                "SELECT id FROM brand WHERE name=?", Long.class, ONEPLUS));
+
+        for (String keyword : List.of(white.goodsName(), "白里挑一", "T6XS6256B", "xs6256")) {
+            mvc.perform(get(SOURCES).session(buyer).param("keyword", keyword))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.total").value(1))
+                    .andExpect(jsonPath("$.items[*].goodsNo", contains("T6XS6256B")));
+        }
+        for (String keyword : List.of(white.skuId(), "一加Turbo系列", "6GB+256GB", "%", "_")) {
+            mvc.perform(get(SOURCES).session(buyer).param("keyword", keyword))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.total").value(0))
+                    .andExpect(jsonPath("$.items").isEmpty());
+        }
+    }
+
+    @Test
     void modifiedDayResumesWithinItsPhaseAndKeepsTheExistingMappingForReview() throws Exception {
         long previousTime = 1748428974000L;
         long modifiedTime = 1748428975000L;
@@ -343,7 +885,7 @@ class GoodsSyncIntegrationTest {
                         "12+512",
                         "Reno17",
                         "Reno系列",
-                        "Reon17 12+512",
+                        "Reno17 12+512",
                         null,
                         skuId,
                         path,
@@ -355,6 +897,7 @@ class GoodsSyncIntegrationTest {
         startClean(OPPO, null, false, 1);
         cleaning.processNextBatch();
         long source = sourceId("RENO-W");
+        var originalSource = sourceState(source);
         Long mappedColor =
                 jdbc.queryForObject(
                         "SELECT goods_id FROM source_goods_item WHERE id=?", Long.class, source);
@@ -381,7 +924,7 @@ class GoodsSyncIntegrationTest {
                         "12+512",
                         "Reno17",
                         "Reno系列",
-                        "Reon17 12+512",
+                        "Reno17 12+512",
                         null,
                         skuId,
                         path,
@@ -406,6 +949,8 @@ class GoodsSyncIntegrationTest {
         assertThat(state(batch)).isEqualTo("RUNNING");
         step(batch);
         assertThat(state(batch)).isEqualTo("PAUSED");
+        assertThat(stageRows(batch)).isOne();
+        assertThat(sourceState(source)).isEqualTo(originalSource);
         assertThat(
                         jdbc.queryForObject(
                                 "SELECT COUNT(*) FROM policy_review_delivery WHERE notice_key LIKE ?",
@@ -418,14 +963,21 @@ class GoodsSyncIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.syncPhase").value("SKU_MODIFIED"));
         step(batch);
-        step(batch);
-        assertThat(state(batch)).isEqualTo("SUCCEEDED");
+        assertThat(sourceState(source)).isEqualTo(originalSource);
+        assertThat(stageRows(batch)).isEqualTo(2);
         mvc.perform(get(JOBS).session(admin))
                 .andExpect(jsonPath("$.jobs[0].readCount").value(2))
                 .andExpect(jsonPath("$.jobs[0].contentCount").value(1));
-        mvc.perform(get(SOURCES).session(admin).param("keyword", skuId))
+        step(batch);
+        assertThat(state(batch)).isEqualTo("SUCCEEDED");
+        assertThat(stageRows(batch)).isZero();
+        mvc.perform(get(JOBS).session(admin))
+                .andExpect(jsonPath("$.jobs[0].readCount").value(2))
+                .andExpect(jsonPath("$.jobs[0].contentCount").value(1));
+        mvc.perform(get(SOURCES).session(admin).param("keyword", changed.goodsNo()))
                 .andExpect(jsonPath("$.total").value(1))
                 .andExpect(jsonPath("$.items[0].id").value(Long.toString(source)))
+                .andExpect(jsonPath("$.items[0].skuId").value(skuId))
                 .andExpect(jsonPath("$.items[0].cateFullName").value(path))
                 .andExpect(jsonPath("$.items[0].gmtModified").value(modifiedTime))
                 .andExpect(jsonPath("$.items[0].isBlockup").value(false));
@@ -448,7 +1000,7 @@ class GoodsSyncIntegrationTest {
                 .isOne();
 
         importForCleaning(List.of(previous));
-        mvc.perform(get(SOURCES).session(admin).param("keyword", skuId))
+        mvc.perform(get(SOURCES).session(admin).param("keyword", changed.goodsNo()))
                 .andExpect(jsonPath("$.items[0].id").value(Long.toString(source)))
                 .andExpect(jsonPath("$.items[0].goodsNo").value("RENO-B"))
                 .andExpect(jsonPath("$.items[0].gmtModified").value(modifiedTime));
@@ -481,8 +1033,13 @@ class GoodsSyncIntegrationTest {
                 .thenReturn(new JackyunGoodsPage(OPPO, List.of(ORIGINAL), CURSOR));
         when(upstream.queryPage(next)).thenReturn(new JackyunGoodsPage(OPPO, List.of(), CURSOR));
         step(dated);
+        mvc.perform(get(SOURCES).session(admin).param("createdDate", date.toString()))
+                .andExpect(jsonPath("$.total").value(0));
+        mvc.perform(get(SOURCES).session(admin).param("keyword", ORIGINAL.goodsNo()))
+                .andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].createdDate").doesNotExist());
         step(dated);
-        mvc.perform(get(SOURCES).session(admin).param("keyword", ORIGINAL.skuId()))
+        mvc.perform(get(SOURCES).session(admin).param("keyword", ORIGINAL.goodsNo()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.items[0].createdDate").value("2026-09-16"));
 
@@ -584,8 +1141,8 @@ class GoodsSyncIntegrationTest {
     void directlyExcludesMatchingSourceTextBeforeOtherCleaningRules() throws Exception {
         var mixed =
                 new Goods(
-                        "工厂代发（简易演示样机）",
-                        "多字段-全套演示样机",
+                        "工厂代发（简易演示样机）FIS",
+                        "多字段-全套演示样机-FIS",
                         "简易演示样机",
                         "工厂代发",
                         "全套演示样机",
@@ -665,11 +1222,11 @@ class GoodsSyncIntegrationTest {
                 .containsExactlyInAnyOrderEntriesOf(
                         java.util.Map.of(
                                 "goodsName",
-                                "工厂代发、简易演示样机",
+                                "工厂代发、简易演示样机、FIS",
                                 "skuName",
                                 "简易演示样机",
                                 "goodsNo",
-                                "全套演示样机",
+                                "全套演示样机、FIS",
                                 "cateName",
                                 "工厂代发",
                                 "cateFullName",
@@ -683,14 +1240,19 @@ class GoodsSyncIntegrationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM goods", Integer.class)).isOne();
     }
 
-    @Test
-    void automaticallyExcludesChangedMappedSkuAndRechecksCorrectedSource() throws Exception {
+    @ParameterizedTest
+    @CsvSource({
+        "Find X8 星耀黑 16+512, Find X8, 工厂代发",
+        "Find X8 星耀黑 16+512 FIS, Find X8,",
+        "Find X8 星耀黑 16+512, 组合装,"
+    })
+    void automaticallyExcludesChangedMappedSkuAndRechecksCorrectedSource(
+            String goodsName, String category, String field5) throws Exception {
         var good = importedGoodForEditing();
         String id = good.path("id").asText();
         referenceGoods("AUTO-EXCLUDED-SKU", id);
         String number = good.path("productNo").asText();
-        var changed =
-                goods("Find X8 星耀黑 16+512", number, "16+512", "Find X8", "Find系列", null, "工厂代发");
+        var changed = goods(goodsName, number, "16+512", category, "Find系列", null, field5);
         importForCleaning(List.of(changed));
         startClean(OPPO, null, false, 1);
         cleaning.processNextBatch();
@@ -717,7 +1279,7 @@ class GoodsSyncIntegrationTest {
                                 "16+512",
                                 "Find X8",
                                 "Find系列",
-                                null,
+                                "Find X8 16+512",
                                 null)));
         startClean(OPPO, null, false, 1);
         cleaning.processNextBatch();
@@ -763,32 +1325,29 @@ class GoodsSyncIntegrationTest {
     }
 
     @Test
-    void usesCategoryPathAsEvidenceAndKeepsColorForIneligibleSku() throws Exception {
+    void ignoresCategoryPathForIdentityAndKeepsColorForIneligibleSku() throws Exception {
         importForCleaning(
                 List.of(
-                        withPath(
-                                "PATH-CONFLICT",
-                                "Reno系列",
-                                "OPPO手机/Reno系列/Reno17 Pro",
-                                false,
-                                false),
+                        withPath("PATH-CONFLICT", "旗舰手机", "OPPO手机/Reno系列/Reno17 Pro", false, false),
                         withPath("PATH-SERIES", null, "OPPO手机/Reno系列/Reno17", false, false),
                         withPath("BLOCKED", "Reno系列", "OPPO手机/Reno系列/Reno17", true, false),
                         withPath("PACKAGE", "Reno系列", "组合装", false, true)));
         startClean(OPPO, null, false, 4);
         cleaning.processNextBatch();
         mvc.perform(get(SOURCES + "/" + sourceId("PATH-CONFLICT")).session(admin))
-                .andExpect(jsonPath("$.result.issueCode").value("CATEGORY_PATH_CONFLICT"))
+                .andExpect(jsonPath("$.result.status").value("AUTO_PASSED"))
+                .andExpect(jsonPath("$.result.seriesName").value("旗舰手机"))
+                .andExpect(jsonPath("$.result.modelName").value("Reno17"))
                 .andExpect(jsonPath("$.result.colorName").value("冰月白"));
         mvc.perform(get(SOURCES + "/" + sourceId("PATH-SERIES")).session(admin))
-                .andExpect(jsonPath("$.result.issueCode").value("SERIES_FROM_PATH"))
-                .andExpect(jsonPath("$.result.seriesName").value("Reno系列"));
+                .andExpect(jsonPath("$.result.suggestedAction").value("CORRECT_SOURCE"))
+                .andExpect(jsonPath("$.result.seriesName").doesNotExist());
         for (String excluded : List.of("BLOCKED", "PACKAGE")) {
             mvc.perform(get(SOURCES + "/" + sourceId(excluded)).session(admin))
                     .andExpect(jsonPath("$.result.suggestedAction").value("EXCLUDE"))
                     .andExpect(jsonPath("$.result.colorName").value("冰月白"));
         }
-        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM goods", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM goods", Integer.class)).isOne();
     }
 
     private static Goods withPath(
@@ -799,7 +1358,7 @@ class GoodsSyncIntegrationTest {
                 "12+512",
                 "Reno17",
                 series,
-                null,
+                "Reno17 12+512",
                 null,
                 testSku(goodsNo),
                 path,
@@ -822,6 +1381,8 @@ class GoodsSyncIntegrationTest {
         step(id);
         assertThat(state(id)).isEqualTo("PAUSED");
         assertThat(cursor(id)).isEqualTo(CURSOR);
+        assertThat(stageRows(id)).isOne();
+        mvc.perform(get(SOURCES).session(admin)).andExpect(jsonPath("$.total").value(0));
         assertThat(
                         jdbc.queryForObject(
                                 "SELECT next_request_at >= TIMESTAMPADD(SECOND, 590, CURRENT_TIMESTAMP) FROM goods_sync_job WHERE id=?",
@@ -839,12 +1400,16 @@ class GoodsSyncIntegrationTest {
         step(id);
         verify(upstream, times(2)).queryPage(continuation);
         assertThat(state(id)).isEqualTo("SUCCEEDED");
+        assertThat(stageRows(id)).isZero();
+        mvc.perform(get(SOURCES).session(admin))
+                .andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].skuId").value(ORIGINAL.skuId()));
     }
 
     @Test
-    void failedInsertRollsBackTheEntirePageAndDoesNotAdvanceTheCursor() throws Exception {
+    void failedStagingInsertRollsBackTheEntirePageAndDoesNotAdvanceTheCursor() throws Exception {
         jdbc.execute(
-                "ALTER TABLE source_goods_item ADD CONSTRAINT ck_test_reject CHECK (goods_no <> 'BREAK_WRITE')");
+                "ALTER TABLE goods_sync_stage_item ADD CONSTRAINT ck_test_reject CHECK (row_no <> 1)");
         try {
             String id = start(OPPO, UUID.randomUUID().toString());
             var rejected = goods("拒绝写入", "BREAK_WRITE", null, null, null, null, null);
@@ -853,6 +1418,7 @@ class GoodsSyncIntegrationTest {
             step(id);
             assertThat(state(id)).isEqualTo("PAUSED");
             assertThat(cursor(id)).isEqualTo("0");
+            assertThat(stageRows(id)).isZero();
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM source_goods_item", Integer.class))
                     .isZero();
             mvc.perform(control(id, "cancel", version(id))).andExpect(status().isOk());
@@ -860,8 +1426,423 @@ class GoodsSyncIntegrationTest {
                     .andExpect(status().isConflict())
                     .andExpect(jsonPath("$.code").value("CATALOG_COOLDOWN"));
         } finally {
-            jdbc.execute("ALTER TABLE source_goods_item DROP CONSTRAINT ck_test_reject");
+            jdbc.execute("ALTER TABLE goods_sync_stage_item DROP CONSTRAINT ck_test_reject");
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void finalPublishFailurePreservesEarlierMappingsAndCanBeCancelledOrRetried(boolean cancel)
+            throws Exception {
+        var published = importedGoodForEditing();
+        long source = sourceId("X8-EDIT");
+        var before = sourceState(source);
+        var changed =
+                goods(
+                        "Find X8 月夜黑 16+512",
+                        "X8-EDIT",
+                        "16+512",
+                        "Find X8",
+                        "Find系列",
+                        "Find X8 16+512",
+                        null);
+        var rejected = goods("第二页商品", "REJECT-PUBLISH", "8+128", "分类", null, null, null);
+        var day = LocalDate.of(2026, 11, 11);
+        var request =
+                new GoodsSyncRequest(
+                        OPPO, UUID.randomUUID().toString(), GoodsSyncRequest.Mode.CREATED, day);
+        var started =
+                mvc.perform(mutation(JOBS).content(json.writeValueAsBytes(request)))
+                        .andExpect(status().isAccepted())
+                        .andReturn();
+        String id =
+                json.readTree(started.getResponse().getContentAsByteArray()).path("id").asText();
+        String last = "2216051345374512130";
+        when(upstream.queryPage(any()))
+                .thenReturn(new JackyunGoodsPage(OPPO, List.of(changed, ORIGINAL), CURSOR))
+                .thenReturn(new JackyunGoodsPage(OPPO, List.of(rejected), last))
+                .thenReturn(new JackyunGoodsPage(OPPO, List.of(), last));
+        step(id);
+        step(id);
+        assertThat(stageRows(id)).isEqualTo(3);
+        assertThat(sourceState(source)).isEqualTo(before);
+        jdbc.execute(
+                "ALTER TABLE source_goods_item ADD CONSTRAINT ck_test_publish CHECK (goods_no <> 'REJECT-PUBLISH')");
+        try {
+            step(id);
+            assertThat(state(id)).isEqualTo("PAUSED");
+            assertThat(cursor(id)).isEqualTo(last);
+            assertThat(stageRows(id)).isEqualTo(3);
+            assertThat(sourceState(source)).isEqualTo(before);
+            mvc.perform(get(SOURCES).session(admin)).andExpect(jsonPath("$.total").value(1));
+            mvc.perform(get(SOURCES).param("createdDate", day.toString()).session(admin))
+                    .andExpect(jsonPath("$.total").value(0));
+            assertThat(
+                            jdbc.queryForObject(
+                                    "SELECT COUNT(*) FROM catalog_operation_log WHERE entity_type='SOURCE_GOODS_ITEM'",
+                                    Integer.class))
+                    .isZero();
+        } finally {
+            jdbc.execute("ALTER TABLE source_goods_item DROP CONSTRAINT ck_test_publish");
+        }
+        if (cancel) {
+            int paused = version(id);
+            for (int attempt = 0; attempt < 2; attempt++) {
+                mvc.perform(control(id, "cancel", paused))
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$.readCount").value(3))
+                        .andExpect(jsonPath("$.contentCount").value(0));
+            }
+            assertThat(sourceState(source)).isEqualTo(before);
+            mvc.perform(get(SOURCES).session(admin)).andExpect(jsonPath("$.total").value(1));
+            mvc.perform(get(SOURCES).param("createdDate", day.toString()).session(admin))
+                    .andExpect(jsonPath("$.total").value(0));
+        } else {
+            jdbc.update(
+                    "UPDATE goods_sync_job SET next_request_at=CURRENT_TIMESTAMP WHERE id=?", id);
+            mvc.perform(control(id, "resume", version(id))).andExpect(status().isOk());
+            step(id);
+            assertThat(state(id)).isEqualTo("SUCCEEDED");
+            mvc.perform(get(SOURCES).param("createdDate", day.toString()).session(admin))
+                    .andExpect(jsonPath("$.total").value(3));
+            mvc.perform(get(SOURCES + "/" + source).session(admin))
+                    .andExpect(jsonPath("$.result.status").value("PENDING"))
+                    .andExpect(jsonPath("$.original.goodsName").value(changed.goodsName()))
+                    .andExpect(jsonPath("$.goodsId").value(published.path("id").asText()));
+            mvc.perform(get(JOBS).session(admin))
+                    .andExpect(jsonPath("$.jobs[0].readCount").value(3))
+                    .andExpect(jsonPath("$.jobs[0].contentCount").value(3));
+            assertThat(
+                            jdbc.queryForObject(
+                                    "SELECT COUNT(*) FROM catalog_operation_log WHERE action_type='UPDATE' AND entity_id=?",
+                                    Integer.class,
+                                    source))
+                    .isOne();
+            step(id);
+            verify(upstream, times(2))
+                    .queryPage(new JackyunGoodsQuery(OPPO, 50, last, true, Phase.CREATED, day));
+        }
+        assertThat(stageRows(id)).isZero();
+    }
+
+    @Test
+    void rollsBackAndReplaysAcrossPublishChunksBeforeExposingDatedCleaningScope() throws Exception {
+        var day = LocalDate.of(2026, 11, 15);
+        var request =
+                new GoodsSyncRequest(
+                        OPPO, UUID.randomUUID().toString(), GoodsSyncRequest.Mode.CREATED, day);
+        var started =
+                mvc.perform(mutation(JOBS).content(json.writeValueAsBytes(request)))
+                        .andExpect(status().isAccepted())
+                        .andReturn();
+        String id =
+                json.readTree(started.getResponse().getContentAsByteArray()).path("id").asText();
+        var expectedCodes = new ArrayList<String>();
+        String cursor = "0";
+        // 每页 43 条，让第 250 条回放断点位于一页之中。紧邻断点的两条原文属于同一 SKU。
+        for (int first = 0; first < 300; first += 43) {
+            var page = new ArrayList<Goods>();
+            int end = Math.min(first + 43, 300);
+            for (int index = first; index < end; index++) {
+                String code = "PAGED-" + (index == 250 ? 249 : index);
+                page.add(goods("原文" + index, code, "8+128", "分类", null, null, null));
+                if (index != 250) expectedCodes.add(code);
+            }
+            String nextCursor = Integer.toString(end);
+            when(upstream.queryPage(
+                            new JackyunGoodsQuery(OPPO, 50, cursor, true, Phase.CREATED, day)))
+                    .thenReturn(new JackyunGoodsPage(OPPO, page, nextCursor));
+            step(id);
+            cursor = nextCursor;
+        }
+        when(upstream.queryPage(new JackyunGoodsQuery(OPPO, 50, cursor, true, Phase.CREATED, day)))
+                .thenReturn(new JackyunGoodsPage(OPPO, List.of(), cursor));
+        assertThat(stageRows(id)).isEqualTo(300);
+        mvc.perform(get(JOBS).session(admin))
+                .andExpect(jsonPath("$.jobs[0].readCount").value(300))
+                .andExpect(jsonPath("$.jobs[0].contentCount").value(299));
+        mvc.perform(get(SOURCES).session(admin)).andExpect(jsonPath("$.total").value(0));
+        mvc.perform(
+                        get(CLEANING + "/preview")
+                                .session(admin)
+                                .param("brandName", OPPO)
+                                .param("createdDate", day.toString()))
+                .andExpect(jsonPath("$.eligible").value(0));
+        jdbc.execute(
+                "ALTER TABLE source_goods_item ADD CONSTRAINT ck_test_last_chunk CHECK (goods_no <> 'PAGED-299')");
+        try {
+            step(id);
+            assertThat(state(id)).isEqualTo("PAUSED");
+            assertThat(stageRows(id)).isEqualTo(300);
+            mvc.perform(get(SOURCES).session(admin)).andExpect(jsonPath("$.total").value(0));
+            assertThat(
+                            jdbc.queryForObject(
+                                    "SELECT COUNT(*) FROM catalog_operation_log WHERE entity_type='SOURCE_GOODS_ITEM'",
+                                    Integer.class))
+                    .isZero();
+            mvc.perform(
+                            get(CLEANING + "/results")
+                                    .session(admin)
+                                    .param("createdDate", day.toString()))
+                    .andExpect(jsonPath("$.total").value(0));
+        } finally {
+            jdbc.execute("ALTER TABLE source_goods_item DROP CONSTRAINT ck_test_last_chunk");
+        }
+        jdbc.update("UPDATE goods_sync_job SET next_request_at=CURRENT_TIMESTAMP WHERE id=?", id);
+        mvc.perform(control(id, "resume", version(id))).andExpect(status().isOk());
+        step(id);
+        assertThat(state(id)).isEqualTo("SUCCEEDED");
+        assertThat(stageRows(id)).isZero();
+        assertThat(
+                        jdbc.queryForList(
+                                "SELECT goods_no FROM source_goods_item WHERE last_seen_job_id=?",
+                                String.class,
+                                id))
+                .containsExactlyInAnyOrderElementsOf(expectedCodes);
+        mvc.perform(
+                        get(SOURCES)
+                                .session(admin)
+                                .param("keyword", "PAGED-249")
+                                .param("createdDate", day.toString()))
+                .andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].goodsName").value("原文250"));
+        mvc.perform(
+                        get(CLEANING + "/preview")
+                                .session(admin)
+                                .param("brandName", OPPO)
+                                .param("createdDate", day.toString()))
+                .andExpect(jsonPath("$.total").value(299))
+                .andExpect(jsonPath("$.eligible").value(299));
+        assertThat(
+                        jdbc.queryForObject(
+                                "SELECT COUNT(*) FROM catalog_operation_log WHERE batch_key=?",
+                                Integer.class,
+                                "CREATED-DATE-" + day))
+                .isEqualTo(299);
+    }
+
+    @Test
+    void cancelImportBeforeClaimIsIdempotentAndReleasesTheSlot() throws Exception {
+        String id = start(OPPO, UUID.randomUUID().toString());
+        int queued = version(id);
+        var buyer = session("test-tenant", "cancel-oneplus-buyer", "PURCHASE");
+        jdbc.update("INSERT INTO brand (name) VALUES (?)", ONEPLUS);
+        jdbc.update(
+                """
+                INSERT INTO policy_review_brand_owner(tenant_key,brand_id,purchase_user_id,product_mode)
+                SELECT u.tenant_key,b.id,u.id,'BY_SERIES' FROM user_info u CROSS JOIN brand b
+                WHERE u.tenant_key='test-tenant' AND u.open_id='cancel-oneplus-buyer' AND b.name=?
+                """,
+                ONEPLUS);
+        mvc.perform(control(id, "cancel", queued).session(buyer)).andExpect(status().isNotFound());
+        mvc.perform(
+                        control(id, "cancel", queued)
+                                .session(session("test-tenant", "cancel-operator", "OPERATIONS")))
+                .andExpect(status().isForbidden());
+        mvc.perform(
+                        control(id, "cancel", queued)
+                                .session(session("other-tenant", "cancel-foreign", "ADMIN")))
+                .andExpect(status().isForbidden());
+        mvc.perform(control(id, "cancel", queued + 1)).andExpect(status().isConflict());
+        for (int i = 0; i < 2; i++) {
+            mvc.perform(control(id, "cancel", queued))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("CANCELLED"))
+                    .andExpect(jsonPath("$.recordVersion").value(queued + 1));
+        }
+        step(id);
+        verify(upstream, times(0)).queryPage(any());
+        mvc.perform(control(id, "cancel", queued).session(buyer)).andExpect(status().isNotFound());
+        assertThat(
+                        jdbc.queryForObject(
+                                "SELECT COUNT(*) FROM catalog_operation_log WHERE entity_type='SYNC_JOB' AND entity_id=? AND action_type='CANCEL'",
+                                Integer.class,
+                                id))
+                .isOne();
+        mvc.perform(control(id, "resume", version(id))).andExpect(status().isConflict());
+        mvc.perform(startRequest(ONEPLUS, UUID.randomUUID().toString()))
+                .andExpect(status().isAccepted());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void cancellingStagedImportDiscardsEverythingIncludingLateSuccessOrFailure(boolean lateFailure)
+            throws Exception {
+        String id = start(OPPO, UUID.randomUUID().toString());
+        int seenVersion = version(id);
+        when(upstream.queryPage(new JackyunGoodsQuery(OPPO, 50, "0", true)))
+                .thenReturn(new JackyunGoodsPage(OPPO, List.of(ORIGINAL), CURSOR));
+        step(id);
+        assertThat(state(id)).isEqualTo("RUNNING");
+        var requested = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(upstream.queryPage(new JackyunGoodsQuery(OPPO, 50, CURSOR, true)))
+                .thenAnswer(
+                        invocation -> {
+                            requested.countDown();
+                            if (!release.await(10, TimeUnit.SECONDS))
+                                throw new IllegalStateException("测试等待取消超时");
+                            if (lateFailure) throw new JackyunRateLimitException(60);
+                            return new JackyunGoodsPage(OPPO, List.of(), CURSOR);
+                        });
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var page = pool.submit(() -> step(id));
+            assertThat(requested.await(5, TimeUnit.SECONDS)).isTrue();
+            mvc.perform(get(JOBS).session(admin))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.jobs[0].id").value(id))
+                    .andExpect(jsonPath("$.jobs[0].status").value("RUNNING"))
+                    .andExpect(jsonPath("$.jobs[0].contentCount").value(1));
+            mvc.perform(
+                            control(id, "cancel", seenVersion)
+                                    .session(
+                                            session(
+                                                    "other-tenant",
+                                                    "foreign-stage-owner",
+                                                    "ADMIN")))
+                    .andExpect(status().isForbidden());
+            assertThat(stageRows(id)).isOne();
+            mvc.perform(control(id, "cancel", seenVersion))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("CANCELLED"))
+                    .andExpect(jsonPath("$.readCount").value(1))
+                    .andExpect(jsonPath("$.contentCount").value(0))
+                    .andExpect(jsonPath("$.pageCount").value(1));
+            assertThat(stageRows(id)).isZero();
+            mvc.perform(control(id, "cancel", seenVersion))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.contentCount").value(0));
+            release.countDown();
+            page.get(5, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+        assertThat(cursor(id)).isEqualTo(CURSOR);
+        assertThat(
+                        jdbc.queryForObject(
+                                "SELECT COUNT(*) FROM policy_review_delivery WHERE notice_key LIKE ?",
+                                Integer.class,
+                                "IMPORT/" + id + "/%"))
+                .isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM source_goods_item", Integer.class))
+                .isZero();
+        assertThat(stageRows(id)).isZero();
+        assertThat(
+                        jdbc.queryForObject(
+                                "SELECT COUNT(*) FROM goods_sync_job WHERE id=? AND status='CANCELLED' AND page_count=1 AND worker_token IS NULL AND lease_until IS NULL AND finished_at IS NOT NULL",
+                                Integer.class,
+                                id))
+                .isOne();
+        step(id);
+        verify(upstream, times(2)).queryPage(any());
+    }
+
+    @Test
+    void concurrentFinalPublishAndCancellationProduceOneConsistentOutcome() throws Exception {
+        String id = start(OPPO, UUID.randomUUID().toString());
+        var requested = new CountDownLatch(1);
+        var race = new CountDownLatch(1);
+        when(upstream.queryPage(any()))
+                .thenReturn(new JackyunGoodsPage(OPPO, List.of(ORIGINAL), CURSOR))
+                .thenAnswer(
+                        invocation -> {
+                            requested.countDown();
+                            assertThat(race.await(5, TimeUnit.SECONDS)).isTrue();
+                            return new JackyunGoodsPage(OPPO, List.of(), CURSOR);
+                        });
+        step(id);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var finish = pool.submit(() -> step(id));
+            assertThat(requested.await(5, TimeUnit.SECONDS)).isTrue();
+            var cancel = control(id, "cancel", version(id));
+            var response =
+                    pool.submit(
+                            () -> {
+                                race.countDown();
+                                return mvc.perform(cancel).andReturn().getResponse().getStatus();
+                            });
+            int status = response.get(5, TimeUnit.SECONDS);
+            finish.get(5, TimeUnit.SECONDS);
+            assertThat(status).isIn(200, 409);
+            int published = status == 200 ? 0 : 1;
+            assertThat(state(id)).isEqualTo(status == 200 ? "CANCELLED" : "SUCCEEDED");
+            assertThat(stageRows(id)).isZero();
+            mvc.perform(get(SOURCES).session(admin))
+                    .andExpect(jsonPath("$.total").value(published));
+            mvc.perform(get(JOBS).session(admin))
+                    .andExpect(jsonPath("$.jobs[0].contentCount").value(published));
+        } finally {
+            race.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void cancelImportRejectsEarlierControlVersionsAndCompletedJobs() throws Exception {
+        String id = start(OPPO, UUID.randomUUID().toString());
+        int queued = version(id);
+        when(upstream.queryPage(any()))
+                .thenThrow(new JackyunRateLimitException(60))
+                .thenReturn(new JackyunGoodsPage(OPPO, List.of(), "0"));
+        step(id);
+        int paused = version(id);
+        mvc.perform(control(id, "cancel", queued))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("CATALOG_JOB_CHANGED"));
+        jdbc.update("UPDATE goods_sync_job SET next_request_at=CURRENT_TIMESTAMP WHERE id=?", id);
+        mvc.perform(control(id, "resume", paused)).andExpect(status().isOk());
+        mvc.perform(control(id, "cancel", paused)).andExpect(status().isConflict());
+        step(id);
+        assertThat(state(id)).isEqualTo("SUCCEEDED");
+        mvc.perform(control(id, "cancel", version(id)))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("CATALOG_JOB_CHANGED"));
+    }
+
+    @Test
+    void cancelImportRollsBackIfAuditFailsAndCanBeRetried() throws Exception {
+        String id = start(OPPO, UUID.randomUUID().toString());
+        when(upstream.queryPage(any()))
+                .thenReturn(new JackyunGoodsPage(OPPO, List.of(ORIGINAL), CURSOR));
+        step(id);
+        int running = version(id);
+        jdbc.execute(
+                "ALTER TABLE catalog_operation_log ADD CONSTRAINT ck_test_cancel_log CHECK (action_type <> 'CANCEL')");
+        try {
+            mvc.perform(control(id, "cancel", running)).andExpect(status().is5xxServerError());
+            assertThat(state(id)).isEqualTo("RUNNING");
+            assertThat(version(id)).isEqualTo(running);
+            assertThat(stageRows(id)).isOne();
+        } finally {
+            jdbc.execute("ALTER TABLE catalog_operation_log DROP CONSTRAINT ck_test_cancel_log");
+        }
+        mvc.perform(control(id, "cancel", running)).andExpect(status().isOk());
+        assertThat(stageRows(id)).isZero();
+    }
+
+    @Test
+    void stagedPageRejectsAStaleWorkerClaimAndStillAcceptsTheRunningTasksCancelVersion(
+            @Autowired GoodsSyncJobMapper jobs, @Value("${jackyun.source-key}") String sourceKey)
+            throws Exception {
+        String id = start(OPPO, UUID.randomUUID().toString());
+        when(upstream.queryPage(any()))
+                .thenReturn(new JackyunGoodsPage(OPPO, List.of(ORIGINAL), CURSOR))
+                .thenReturn(new JackyunGoodsPage(OPPO, List.of(ORIGINAL), "2216051345374512130"));
+        step(id);
+        jdbc.update("UPDATE goods_sync_job SET next_request_at=CURRENT_TIMESTAMP WHERE id=?", id);
+        var beforeNextPage = jobs.findDue(sourceKey);
+        sync.processNextPage();
+        jdbc.update("UPDATE goods_sync_job SET next_request_at=CURRENT_TIMESTAMP WHERE id=?", id);
+        assertThat(jobs.claim(beforeNextPage, "late-worker")).isZero();
+        mvc.perform(control(id, "cancel", beforeNextPage.getRecordVersion()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CANCELLED"))
+                .andExpect(jsonPath("$.readCount").value(2))
+                .andExpect(jsonPath("$.contentCount").value(0));
+        assertThat(stageRows(id)).isZero();
     }
 
     @Test
@@ -871,18 +1852,25 @@ class GoodsSyncIntegrationTest {
                 .thenAnswer(
                         invocation -> {
                             jdbc.update(
-                                    "UPDATE goods_sync_job SET lease_until=CURRENT_TIMESTAMP, record_version=record_version+1 WHERE id=?",
+                                    "UPDATE goods_sync_job SET lease_until=CURRENT_TIMESTAMP WHERE id=?",
                                     id);
                             return new JackyunGoodsPage(OPPO, List.of(ORIGINAL), CURSOR);
                         })
-                .thenReturn(new JackyunGoodsPage(OPPO, List.of(ORIGINAL), CURSOR));
+                .thenReturn(new JackyunGoodsPage(OPPO, List.of(ORIGINAL), CURSOR))
+                .thenReturn(new JackyunGoodsPage(OPPO, List.of(), CURSOR));
         step(id);
         assertThat(cursor(id)).isEqualTo("0");
+        assertThat(stageRows(id)).isZero();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM source_goods_item", Integer.class))
                 .isZero();
         step(id);
         verify(upstream, times(2)).queryPage(new JackyunGoodsQuery(OPPO, 50, "0", true));
         assertThat(cursor(id)).isEqualTo(CURSOR);
+        assertThat(stageRows(id)).isOne();
+        step(id);
+        assertThat(state(id)).isEqualTo("SUCCEEDED");
+        assertThat(stageRows(id)).isZero();
+        mvc.perform(get(SOURCES).session(admin)).andExpect(jsonPath("$.total").value(1));
     }
 
     @Test
@@ -955,6 +1943,7 @@ class GoodsSyncIntegrationTest {
                 .containsExactly(original.skuId(), alias.skuId());
         var beforeEdit =
                 mvc.perform(get(GOODS + "/" + goodsId).session(admin))
+                        .andExpect(jsonPath("$.status").value(2))
                         .andExpect(jsonPath("$.goodsName").value(original.goodsName()))
                         .andExpect(jsonPath("$.policyName").value(original.goodsField1()))
                         .andReturn();
@@ -971,7 +1960,7 @@ class GoodsSyncIntegrationTest {
                                 .param("brandName", OPPO)
                                 .param("seriesName", "Find")
                                 .param("modelName", "X8")
-                                .param("status", "1")
+                                .param("status", "2")
                                 .param("ascending", "true"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.total").value(2))
@@ -982,7 +1971,7 @@ class GoodsSyncIntegrationTest {
                 .andExpect(jsonPath("$.items[0].rom").value("1024GB"))
                 .andExpect(jsonPath("$.items[0].goodsName").value(original.goodsName()))
                 .andExpect(jsonPath("$.items[0].policyName").value(original.goodsField1()))
-                .andExpect(jsonPath("$.items[0].status").value(1));
+                .andExpect(jsonPath("$.items[0].status").value(2));
         mvc.perform(get(GOODS + "/" + goodsId).session(admin))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.brandName").value(OPPO))
@@ -998,16 +1987,16 @@ class GoodsSyncIntegrationTest {
         mvc.perform(get(GOODS + "/summary").session(teammate))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.total").value(2))
-                .andExpect(jsonPath("$.active").value(2))
+                .andExpect(jsonPath("$.active").value(0))
                 .andExpect(jsonPath("$.series[0].seriesId").isString())
                 .andExpect(jsonPath("$.series[0].seriesName").value("Find系列"))
                 .andExpect(jsonPath("$.series[0].total").value(2))
                 .andExpect(jsonPath("$.models[0].spuId").value(spuId))
                 .andExpect(jsonPath("$.models[0].modelName").value("Find X8"))
-                .andExpect(jsonPath("$.models[0].active").value(2))
+                .andExpect(jsonPath("$.models[0].active").value(0))
                 .andExpect(jsonPath("$.models[0].total").value(2))
                 .andExpect(jsonPath("$.configurations[0].rom").value("1024GB"));
-        mvc.perform(get(GOODS).session(teammate).param("spuId", spuId).param("status", "1"))
+        mvc.perform(get(GOODS).session(teammate).param("spuId", spuId).param("status", "2"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.total").value(2))
                 .andExpect(jsonPath("$.items[0].spuId").value(spuId));
@@ -1090,7 +2079,7 @@ class GoodsSyncIntegrationTest {
                         "16+512",
                         "Find X8",
                         "Find系列",
-                        null,
+                        "Find X8 16+512",
                         null);
         var second =
                 goods(
@@ -1099,7 +2088,7 @@ class GoodsSyncIntegrationTest {
                         "16+512",
                         "Find X8",
                         "Find系列",
-                        null,
+                        "Find X8 16+512",
                         null);
         importForCleaning(List.of(first, second));
         startClean(OPPO, null, false, 2);
@@ -1127,12 +2116,22 @@ class GoodsSyncIntegrationTest {
                         "SELECT goods_id FROM source_goods_item WHERE sku_id=?",
                         Long.class,
                         first.skuId());
+        jdbc.update("UPDATE goods SET status=1 WHERE id=?", firstId);
         referenceGoods("SKU-REFERENCE", Long.toString(firstId));
-        jdbc.update(
-                "UPDATE source_goods_item SET clean_status='REVIEW_REQUIRED', clean_error_code='TEST' WHERE sku_id=?",
-                first.skuId());
+        importForCleaning(
+                List.of(
+                        goods(
+                                "Find X8 星耀黑/白色 16+256",
+                                first.goodsNo(),
+                                "16+256",
+                                "Find X8",
+                                "Find系列",
+                                "Find X8 16+256",
+                                null)));
+        startClean(OPPO, null, false, 1);
+        cleaning.processNextBatch();
         var changed = (ObjectNode) json.readTree(approval);
-        changed.put("recordVersion", 2);
+        changed.put("recordVersion", 4);
         ((ObjectNode) changed.path("target")).put("spec", "16+256");
         // 在新映射已保存、旧 SKU 已释放后注入失败，整笔审核仍须回滚。
         jdbc.execute(
@@ -1168,6 +2167,10 @@ class GoodsSyncIntegrationTest {
                         Long.class,
                         first.skuId());
         assertThat(newId).isNotEqualTo(firstId);
+        mvc.perform(get(GOODS + "/" + firstId).session(admin))
+                .andExpect(jsonPath("$.status").value(1));
+        mvc.perform(get(GOODS + "/" + newId).session(admin))
+                .andExpect(jsonPath("$.status").value(2));
         assertThat(
                         jdbc.queryForObject(
                                 "SELECT sku_id FROM goods WHERE id=?", String.class, firstId))
@@ -1214,6 +2217,119 @@ class GoodsSyncIntegrationTest {
         mvc.perform(get(SOURCES + "/" + sourceId(second.goodsNo())).session(admin))
                 .andExpect(jsonPath("$.result.status").value("EXCLUDED"))
                 .andExpect(jsonPath("$.reviewedBy").isString());
+    }
+
+    @Test
+    void rejectsApprovalsUntilMissingAndConflictingSourceFieldsAreCorrected() throws Exception {
+        String name = "Find X8 星耀黑 16+512";
+        String policy = "Find X8 16+512";
+        var invalid =
+                List.of(
+                        goods(name, "NO-POLICY", "16+512", "Find X8", "Find系列", null, null),
+                        goods(name, "NO-SERIES", "16+512", "Find X8", null, policy, null),
+                        goods(name, "NO-CATEGORY", "16+512", null, "Find系列", policy, null),
+                        goods(name, "NO-SKU-NAME", null, "Find X8", "Find系列", policy, null),
+                        goods(name, "WRONG-CATEGORY", "16+512", "Find X9", "Find系列", policy, null),
+                        goods(name, "WRONG-SKU-NAME", "16+256", "Find X8", "Find系列", policy, null));
+        importForCleaning(invalid);
+        startClean(OPPO, null, false, invalid.size());
+        cleaning.processNextBatch();
+        for (var item : invalid) {
+            String path = SOURCES + "/" + sourceId(item.goodsNo());
+            mvc.perform(get(path).session(admin))
+                    .andExpect(jsonPath("$.result.status").value("REVIEW_REQUIRED"))
+                    .andExpect(jsonPath("$.result.suggestedAction").value("CORRECT_SOURCE"));
+            mvc.perform(
+                            mutation(path + "/review")
+                                    .content(sourceApproval("Find系列", "Find X8", "16+512")))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("CATALOG_CLEAN_INVALID_REQUEST"));
+            mvc.perform(get(path).session(admin))
+                    .andExpect(jsonPath("$.mappingStatus").value("UNMAPPED"))
+                    .andExpect(jsonPath("$.result.recordVersion").value(1));
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM goods", Integer.class)).isZero();
+        importForCleaning(
+                List.of(
+                        goods(
+                                name,
+                                "WRONG-SKU-NAME",
+                                "16+512",
+                                "Find X8",
+                                "Find系列",
+                                policy,
+                                null)));
+        startClean(OPPO, null, false, 1);
+        cleaning.processNextBatch();
+        mvc.perform(get(SOURCES + "/" + sourceId("WRONG-SKU-NAME")).session(admin))
+                .andExpect(jsonPath("$.result.status").value("AUTO_PASSED"))
+                .andExpect(jsonPath("$.mappingStatus").value("MAPPED"));
+        mvc.perform(get(GOODS).session(admin))
+                .andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].seriesName").value("Find系列"))
+                .andExpect(jsonPath("$.items[0].modelName").value("Find X8"))
+                .andExpect(jsonPath("$.items[0].ram").value("16GB"))
+                .andExpect(jsonPath("$.items[0].rom").value("512GB"));
+    }
+
+    @Test
+    void reviewsOldCandidateAgainstOriginalFieldsAndOnlyAcceptsTheirIdentity() throws Exception {
+        var item =
+                goods(
+                        "Find X8 星耀黑/白色 16+512",
+                        "LEGACY",
+                        "16+512",
+                        "Find X8",
+                        "Ｆｉｎｄ旗舰",
+                        "Find X8 16+512",
+                        null);
+        importForCleaning(List.of(item));
+        startClean(OPPO, null, false, 1);
+        cleaning.processNextBatch();
+        long source = sourceId(item.goodsNo());
+        String path = SOURCES + "/" + source;
+        jdbc.update(
+                "UPDATE source_goods_item SET clean_candidate=? WHERE id=?",
+                """
+                {"seriesName":"旧系列","modelName":"Find X9","spec":"8GB+256GB","colorName":"白色",
+                 "suggestedAction":"REVIEW","code":"COLOR_UNCERTAIN"}
+                """,
+                source);
+        mvc.perform(get(path).session(admin))
+                .andExpect(jsonPath("$.candidate.seriesName").value("Ｆｉｎｄ旗舰"))
+                .andExpect(jsonPath("$.candidate.modelName").value("Find X8"))
+                .andExpect(jsonPath("$.candidate.spec").value("16GB+512GB"))
+                .andExpect(jsonPath("$.candidate.edition").doesNotExist());
+        for (String altered :
+                List.of(
+                        sourceApproval("旧系列", "Find X8", "16+512"),
+                        sourceApproval("Ｆｉｎｄ旗舰", "Find X9", "16+512"),
+                        sourceApproval("Ｆｉｎｄ旗舰", "Find X8", "8+256"))) {
+            mvc.perform(mutation(path + "/review").content(altered))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("CATALOG_CLEAN_INVALID_REQUEST"));
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM goods", Integer.class)).isZero();
+        mvc.perform(
+                        mutation(path + "/review")
+                                .content(sourceApproval("Ｆｉｎｄ旗舰", "Find X8", "16+512")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.result.status").value("MANUAL_PASSED"));
+        mvc.perform(get(GOODS).session(admin))
+                .andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].seriesName").value("Ｆｉｎｄ旗舰"))
+                .andExpect(jsonPath("$.items[0].edition").doesNotExist())
+                .andExpect(jsonPath("$.items[0].colorName").value("星耀黑"));
+    }
+
+    private String sourceApproval(String series, String model, String spec) throws Exception {
+        var request = json.createObjectNode().put("recordVersion", 1).put("decision", "APPROVE");
+        request.putObject("target")
+                .put("seriesName", series)
+                .put("modelName", model)
+                .put("spec", spec)
+                .put("colorName", "星耀黑");
+        return json.writeValueAsString(request);
     }
 
     @Test
@@ -1276,12 +2392,14 @@ class GoodsSyncIntegrationTest {
                         .andExpect(jsonPath("$.policyName").value(newPolicyName))
                         .andReturn();
         var edit = editBody(json.readTree(detail.getResponse().getContentAsByteArray()));
-        ((ObjectNode) edit.path("product")).put("status", 2);
+        ((ObjectNode) edit.path("product")).put("status", 1);
         mvc.perform(putGoods(path, edit))
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value(1))
                 .andExpect(jsonPath("$.goodsName").value(newName));
-        for (Integer state : new Integer[] {null, 3}) {
-            String field1 = state == null ? "" : null;
+        String field1 = original.goodsField1();
+        for (Integer state : new Integer[] {null, 1, 2, 4, 3}) {
+            field1 = " " + field1;
             jdbc.update("UPDATE goods SET status=? WHERE id=?", state, id);
             jdbc.update(
                     "UPDATE source_goods_item SET goods_field1=?, clean_status='PENDING' WHERE sku_id=?",
@@ -1292,13 +2410,34 @@ class GoodsSyncIntegrationTest {
             mvc.perform(get(GOODS + "/" + id).session(admin))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.skuId").value(original.skuId()))
-                    .andExpect(jsonPath("$.status").value(state == null ? 1 : state));
+                    .andExpect(jsonPath("$.status").value(state == null ? 2 : state));
             assertThat(
                             jdbc.queryForObject(
                                     "SELECT policy_name FROM goods WHERE id=?", String.class, id))
                     .isEqualTo(field1);
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM goods", Integer.class)).isOne();
         }
+        referenceGoods("MISSING-SOURCE-FIELDS", Long.toString(id));
+        importForCleaning(
+                List.of(
+                        goods(
+                                newName,
+                                original.goodsNo(),
+                                "16+512",
+                                "Find X8",
+                                "Find系列",
+                                null,
+                                null)));
+        startClean(OPPO, null, false, 1);
+        cleaning.processNextBatch();
+        mvc.perform(get(SOURCES + "/" + sourceId(original.goodsNo())).session(admin))
+                .andExpect(jsonPath("$.result.suggestedAction").value("CORRECT_SOURCE"))
+                .andExpect(jsonPath("$.goodsId").value(Long.toString(id)));
+        mvc.perform(get(path).session(admin))
+                .andExpect(jsonPath("$.policyName").value(field1))
+                .andExpect(jsonPath("$.status").value(3));
+        assertThat(jdbc.queryForObject("SELECT goods_id FROM policy_goods_detail", Long.class))
+                .isEqualTo(id);
     }
 
     @Test
@@ -1440,7 +2579,7 @@ class GoodsSyncIntegrationTest {
 
     @Test
     void purchaseCatalogFollowsCurrentBrandAcrossReadsAndDeniesManagement() throws Exception {
-        var oppo = importedGoodForEditing();
+        var oppo = putOnSale(importedGoodForEditing());
         jdbc.update("INSERT INTO brand(name) VALUES (?)", ONEPLUS);
         var oneplusBrand =
                 jdbc.queryForObject("SELECT id FROM brand WHERE name=?", Long.class, ONEPLUS);
@@ -1475,8 +2614,8 @@ class GoodsSyncIntegrationTest {
                 .andExpect(jsonPath("$.total").value(0));
 
         var body = (ObjectNode) editBody(oppo).path("product");
-        body.put("brandId", oneplusBrand.longValue())
-                .put("seriesId", series.longValue())
+        body.put("brandId", oneplusBrand.toString())
+                .put("seriesId", series.toString())
                 .put("name", "一加 Ace")
                 .put("modelName", "Ace")
                 .put("ram", "8GB")
@@ -1557,6 +2696,13 @@ class GoodsSyncIntegrationTest {
         mvc.perform(mutation(dictionary + "/brand").content("{\"name\":\"OPPO手机\"}"))
                 .andExpect(status().isNoContent());
         String brand = jdbc.queryForObject("SELECT id FROM brand", String.class);
+        var numericParent =
+                json.createObjectNode()
+                        .put("name", "Find系列")
+                        .put("parentId", Long.parseLong(brand));
+        mvc.perform(mutation(dictionary + "/series").content(numericParent.toString()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
         mvc.perform(
                         mutation(dictionary + "/series")
                                 .content(
@@ -1578,13 +2724,19 @@ class GoodsSyncIntegrationTest {
                         .put("ram", "16GB")
                         .put("rom", "1T")
                         .put("status", 2);
+        for (String field : List.of("brandId", "seriesId", "colorId")) {
+            var numericId = body.deepCopy().put(field, body.path(field).asLong());
+            mvc.perform(mutation(GOODS).content(numericId.toString()))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        }
         var response =
                 mvc.perform(mutation(GOODS).content(body.toString()))
                         .andExpect(status().isCreated())
                         .andExpect(jsonPath("$.goodsName").value("Find X9 16GB+1T 钛色"))
                         .andExpect(jsonPath("$.ram").value("16GB"))
                         .andExpect(jsonPath("$.rom").value("1024GB"))
-                        .andExpect(jsonPath("$.edition").value(""))
+                        .andExpect(jsonPath("$.edition").doesNotExist())
                         .andExpect(jsonPath("$.status").value(2))
                         .andExpect(jsonPath("$.skuId").isEmpty())
                         .andExpect(jsonPath("$.sourceSkuId").isEmpty())
@@ -1604,8 +2756,10 @@ class GoodsSyncIntegrationTest {
                 .andExpect(jsonPath("$.code").value("CATALOG_GOODS_INVALID"));
         body.put("ram", "16").put("rom", "97657TB");
         mvc.perform(mutation(GOODS).content(body.toString())).andExpect(status().isBadRequest());
-        body.put("rom", "1TB").put("seriesId", Long.parseLong(series) + 1);
-        mvc.perform(mutation(GOODS).content(body.toString())).andExpect(status().isBadRequest());
+        body.put("rom", "1TB").put("seriesId", Long.toString(Long.parseLong(series) + 1));
+        mvc.perform(mutation(GOODS).content(body.toString()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("CATALOG_GOODS_INVALID"));
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM goods", Integer.class)).isOne();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM spu", Integer.class)).isOne();
         mvc.perform(
@@ -1622,14 +2776,45 @@ class GoodsSyncIntegrationTest {
     }
 
     @Test
+    void searchesCatalogByCopiedChineseNameAlongsideNumericSkuIds() throws Exception {
+        importedGoodForEditing();
+        var white =
+                goods(
+                        "一加Turbo 6Xs 白里挑一 6+256",
+                        "T6XS6256B",
+                        "6+256",
+                        "一加Turbo 6Xs",
+                        "一加Turbo系列",
+                        "一加Turbo 6Xs 6+256",
+                        null);
+        importForCleaning(ONEPLUS, List.of(white));
+        startClean(ONEPLUS, null, false, 1);
+        cleaning.processNextBatch();
+        var buyer =
+                assignedBatchBuyer(
+                        jdbc.queryForObject(
+                                "SELECT id FROM brand WHERE name=?", Long.class, ONEPLUS));
+        for (var actor : List.of(admin, buyer)) {
+            for (String keyword :
+                    List.of(white.goodsName(), "白里挑一", "6+256", "xs6256", white.skuId())) {
+                mvc.perform(get(GOODS).session(actor).param("keyword", keyword))
+                        .andExpect(result -> assertThat(result.getResolvedException()).isNull())
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$.total").value(1))
+                        .andExpect(jsonPath("$.items[*].productNo", contains(white.goodsNo())));
+            }
+        }
+        mvc.perform(get(GOODS).session(buyer).param("keyword", "星耀黑"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.total").value(0));
+    }
+
+    @Test
     void searchesStandardGoodsByModelAndCombinedKeywords() throws Exception {
         var current = importedGoodForEditing();
         String id = current.path("id").asText();
         var edit = editBody(current);
-        ((ObjectNode) edit.path("product"))
-                .put("name", "展示机")
-                .put("modelName", "一加 Ace7 Pro")
-                .put("edition", "典藏版");
+        ((ObjectNode) edit.path("product")).put("name", "展示机").put("modelName", "一加 Ace7 Pro 典藏版");
         mvc.perform(putGoods(GOODS + "/" + id, edit)).andExpect(status().isOk());
 
         for (String keyword :
@@ -1668,8 +2853,7 @@ class GoodsSyncIntegrationTest {
         var edit = editBody(current);
         var product = (ObjectNode) edit.path("product");
         product.put("name", "修正商品名")
-                .put("modelName", "Find X9")
-                .put("edition", "典藏版")
+                .put("modelName", "Find X9 典藏版")
                 .put("rom", "1T")
                 .put("status", 3);
         mvc.perform(
@@ -1691,8 +2875,8 @@ class GoodsSyncIntegrationTest {
                                 jsonPath("$.sourceSkuId")
                                         .value(current.path("sourceSkuId").asText()))
                         .andExpect(jsonPath("$.productNo").value("X8-EDIT"))
-                        .andExpect(jsonPath("$.modelName").value("Find X9"))
-                        .andExpect(jsonPath("$.edition").value("典藏版"))
+                        .andExpect(jsonPath("$.modelName").value("Find X9 典藏版"))
+                        .andExpect(jsonPath("$.edition").doesNotExist())
                         .andExpect(jsonPath("$.rom").value("1024GB"))
                         .andExpect(jsonPath("$.status").value(3))
                         .andReturn();
@@ -1711,7 +2895,7 @@ class GoodsSyncIntegrationTest {
         mvc.perform(get(GOODS + "/summary").session(admin))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.active").value(0))
-                .andExpect(jsonPath("$.models[0].modelName").value("Find X9"));
+                .andExpect(jsonPath("$.models[0].modelName").value("Find X9 典藏版"));
         mvc.perform(putGoods(path, editBody(latest)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.editVersion").value(latest.path("editVersion").asText()));
@@ -1804,6 +2988,17 @@ class GoodsSyncIntegrationTest {
         return json.readTree(result.getResponse().getContentAsByteArray());
     }
 
+    private JsonNode putOnSale(JsonNode good) throws Exception {
+        var edit = editBody(good);
+        ((ObjectNode) edit.path("product")).put("status", 1);
+        var saved =
+                mvc.perform(putGoods(GOODS + "/" + good.path("id").asText(), edit))
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$.status").value(1))
+                        .andReturn();
+        return json.readTree(saved.getResponse().getContentAsByteArray());
+    }
+
     private ObjectNode editBody(JsonNode current) {
         var body =
                 json.createObjectNode()
@@ -1811,15 +3006,7 @@ class GoodsSyncIntegrationTest {
         var product = body.putObject("product");
         product.set("name", current.get("goodsName"));
         for (String field :
-                List.of(
-                        "brandId",
-                        "seriesId",
-                        "modelName",
-                        "edition",
-                        "ram",
-                        "rom",
-                        "colorId",
-                        "status")) {
+                List.of("brandId", "seriesId", "modelName", "ram", "rom", "colorId", "status")) {
             product.set(field, current.get(field));
         }
         return body;
@@ -1892,11 +3079,77 @@ class GoodsSyncIntegrationTest {
     }
 
     @Test
+    void pickerReturnsOnlyTheRequestedOnSaleLevelWithinItsParentScope() throws Exception {
+        var good = putOnSale(importedGoodForEditing());
+        var owner = session("test-tenant", "picker-options", "OPERATIONS");
+        String path = "/api/catalog/options";
+        String brand = good.path("brandId").asText();
+        String series = good.path("seriesId").asText();
+        String model = good.path("spuId").asText();
+        mvc.perform(get(path).session(owner))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.brands[0].id").value(brand))
+                .andExpect(jsonPath("$.series").isEmpty())
+                .andExpect(jsonPath("$.models").isEmpty())
+                .andExpect(jsonPath("$.configurations").isEmpty());
+        mvc.perform(get(path).session(owner).param("level", "SERIES").param("brandId", brand))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.series[0].id").value(series))
+                .andExpect(jsonPath("$.brands").isEmpty())
+                .andExpect(jsonPath("$.models").isEmpty())
+                .andExpect(jsonPath("$.configurations").isEmpty());
+        mvc.perform(
+                        get(path)
+                                .session(owner)
+                                .param("level", "MODELS")
+                                .param("brandId", brand)
+                                .param("seriesId", series))
+                .andExpect(jsonPath("$.models[0].id").value(model))
+                .andExpect(jsonPath("$.configurations").isEmpty());
+        mvc.perform(
+                        get(path)
+                                .session(owner)
+                                .param("level", "CONFIGURATIONS")
+                                .param("brandId", "9999999")
+                                .param("seriesId", series)
+                                .param("spuId", model))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.configurations").isEmpty());
+        mvc.perform(
+                        get(path)
+                                .session(owner)
+                                .param("level", "CONFIGURATIONS")
+                                .param("brandId", brand)
+                                .param("seriesId", series)
+                                .param("spuId", model))
+                .andExpect(jsonPath("$.configurations[0].spuId").value(model))
+                .andExpect(jsonPath("$.models").isEmpty());
+        mvc.perform(
+                        get(path)
+                                .session(session("other-tenant", "picker-external", "OPERATIONS"))
+                                .param("level", "MODELS"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
     void applicantMustConfirmAllOnSaleGoodsOfEachCommonConfigurationAndFreezesTheirNames()
             throws Exception {
         var imported = importedGoodForEditing();
+        var owner = session("test-tenant", "policy-owner", "OPERATIONS");
+        assignPlatforms("policy-owner", "RETAIL:JD", "RETAIL:PDD");
         String blackId = imported.path("id").asText();
         String spu = imported.path("spuId").asText();
+        mvc.perform(get("/api/catalog/options").session(owner).param("spuId", spu))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.configurations").isEmpty());
+        mvc.perform(get("/api/catalog/goods").session(owner).param("spuId", spu))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.total").value(0));
+        imported = putOnSale(imported);
+        mvc.perform(get("/api/catalog/goods").session(owner).param("spuId", spu))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].goodsId").value(blackId));
         jdbc.update("INSERT INTO color_dict (color_name) VALUES ('白色'), ('蓝色')");
         var product = (ObjectNode) editBody(imported).path("product");
         var white =
@@ -1927,8 +3180,6 @@ class GoodsSyncIntegrationTest {
                                                 .toString()))
                 .andExpect(status().isCreated());
         presetReviewers();
-        var owner = session("test-tenant", "policy-owner", "OPERATIONS");
-        assignPlatforms("policy-owner", "RETAIL:JD", "RETAIL:PDD");
         var other = session("test-tenant", "policy-other", "OPERATIONS");
         var external = session("other-tenant", "policy-external", "OPERATIONS");
         String policies = "/api/policies";
@@ -1950,6 +3201,16 @@ class GoodsSyncIntegrationTest {
                 .andExpect(jsonPath("$.total").value(2))
                 .andExpect(jsonPath("$.items[0].goodsId").value(whiteId))
                 .andExpect(jsonPath("$.items[0].sourceSkuId").doesNotExist());
+        mvc.perform(
+                        get("/api/catalog/goods")
+                                .session(owner)
+                                .param("spuId", spu)
+                                .param("ram", "16GB")
+                                .param("rom", "512GB")
+                                .param("page", "2147483647")
+                                .param("size", "100"))
+                .andExpect(status().isOk())
+                .andExpect(content().json("{\"items\":[],\"total\":2}", JsonCompareMode.STRICT));
 
         var extraConfig =
                 mvc.perform(
@@ -2009,7 +3270,7 @@ class GoodsSyncIntegrationTest {
         String full =
                 """
                 {"recordVersion":1,"perspective":"RETAIL","selectedPlatforms":["JD","PDD"],
-                "verifyType":"SALES","sceneTypes":["NATIONAL_SUB"],"estimated":false,
+                "verifyType":"SALES","sceneTypes":["NATIONAL_SUB"],"estimated":false,"contentScene":false,
                 "startTime":"2026-11-10T09:00:00+08:00","endTime":"2099-11-20T18:00:00+08:00",
                 "goodsForm":{"cards":[{"key":"common","cardType":"COMMON","followsOrderPlatforms":true,
                 "targets":[{"goodsId":"%s","spuId":"%s","ram":"16GB","rom":"512GB"}],
@@ -2058,10 +3319,14 @@ class GoodsSyncIntegrationTest {
                 .andExpect(jsonPath("$.form.startTime").value("2026-11-10T09:00:00+08:00"))
                 .andExpect(jsonPath("$.form.goodsForm.cards[0].targets[0].goodsId").value(blackId))
                 .andExpect(jsonPath("$.form.goodsForm.cards[1].targets[0].goodsId").value(extraId));
-        jdbc.update("UPDATE goods SET status = 3 WHERE id = ?", blackId);
-        mvc.perform(policyRequest(post(path + "/submit"), owner).content("{\"recordVersion\":2}"))
-                .andExpect(status().isConflict())
-                .andExpect(jsonPath("$.code").value("POLICY_GOODS_CHANGED"));
+        for (int unavailable : List.of(2, 3)) {
+            jdbc.update("UPDATE goods SET status = ? WHERE id = ?", unavailable, blackId);
+            mvc.perform(
+                            policyRequest(post(path + "/submit"), owner)
+                                    .content("{\"recordVersion\":2}"))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.code").value("POLICY_GOODS_CHANGED"));
+        }
         assertThat(jdbc.queryForObject("SELECT status FROM policy_apply", String.class))
                 .isEqualTo("DRAFT");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM policy_audit_log", Integer.class))
@@ -2105,12 +3370,15 @@ class GoodsSyncIntegrationTest {
                 .andExpect(jsonPath("$.recordVersion").value(3));
         mvc.perform(
                         policyRequest(post(path + "/submit"), owner)
-                                .content("{\"recordVersion\":3,\"confirmationToken\":\"old\"}"))
+                                .content(
+                                        "{\"recordVersion\":3,\"confirmationToken\":\"old\",\"lateReason\":\"补录已开始的活动\"}"))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value("POLICY_COVERAGE_CHANGED"));
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM policy_audit_log", Integer.class))
                 .isZero();
-        mvc.perform(policyRequest(post(path + "/submit"), owner).content("{\"recordVersion\":3}"))
+        mvc.perform(
+                        policyRequest(post(path + "/submit"), owner)
+                                .content("{\"recordVersion\":3,\"lateReason\":\"补录已开始的活动\"}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("PENDING"))
                 .andExpect(jsonPath("$.submissionVersion").value(1));
@@ -2193,7 +3461,7 @@ class GoodsSyncIntegrationTest {
 
     @Test
     void rejectedPolicyResubmitsUnderOriginalIdAndPreservesEachAuditSnapshot() throws Exception {
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         var owner = session("test-tenant", "resubmit-owner", "OPERATIONS");
         assignPlatforms("resubmit-owner", "BILLION:PDD");
         var other = session("test-tenant", "resubmit-other", "OPERATIONS");
@@ -2290,19 +3558,85 @@ class GoodsSyncIntegrationTest {
     }
 
     @Test
+    void contentSceneIsRetailOnlyAndFrozenForEachSubmission() throws Exception {
+        var owner = session("test-tenant", "content-scene-owner", "OPERATIONS");
+        assignPlatforms("content-scene-owner", "BILLION:PDD", "RETAIL:PDD");
+        var form = attachmentPolicyForm(putOnSale(importedGoodForEditing()), "unused");
+        form.remove("attachmentInfo");
+        form.put("contentScene", false);
+        mvc.perform(policyRequest(post("/api/policies/drafts"), owner).content(form.toString()))
+                .andExpect(status().isBadRequest());
+
+        form.put("perspective", "RETAIL").put("verifyType", "SALES").put("estimated", false);
+        form.putArray("sceneTypes").add("LOCAL_SUB");
+        form.remove("contentScene");
+        String id = createPolicy(owner, form.toString()).path("id").asText();
+        String path = "/api/policies/" + id;
+        mvc.perform(get(path + "/submission-preview").session(owner).param("recordVersion", "1"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("请选择是否为内容场。"));
+        mvc.perform(policyRequest(post(path + "/submit"), owner).content("{\"recordVersion\":1}"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get(path).session(owner))
+                .andExpect(jsonPath("$.status").value("DRAFT"))
+                .andExpect(jsonPath("$.submissionVersion").value(0));
+
+        form.put("recordVersion", 1).put("contentScene", "false");
+        mvc.perform(policyRequest(put(path + "/draft"), owner).content(form.toString()))
+                .andExpect(status().isBadRequest());
+        form.put("contentScene", false);
+        mvc.perform(policyRequest(put(path + "/draft"), owner).content(form.toString()))
+                .andExpect(status().isOk());
+        mvc.perform(get(path).session(owner))
+                .andExpect(jsonPath("$.form.contentScene").value(false));
+        mvc.perform(confirmedSubmission(path, owner, 2)).andExpect(status().isOk());
+        String firstLog =
+                jdbc.queryForObject(
+                        "SELECT id FROM policy_audit_log WHERE policy_id=? AND version=1",
+                        String.class,
+                        id);
+
+        mvc.perform(
+                        policyRequest(post("/api/admin/policies/" + id + "/review"), admin)
+                                .content(
+                                        "{\"recordVersion\":3,\"submissionVersion\":1,\"decision\":\"REJECT\"}"))
+                .andExpect(status().isOk());
+        form.put("recordVersion", 4).put("contentScene", true);
+        mvc.perform(policyRequest(put(path + "/draft"), owner).content(form.toString()))
+                .andExpect(status().isOk());
+        mvc.perform(confirmedSubmission(path, owner, 5))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.submissionVersion").value(2));
+        mvc.perform(get("/api/admin/policies/" + id).session(admin))
+                .andExpect(jsonPath("$.snapshot.form.contentScene").value(true));
+        mvc.perform(get(path + "/audit-logs/" + firstLog).session(owner))
+                .andExpect(jsonPath("$.snapshot.form.contentScene").value(false));
+    }
+
+    @Test
     void retailSceneSelectionsRoundTripAndFilterTheSubmittedSnapshot() throws Exception {
         var owner = session("test-tenant", "multi-scene-owner", "OPERATIONS");
         assignPlatforms("multi-scene-owner", "RETAIL:PDD", "BILLION:PDD");
-        var form = attachmentPolicyForm(importedGoodForEditing(), UUID.randomUUID().toString());
+        var form =
+                attachmentPolicyForm(
+                        putOnSale(importedGoodForEditing()), UUID.randomUUID().toString());
         form.putArray("attachmentInfo");
-        form.put("perspective", "RETAIL").put("verifyType", "SALES").put("estimated", false);
-        form.putArray("sceneTypes");
+        form.put("perspective", "RETAIL")
+                .put("verifyType", "SALES")
+                .put("estimated", false)
+                .put("contentScene", false);
+        form.remove("sceneTypes");
         String id = createPolicy(owner, form.toString()).path("id").asText();
         String path = "/api/policies/" + id;
         mvc.perform(get(path + "/submission-preview").session(owner).param("recordVersion", "1"))
                 .andExpect(status().isBadRequest());
         form.put("recordVersion", 1);
-        for (var invalid : List.of(List.of("ALL"), List.of("SELF_SUB", "SELF_SUB"))) {
+        for (var invalid :
+                List.of(
+                        List.of("ALL"),
+                        List.of("NONE"),
+                        List.of("NONE", "SELF_SUB"),
+                        List.of("SELF_SUB", "SELF_SUB"))) {
             form.set("sceneTypes", json.valueToTree(invalid));
             mvc.perform(policyRequest(put(path + "/draft"), owner).content(form.toString()))
                     .andExpect(status().isBadRequest());
@@ -2314,16 +3648,22 @@ class GoodsSyncIntegrationTest {
                 .andExpect(jsonPath("$.form.sceneTypes").value(contains("LOCAL_SUB", "SELF_SUB")))
                 .andExpect(jsonPath("$.form.sceneType").doesNotExist());
         form.put("recordVersion", 2);
-        form.put("perspective", "BILLION").putNull("verifyType").putNull("estimated");
-        form.putArray("sceneTypes").add("LOCAL_SUB");
+        form.put("perspective", "BILLION")
+                .putNull("verifyType")
+                .putNull("estimated")
+                .putNull("contentScene");
+        form.putArray("sceneTypes");
+        mvc.perform(policyRequest(put(path + "/draft"), owner).content(form.toString()))
+                .andExpect(status().isBadRequest());
+        form.withArray("sceneTypes").add("LOCAL_SUB");
         mvc.perform(policyRequest(put(path + "/draft"), owner).content(form.toString()))
                 .andExpect(status().isBadRequest());
 
         mvc.perform(confirmedSubmission(path, owner, 2)).andExpect(status().isOk());
         mvc.perform(get(path).session(owner))
                 .andExpect(jsonPath("$.form.sceneTypes").value(contains("LOCAL_SUB", "SELF_SUB")));
-        for (String scene : List.of("LOCAL_SUB", "SELF_SUB", "NATIONAL_SUB")) {
-            int expected = scene.equals("NATIONAL_SUB") ? 0 : 1;
+        for (String scene : List.of("LOCAL_SUB", "SELF_SUB", "NATIONAL_SUB", "NONE")) {
+            int expected = List.of("LOCAL_SUB", "SELF_SUB").contains(scene) ? 1 : 0;
             var result =
                     mvc.perform(get("/api/admin/policies").session(admin).param("sceneType", scene))
                             .andExpect(status().isOk())
@@ -2348,9 +3688,339 @@ class GoodsSyncIntegrationTest {
                                 .value(contains("LOCAL_SUB", "SELF_SUB")));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void savesIncompleteRatioDraftsButRequiresEveryCapForSubmission(boolean assigned)
+            throws Exception {
+        var good = putOnSale(importedGoodForEditing());
+        var owner = session("test-tenant", "partial-ratio", "OPERATIONS");
+        var other = session("test-tenant", "other-ratio", "OPERATIONS");
+        assignPlatforms("partial-ratio", "BILLION:PDD");
+        var form = attachmentPolicyForm(good, "unused");
+        form.remove("attachmentInfo");
+        var card = (ObjectNode) form.at("/goodsForm/cards/0");
+        var plan =
+                card.withArray("subsidyPlans")
+                        .addObject()
+                        .put("key", "ratio")
+                        .put("subsidyMode", "RATIO")
+                        .put("ratio", "9.25")
+                        .put("priceBase", "HAND_PRICE");
+        if (assigned) ((ObjectNode) card.at("/platformAssignments/0")).put("planKey", "ratio");
+        String path = "/api/policies/" + createPolicy(owner, form.toString()).path("id").asText();
+        String savedPlan = "$.form.goodsForm.cards[0].subsidyPlans[1]";
+        mvc.perform(get(path).session(owner))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath(savedPlan + ".ratio").value("9.25"))
+                .andExpect(jsonPath(savedPlan + ".priceBase").value("HAND_PRICE"))
+                .andExpect(jsonPath(savedPlan + ".maxSubsidyAmount").doesNotExist());
+        mvc.perform(policyRequest(post("/api/policies/drafts"), other).content(form.toString()))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("POLICY_PLATFORM_FORBIDDEN"));
+
+        plan.put("maxSubsidyAmount", "0.00");
+        form.put("recordVersion", 1);
+        mvc.perform(policyRequest(put(path + "/draft"), owner).content(form.toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.recordVersion").value(2));
+        plan.putNull("maxSubsidyAmount");
+        mvc.perform(policyRequest(put(path + "/draft"), owner).content(form.toString()))
+                .andExpect(status().isConflict());
+        mvc.perform(get(path).session(owner))
+                .andExpect(jsonPath(savedPlan + ".maxSubsidyAmount").value("0.00"));
+        form.put("recordVersion", 2);
+        mvc.perform(policyRequest(put(path + "/draft"), owner).content(form.toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.recordVersion").value(3));
+
+        mvc.perform(get(path + "/submission-preview").session(owner).param("recordVersion", "3"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("请填写每台补贴上限。"));
+        mvc.perform(policyRequest(post(path + "/submit"), owner).content("{\"recordVersion\":3}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("POLICY_VALIDATION_FAILED"))
+                .andExpect(jsonPath("$.message").value("请填写每台补贴上限。"));
+        mvc.perform(get(path).session(owner))
+                .andExpect(jsonPath("$.status").value("DRAFT"))
+                .andExpect(jsonPath("$.recordVersion").value(3))
+                .andExpect(jsonPath("$.submissionVersion").value(0))
+                .andExpect(jsonPath(savedPlan + ".ratio").value("9.25"))
+                .andExpect(jsonPath(savedPlan + ".maxSubsidyAmount").doesNotExist());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"RETAIL,0.00", "RETAIL,150.25", "BILLION,0.00", "BILLION,247.60"})
+    void ratioAmountCapsValidatePrecisionAndFreezeWithEachRound(String channel, String approvedCap)
+            throws Exception {
+        var good = putOnSale(importedGoodForEditing());
+        var owner = session("test-tenant", "ratio-terms", "OPERATIONS");
+        assignPlatforms("ratio-terms", channel + ":PDD");
+        var form = attachmentPolicyForm(good, "unused");
+        form.remove("attachmentInfo");
+        form.put("startTime", "2099-11-01T00:00:00+08:00");
+        boolean retail = "RETAIL".equals(channel);
+        if (retail) {
+            form.put("perspective", channel)
+                    .put("verifyType", "SALES")
+                    .put("estimated", false)
+                    .put("contentScene", false);
+            form.putArray("sceneTypes");
+            ((ObjectNode) form.at("/goodsForm/cards/0")).put("cardType", "SPECIFIED");
+            ((ObjectNode) form.at("/goodsForm/cards/0/platformAssignments/0")).put("quantity", 0);
+        }
+        var plans = ((ObjectNode) form.at("/goodsForm/cards/0")).withArray("subsidyPlans");
+        var plan = (ObjectNode) plans.get(0);
+        plans.addObject()
+                .put("key", "unused")
+                .put("subsidyMode", "RATIO")
+                .put("ratio", "1.00")
+                .put("priceBase", "HAND_PRICE")
+                .put("maxSubsidyAmount", "0.00");
+        plan.put("maxSubsidyAmount", "0.00");
+        mvc.perform(policyRequest(post("/api/policies/drafts"), owner).content(form.toString()))
+                .andExpect(status().isBadRequest());
+        plan.put("subsidyMode", "RATIO").put("ratio", "9.25").put("priceBase", "POLICY_PRICE");
+        plan.remove("fixedAmount");
+        for (String invalid : List.of("", " ", "-1", "1.001", "1e2", "100000000.00")) {
+            plan.put("maxSubsidyAmount", invalid);
+            mvc.perform(policyRequest(post("/api/policies/drafts"), owner).content(form.toString()))
+                    .andExpect(status().isBadRequest());
+        }
+        plan.put("maxSubsidyAmount", 1);
+        mvc.perform(policyRequest(post("/api/policies/drafts"), owner).content(form.toString()))
+                .andExpect(status().isBadRequest());
+        plan.put("maxSubsidyAmount", "99999999.99");
+        for (String incompatible : List.of("fixedAmount", "maxSubsidyRatio")) {
+            plan.put(incompatible, "0");
+            mvc.perform(policyRequest(post("/api/policies/drafts"), owner).content(form.toString()))
+                    .andExpect(status().isBadRequest());
+            plan.remove(incompatible);
+        }
+        plan.putNull("maxSubsidyRatio");
+        mvc.perform(policyRequest(post("/api/policies/drafts"), owner).content(form.toString()))
+                .andExpect(status().isBadRequest());
+        plan.remove("maxSubsidyRatio");
+        var draft = createPolicy(owner, form.toString());
+        String id = draft.path("id").asText();
+        String path = "/api/policies/" + id;
+        String cap = ".form.goodsForm.cards[0].subsidyPlans[0].maxSubsidyAmount";
+        plan.put("maxSubsidyAmount", "99999999.999");
+        mvc.perform(
+                        policyRequest(put(path + "/draft"), owner)
+                                .content(form.put("recordVersion", 1).toString()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("POLICY_VALIDATION_FAILED"));
+        mvc.perform(get(path).session(owner))
+                .andExpect(jsonPath("$.recordVersion").value(1))
+                .andExpect(jsonPath("$" + cap).value("99999999.99"))
+                .andExpect(
+                        jsonPath("$.form.goodsForm.cards[0].subsidyPlans[0].maxSubsidyRatio")
+                                .doesNotHaveJsonPath());
+        mvc.perform(confirmedSubmission(path, owner, 1)).andExpect(status().isOk());
+        var filtered =
+                mvc.perform(get("/api/admin/policies").session(admin).param("sceneType", "NONE"))
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$.total").value(retail ? 1 : 0));
+        if (retail) {
+            filtered.andExpect(jsonPath("$.counts.PENDING").value(1))
+                    .andExpect(jsonPath("$.items[0].sceneTypes").isArray())
+                    .andExpect(jsonPath("$.items[0].sceneTypes").isEmpty());
+        }
+        String log =
+                jdbc.queryForObject(
+                        "SELECT id FROM policy_audit_log WHERE policy_id=?", String.class, id);
+        mvc.perform(reviewRound(id, 2, 1, "REJECT")).andExpect(status().isOk());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM " + FINANCE, Integer.class)).isZero();
+        plan.put("maxSubsidyAmount", approvedCap);
+        if (retail) form.put("contentScene", true);
+        mvc.perform(
+                        policyRequest(put(path + "/draft"), owner)
+                                .content(form.put("recordVersion", 3).toString()))
+                .andExpect(status().isOk());
+        mvc.perform(confirmedSubmission(path, owner, 4)).andExpect(status().isOk());
+        var first =
+                mvc.perform(get(path + "/audit-logs/" + log).session(owner))
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$.snapshot" + cap).value("99999999.99"));
+        if (retail)
+            first.andExpect(jsonPath("$.snapshot.form.sceneTypes").isArray())
+                    .andExpect(jsonPath("$.snapshot.form.sceneTypes").isEmpty())
+                    .andExpect(jsonPath("$.snapshot.form.contentScene").value(false));
+        mvc.perform(reviewRound(id, 5, 1, "APPROVE")).andExpect(status().isConflict());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM " + FINANCE, Integer.class)).isZero();
+        mvc.perform(reviewRound(id, 5, 2, "APPROVE")).andExpect(status().isOk());
+        var expectedColumns =
+                List.of(
+                        "政策编号", "政策名", "商品名称", "品牌", "系列", "型号", "适用范围", "开始时间", "截止时间", "渠道", "平台",
+                        "核销类型", "补贴方式", "固定金额元", "补贴比例", "计算基数", "补贴上限元", "适用国补", "适用地补", "适用自补",
+                        "是否预估", "平台申报数量", "是否为内容场");
+        var financeRows =
+                jdbc.query(
+                        "SELECT * FROM " + FINANCE,
+                        (rs, index) -> {
+                            var columns = rs.getMetaData();
+                            assertThat(columns.getColumnCount()).isEqualTo(expectedColumns.size());
+                            List<String> values = new ArrayList<>();
+                            for (int i = 1; i <= columns.getColumnCount(); i++) {
+                                assertThat(columns.getColumnLabel(i))
+                                        .isEqualTo(expectedColumns.get(i - 1));
+                                values.add(rs.getString(i));
+                            }
+                            return values;
+                        });
+        assertThat(financeRows)
+                .containsExactly(
+                        java.util.Arrays.asList(
+                                draft.path("policyCode").asText(),
+                                "Find X8 16+512",
+                                retail ? "Find X8 星耀黑 16+512" : "",
+                                OPPO,
+                                "Find系列",
+                                "Find X8",
+                                retail ? "指定商品" : "配置通用",
+                                "2099-11-01 00:00:00",
+                                "2099-11-30 18:00:00",
+                                retail ? "零售补贴" : "百亿补贴",
+                                "拼多多",
+                                retail ? "销售" : null,
+                                "比例",
+                                null,
+                                "9.25",
+                                "政策价",
+                                approvedCap,
+                                retail ? "0" : null,
+                                retail ? "0" : null,
+                                retail ? "0" : null,
+                                retail ? "0" : null,
+                                retail ? "0" : null,
+                                retail ? "1" : null));
+        var timeline =
+                mvc.perform(timelineRequest(good, "2099-11-01", "2099-11-30").session(admin))
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$.tracks[0].policies[0].submissionVersion").value(2))
+                        .andExpect(
+                                jsonPath(
+                                                "$.tracks[0].policies[0].selections[0].subsidy.maxSubsidyAmount")
+                                        .value(approvedCap));
+        if (retail) {
+            timeline.andExpect(jsonPath("$.tracks[0].policies[0].sceneTypes").isArray())
+                    .andExpect(jsonPath("$.tracks[0].policies[0].sceneTypes").isEmpty())
+                    .andExpect(jsonPath("$.tracks[0].policies[0].contentScene").value(true));
+        } else {
+            timeline.andExpect(jsonPath("$.tracks[0].policies[0].contentScene").doesNotExist());
+        }
+        mvc.perform(
+                        get("/api/admin/policies/effective")
+                                .session(admin)
+                                .param("perspective", channel)
+                                .param("platformCode", "PDD")
+                                .param("goodsId", good.path("id").asText())
+                                .param("at", "2099-11-01T00:00:00+08:00"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.policies[0].winner.id").value(id))
+                .andExpect(
+                        jsonPath("$.policies[0].selections[0].subsidy.maxSubsidyAmount")
+                                .value(approvedCap));
+    }
+
+    @Test
+    void purchasingCanRetryAfterTheAdministratorFillsInAManualGoodsFinanceName() throws Exception {
+        var imported = putOnSale(importedGoodForEditing());
+        var product = (ObjectNode) editBody(imported).path("product");
+        product.put("name", "测试机 深蓝 16+256").put("rom", "256GB");
+        var created =
+                mvc.perform(mutation(GOODS).content(product.toString()))
+                        .andExpect(status().isCreated())
+                        .andReturn()
+                        .getResponse();
+        var manual = json.readTree(created.getContentAsByteArray());
+        var owner = session("test-tenant", "finance-goods-owner", "OPERATIONS");
+        assignPlatforms("finance-goods-owner", "BILLION:PDD");
+        var form = attachmentPolicyForm(manual, "unused");
+        form.remove("attachmentInfo");
+        form.put("startTime", "2099-11-01T00:00:00+08:00");
+        ((ObjectNode) form.at("/goodsForm/cards/0")).put("cardType", "SPECIFIED");
+        var draft = createPolicy(owner, form.toString());
+        String id = draft.path("id").asText();
+        String path = "/api/policies/" + id;
+        mvc.perform(confirmedSubmission(path, owner, 1)).andExpect(status().isOk());
+        mvc.perform(reviewRound(id, 2, 1, "APPROVE"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("POLICY_FINANCE_NAME_MISSING"));
+        mvc.perform(get(path).session(owner))
+                .andExpect(jsonPath("$.status").value("PENDING"))
+                .andExpect(jsonPath("$.recordVersion").value(2));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM " + FINANCE, Integer.class)).isZero();
+
+        var edit = editBody(manual);
+        ((ObjectNode) edit.path("product")).put("policyName", "专供分类 16+256");
+        mvc.perform(putGoods(GOODS + "/" + manual.path("id").asText(), edit))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.policyName").value("专供分类 16+256"));
+        mvc.perform(reviewRound(id, 2, 1, "APPROVE")).andExpect(status().isOk());
+        assertThat(jdbc.queryForMap("SELECT * FROM " + FINANCE))
+                .containsEntry("政策编号", draft.path("policyCode").asText())
+                .containsEntry("政策名", "专供分类 16+256")
+                .containsEntry("商品名称", "测试机 深蓝 16+256")
+                .containsEntry("适用范围", "指定商品")
+                .containsEntry("补贴上限元", null)
+                .containsEntry("固定金额元", new java.math.BigDecimal("0.10"));
+    }
+
+    @Test
+    void cloudUnicomHasItsOwnRetailSubmitterAndSharedReadScope() throws Exception {
+        var owner = session("test-tenant", "cloud-owner", "OPERATIONS");
+        var unicom = session("test-tenant", "unicom-owner", "OPERATIONS");
+        assignPlatforms("unicom-owner", "RETAIL:UNICOM");
+        var team = "/api/admin/users/platform-assignments/";
+        var body = json.createObjectNode().put("expectedVersion", 0);
+        body.putArray("members")
+                .addObject()
+                .put("userId", accountId("cloud-owner"))
+                .put("memberKind", "SUBMITTER");
+        mvc.perform(policyRequest(put(team + "BILLION/YUN_UNICOM"), admin).content(body.toString()))
+                .andExpect(status().isBadRequest());
+        mvc.perform(policyRequest(put(team + "RETAIL/YUN_UNICOM"), admin).content(body.toString()))
+                .andExpect(status().isNoContent());
+        mvc.perform(get("/api/policies/platforms").session(owner))
+                .andExpect(jsonPath("$[*].platformCode").value(contains("YUN_UNICOM")));
+        mvc.perform(get("/api/policies/platforms").session(unicom))
+                .andExpect(jsonPath("$[*].platformCode").value(contains("UNICOM")));
+        var good = putOnSale(importedGoodForEditing());
+        var form = attachmentPolicyForm(good, "unused");
+        form.remove("attachmentInfo");
+        form.putArray("selectedPlatforms").add("YUN_UNICOM");
+        ((ObjectNode) form.at("/goodsForm/cards/0/platformAssignments/0"))
+                .put("platformCode", "YUN_UNICOM");
+        mvc.perform(policyRequest(post("/api/policies/drafts"), owner).content(form.toString()))
+                .andExpect(status().isBadRequest());
+        form.put("perspective", "RETAIL")
+                .put("verifyType", "SALES")
+                .put("estimated", false)
+                .put("contentScene", false);
+        form.putArray("sceneTypes").add("LOCAL_SUB");
+        mvc.perform(policyRequest(post("/api/policies/drafts"), unicom).content(form.toString()))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("POLICY_PLATFORM_FORBIDDEN"));
+        String id = createPolicy(owner, form.toString()).path("id").asText();
+        mvc.perform(confirmedSubmission("/api/policies/" + id, owner, 1))
+                .andExpect(status().isOk());
+        mvc.perform(get("/api/policies/shared/" + id).session(owner))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.form.selectedPlatforms").value(contains("YUN_UNICOM")));
+        mvc.perform(get("/api/policies/shared/" + id).session(unicom))
+                .andExpect(status().isNotFound());
+        mvc.perform(
+                        applicantTimelineRequest(good)
+                                .session(unicom)
+                                .param("platformCode", "YUN_UNICOM"))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("POLICY_PLATFORM_FORBIDDEN"));
+    }
+
     @Test
     void adminListAndFiltersKeepLastSubmissionUntilRejectedPolicyIsResubmitted() throws Exception {
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         var owner = session("test-tenant", "submitted-view-owner", "OPERATIONS");
         assignPlatforms("submitted-view-owner", "RETAIL:PDD", "BILLION:TAOBAO");
         var form = attachmentPolicyForm(good, UUID.randomUUID().toString());
@@ -2358,7 +4028,7 @@ class GoodsSyncIntegrationTest {
         form.put("perspective", "RETAIL");
         form.put("verifyType", "SALES");
         form.putArray("sceneTypes").add("NATIONAL_SUB");
-        form.put("estimated", false);
+        form.put("estimated", false).put("contentScene", false);
         String id = createPolicy(owner, form.toString()).path("id").asText();
         String ownPath = "/api/policies/" + id;
         String adminPath = "/api/admin/policies";
@@ -2381,7 +4051,7 @@ class GoodsSyncIntegrationTest {
         form.putArray("selectedPlatforms").add("TAOBAO");
         form.putNull("verifyType");
         form.putNull("sceneTypes");
-        form.putNull("estimated");
+        form.putNull("estimated").putNull("contentScene");
         ((ObjectNode)
                         form.path("goodsForm")
                                 .path("cards")
@@ -2478,7 +4148,7 @@ class GoodsSyncIntegrationTest {
 
     @Test
     void storesThePublicShortNumberInTheSnapshotAndKeepsCreationIdempotent() throws Exception {
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         var owner = session("test-tenant", "short-policy-number-owner", "OPERATIONS");
         assignPlatforms("short-policy-number-owner", "BILLION:PDD");
         var form = attachmentPolicyForm(good, UUID.randomUUID().toString());
@@ -2553,18 +4223,27 @@ class GoodsSyncIntegrationTest {
     }
 
     @Test
-    void billionPreviewSplitsFutureConfigurationMatchesAndShowsSpecifiedColors() throws Exception {
-        var black = importedGoodForEditing();
+    void billionPreviewSplitsFutureGoodsMatchesAndShowsOnlyFiledWhite() throws Exception {
+        var black = putOnSale(importedGoodForEditing());
         jdbc.update("INSERT INTO color_dict (color_name) VALUES ('白色')");
         var product = (ObjectNode) editBody(black).path("product");
+        product.put("name", "Find X8 白色 16+512").put("policyName", "Find X8 16+512");
         product.put(
                 "colorId",
                 jdbc.queryForObject(
                         "SELECT id FROM color_dict WHERE color_name='白色'", String.class));
         var owner = session("test-tenant", "interval-owner", "OPERATIONS");
         assignPlatforms("interval-owner", "BILLION:PDD");
+        var response =
+                mvc.perform(mutation(GOODS).content(product.toString()))
+                        .andExpect(status().isCreated())
+                        .andReturn();
+        var white = json.readTree(response.getResponse().getContentAsByteArray());
         var history = attachmentPolicyForm(black, UUID.randomUUID().toString());
         history.remove("attachmentInfo");
+        var targets = ((ObjectNode) history.at("/goodsForm/cards/0")).withArray("targets");
+        targets.add(((ObjectNode) targets.get(0)).deepCopy());
+        ((ObjectNode) targets.get(1)).put("goodsId", white.path("id").asText());
         String approve = "{\"recordVersion\":2,\"submissionVersion\":1,\"decision\":\"APPROVE\"}";
         var priorIds = new ArrayList<String>();
         for (String[] dates : List.of(new String[] {"03", "08"}, new String[] {"15", "20"})) {
@@ -2583,11 +4262,6 @@ class GoodsSyncIntegrationTest {
         jdbc.update(
                 "UPDATE policy_apply SET end_time='2099-12-31 23:59:59' WHERE id=?",
                 priorIds.get(0));
-        var response =
-                mvc.perform(mutation(GOODS).content(product.toString()))
-                        .andExpect(status().isCreated())
-                        .andReturn();
-        var white = json.readTree(response.getResponse().getContentAsByteArray());
         var draft = attachmentPolicyForm(white, UUID.randomUUID().toString());
         draft.remove("attachmentInfo");
         draft.put("startTime", "2099-11-01T00:00:00+08:00")
@@ -2601,8 +4275,8 @@ class GoodsSyncIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.applicability.scopes.length()").value(1))
                 .andExpect(
-                        jsonPath("$.applicability.scopes[0].scope.spuId")
-                                .value(black.path("spuId").asText()))
+                        jsonPath("$.applicability.scopes[0].scope.goodsId")
+                                .value(white.path("id").asText()))
                 .andExpect(jsonPath("$.applicability.scopes[0].segments.length()").value(2))
                 .andExpect(
                         jsonPath("$.applicability.scopes[0].segments[0].action")
@@ -2636,9 +4310,10 @@ class GoodsSyncIntegrationTest {
 
     @Test
     void confirmationIncludesEachProductsPriorSubsidyFromItsApprovedRound() throws Exception {
-        var black = importedGoodForEditing();
+        var black = putOnSale(importedGoodForEditing());
         jdbc.update("INSERT INTO color_dict (color_name) VALUES ('白色')");
         var product = (ObjectNode) editBody(black).path("product");
+        product.put("name", "Find X8 白色 16+512").put("policyName", "Find X8 16+512");
         product.put(
                 "colorId",
                 jdbc.queryForObject(
@@ -2683,12 +4358,34 @@ class GoodsSyncIntegrationTest {
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value("POLICY_COVERAGE_CHANGED"));
         mvc.perform(get(path).session(owner)).andExpect(jsonPath("$.status").value("DRAFT"));
-        mvc.perform(get(path + "/submission-preview").param("recordVersion", "1").session(owner))
-                .andExpect(jsonPath("$.applicability.scopes[0].policies[1].policyId").value(prior))
-                .andExpect(
-                        jsonPath(
-                                        "$.applicability.scopes[0].policies[1].selections[*].subsidy.fixedAmount")
-                                .value(contains("0.10", "0.30")));
+        var scopes =
+                json.readTree(
+                                mvc.perform(
+                                                get(path + "/submission-preview")
+                                                        .param("recordVersion", "1")
+                                                        .session(owner))
+                                        .andExpect(status().isOk())
+                                        .andReturn()
+                                        .getResponse()
+                                        .getContentAsByteArray())
+                        .at("/applicability/scopes");
+        assertThat(scopes.size()).isEqualTo(2);
+        var priorAmounts = new java.util.HashMap<String, String>();
+        for (var row : scopes) {
+            var key = row.at("/scope/goodsId").asText();
+            var old = row.at("/policies/1");
+            assertThat(old.path("policyId").asText()).isEqualTo(prior);
+            assertThat(old.path("selections").size()).isEqualTo(1);
+            assertThat(old.at("/selections/0/products/0/goodsId").asText()).isEqualTo(key);
+            priorAmounts.put(key, old.at("/selections/0/subsidy/fixedAmount").asText());
+        }
+        assertThat(priorAmounts)
+                .isEqualTo(
+                        java.util.Map.of(
+                                black.path("id").asText(),
+                                "0.10",
+                                white.path("id").asText(),
+                                "0.30"));
         mvc.perform(confirmedSubmission("/api/policies/" + current, owner, 1))
                 .andExpect(status().isOk());
         mvc.perform(get("/api/admin/policies/" + prior).session(admin))
@@ -2696,6 +4393,95 @@ class GoodsSyncIntegrationTest {
                 .andExpect(
                         jsonPath("$.snapshot.form.goodsForm.cards[*].subsidyPlans[0].fixedAmount")
                                 .value(contains("0.10", "0.30")));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"PDD,TAOBAO,MEMBER", "TAOBAO,PDD,SUBMITTER"})
+    void billionMarketplaceMembersCanReadTheOtherPlatformsSubmittedPolicy(
+            String memberPlatform, String policyPlatform, String memberKind) throws Exception {
+        var owner = session("test-tenant", "market-owner", "OPERATIONS");
+        var reader = session("test-tenant", "market-reader", "OPERATIONS");
+        var outsider = session("test-tenant", "market-outsider", "OPERATIONS");
+        assignPlatforms("market-owner", "BILLION:" + policyPlatform);
+        assignPlatforms("market-outsider", "BILLION:UNICOM", "RETAIL:" + policyPlatform);
+        jdbc.update(
+                "INSERT INTO user_platform_assignment (tenant_key,perspective,platform_code,user_id,member_kind) VALUES ('test-tenant','BILLION',?,?,?)",
+                memberPlatform,
+                accountId("market-reader"),
+                memberKind);
+
+        var good = putOnSale(importedGoodForEditing());
+        var file = uploadChangeFile(owner, "政策.pdf");
+        var form = attachmentPolicyForm(good, file);
+        form.putArray("selectedPlatforms").add(policyPlatform);
+        ((ObjectNode) form.at("/goodsForm/cards/0/platformAssignments/0"))
+                .put("platformCode", policyPlatform);
+        String id = createPolicy(owner, form.toString()).path("id").asText();
+        String list = "/api/policies/shared", detail = list + "/" + id;
+        String attachment = detail + "/attachments/" + file + "/content";
+        mvc.perform(get(detail).session(reader)).andExpect(status().isNotFound());
+        mvc.perform(confirmedSubmission("/api/policies/" + id, owner, 1))
+                .andExpect(status().isOk());
+
+        mvc.perform(get(list).session(reader))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[*].id").value(contains(id)));
+        mvc.perform(
+                        get(list)
+                                .session(reader)
+                                .param("perspective", "BILLION")
+                                .param("platformCode", policyPlatform))
+                .andExpect(jsonPath("$.items[*].id").value(contains(id)));
+        mvc.perform(get(list).session(reader).param("platformCode", memberPlatform))
+                .andExpect(jsonPath("$.total").value(0));
+        mvc.perform(get(detail).session(reader))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.form.selectedPlatforms").value(contains(policyPlatform)));
+        mvc.perform(get(attachment).param("submissionVersion", "1").session(reader))
+                .andExpect(status().isOk());
+        mvc.perform(get(attachment).param("submissionVersion", "2").session(reader))
+                .andExpect(status().isNotFound());
+        mvc.perform(policyRequest(post("/api/policies/drafts"), reader).content(form.toString()))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("POLICY_PLATFORM_FORBIDDEN"));
+        mvc.perform(get(list).session(outsider)).andExpect(jsonPath("$.total").value(0));
+        mvc.perform(get(detail).session(outsider)).andExpect(status().isNotFound());
+        mvc.perform(get(attachment).param("submissionVersion", "1").session(outsider))
+                .andExpect(status().isNotFound());
+
+        assignPlatforms("market-owner", "BILLION:" + memberPlatform);
+        mvc.perform(get(detail).session(reader)).andExpect(status().isNotFound());
+        mvc.perform(get(attachment).param("submissionVersion", "1").session(reader))
+                .andExpect(status().isNotFound());
+        mvc.perform(get(list).session(owner)).andExpect(jsonPath("$.total").value(1));
+    }
+
+    @Test
+    void sharedPolicyPlatformOptionsExpandOnlyTheBillionPairAndDeduplicateMemberships()
+            throws Exception {
+        var reader = session("test-tenant", "market-options", "OPERATIONS");
+        assignPlatforms("market-options", "BILLION:PDD", "RETAIL:PDD");
+        var path = "/api/policies/platforms";
+        for (String usage : List.of("SUBMIT", "READ")) {
+            mvc.perform(get(path).param("usage", usage).session(reader))
+                    .andExpect(jsonPath("$[*].platformCode").value(contains("PDD", "PDD")));
+        }
+        var sharedOptions = get(path).param("usage", "SHARED").session(reader);
+        mvc.perform(sharedOptions)
+                .andExpect(status().isOk())
+                .andExpect(
+                        jsonPath("$[*].perspective")
+                                .value(contains("BILLION", "BILLION", "RETAIL")))
+                .andExpect(jsonPath("$[*].platformCode").value(contains("PDD", "TAOBAO", "PDD")));
+        assignPlatforms("market-options", "BILLION:TAOBAO");
+        mvc.perform(sharedOptions)
+                .andExpect(jsonPath("$[*].platformCode").value(contains("PDD", "TAOBAO", "PDD")));
+        mvc.perform(
+                        get(path)
+                                .param("usage", "SHARED")
+                                .session(session("test-tenant", "market-product", "PRODUCT_OPS")))
+                .andExpect(status().isForbidden());
     }
 
     @Test
@@ -2723,7 +4509,7 @@ class GoodsSyncIntegrationTest {
                 .andExpect(jsonPath("$").isEmpty());
         mvc.perform(get("/api/policies/platforms").param("usage", "READ").session(peer))
                 .andExpect(jsonPath("$[0].platformCode").value("PDD"));
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         var file = uploadChangeFile(owner, "政策.pdf");
         var form = attachmentPolicyForm(good, file);
         form.put("specialRemark", "本轮的政策");
@@ -2786,7 +4572,7 @@ class GoodsSyncIntegrationTest {
 
     @Test
     void seriesLimitsApplyToEveryCardAndToAccompanyingTimeChanges() throws Exception {
-        var first = importedGoodForEditing();
+        var first = putOnSale(importedGoodForEditing());
         var owner = session("test-tenant", "scope-operator", "OPERATIONS");
         assignPlatforms("scope-operator", "BILLION:PDD");
         var old =
@@ -2837,11 +4623,261 @@ class GoodsSyncIntegrationTest {
                 .andExpect(jsonPath("$.recordVersion").value(1));
     }
 
+    @Test
+    void temporarySubmitterUsesOwnApplicationAndCanResubmitAfterAnotherShift() throws Exception {
+        var primary = session("test-tenant", "shift-primary", "OPERATIONS");
+        var backup = session("test-tenant", "shift-backup", "OPERATIONS");
+        String team = "/api/admin/users/platform-assignments/BILLION/PDD";
+        String backupId = accountId("shift-backup");
+        int version =
+                jdbc.queryForObject(
+                        "SELECT version FROM platform_team WHERE tenant_key='test-tenant' AND perspective='BILLION' AND platform_code='PDD'",
+                        Integer.class);
+        var config = json.createObjectNode().put("expectedVersion", version);
+        var members = config.putArray("members");
+        members.addObject()
+                .put("userId", accountId("shift-primary"))
+                .put("memberKind", "SUBMITTER");
+        members.addObject().put("userId", backupId).put("memberKind", "BACKUP");
+        mvc.perform(policyRequest(put(team), admin).content(config.toString()))
+                .andExpect(status().isNoContent());
+        var form = attachmentPolicyForm(putOnSale(importedGoodForEditing()), "unused");
+        form.remove("attachmentInfo");
+        var primaryForm =
+                form.deepCopy()
+                        .put("startTime", "2099-12-01T00:00:00+08:00")
+                        .put("endTime", "2099-12-31T23:59:59+08:00");
+        String primaryPolicy = createPolicy(primary, primaryForm.toString()).path("id").asText();
+        mvc.perform(confirmedSubmission("/api/policies/" + primaryPolicy, primary, 1))
+                .andExpect(status().isOk());
+        mvc.perform(reviewRound(primaryPolicy, 2, 1, "APPROVE")).andExpect(status().isOk());
+        mvc.perform(policyRequest(post("/api/policies/drafts"), backup).content(form.toString()))
+                .andExpect(status().isForbidden());
+
+        var start =
+                json.createObjectNode()
+                        .put("expectedVersion", version + 1)
+                        .put("backupUserId", backupId)
+                        .put("endAt", "2099-01-01T18:00:00");
+        mvc.perform(policyRequest(post(team + "/delegations"), admin).content(start.toString()))
+                .andExpect(status().isNoContent());
+        mvc.perform(get("/api/policies/platforms").session(backup))
+                .andExpect(jsonPath("$[*].platformCode").value(contains("PDD")));
+        mvc.perform(get("/api/policies/platforms").session(primary))
+                .andExpect(jsonPath("$").isEmpty());
+        mvc.perform(get("/api/policies/" + primaryPolicy).session(backup))
+                .andExpect(status().isNotFound());
+        mvc.perform(get("/api/policies/time-adjustments/options").session(backup))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$").isEmpty());
+        var atEnd = java.time.LocalDateTime.parse(start.path("endAt").asText());
+        var pdd = new com.company.policy.dto.ChannelPlatform("BILLION", "PDD");
+        assertThat(
+                        submissionPlatforms.effectiveAssigned(
+                                "test-tenant", Long.parseLong(backupId), atEnd))
+                .containsExactly(pdd);
+        assertThat(
+                        submissionPlatforms.effectiveAssigned(
+                                "test-tenant", Long.parseLong(backupId), atEnd.plusSeconds(1)))
+                .isEmpty();
+        assertThat(
+                        submissionPlatforms.effectiveAssigned(
+                                "test-tenant",
+                                Long.parseLong(accountId("shift-primary")),
+                                atEnd.plusSeconds(1)))
+                .containsExactly(pdd);
+        var combined = form.deepCopy();
+        combined.withArray("selectedPlatforms").add("TAOBAO");
+        combined.remove("goodsForm");
+        mvc.perform(
+                        policyRequest(post("/api/policies/drafts"), backup)
+                                .content(combined.toString()))
+                .andExpect(status().isForbidden());
+        String id = createPolicy(backup, form.toString()).path("id").asText();
+        String path = "/api/policies/" + id;
+        var stale = confirmedSubmission(path, backup, 1);
+        var history =
+                mvc.perform(get(team + "/delegations").session(admin))
+                        .andExpect(status().isOk())
+                        .andReturn();
+        String shift =
+                json.readTree(history.getResponse().getContentAsByteArray())
+                        .get(0)
+                        .path("id")
+                        .asText();
+        var end =
+                policyRequest(post(team + "/delegations/" + shift + "/end"), admin)
+                        .content(
+                                json.createObjectNode()
+                                        .put("expectedVersion", version + 2)
+                                        .toString());
+        assertSubmissionDuringHandoverIsRejected(end, stale);
+        mvc.perform(get(path).session(backup)).andExpect(jsonPath("$.recordVersion").value(1));
+        start.put("expectedVersion", version + 3);
+        mvc.perform(policyRequest(post(team + "/delegations"), admin).content(start.toString()))
+                .andExpect(status().isNoContent());
+        mvc.perform(confirmedSubmission(path, backup, 1)).andExpect(status().isOk());
+        mvc.perform(reviewRound(id, 2, 1, "REJECT")).andExpect(status().isOk());
+        // 将 H2 中的当班时间调整为已经自然到期，验证没有后台清理也会立即切回主办。
+        jdbc.update(
+                "UPDATE platform_delegation SET started_at='2020-01-01 10:00:00',end_at='2020-01-01 12:00:00' WHERE backup_user_id=? AND ended_at IS NULL",
+                backupId);
+        mvc.perform(get("/api/policies/platforms").session(primary))
+                .andExpect(jsonPath("$[*].platformCode").value(contains("PDD")));
+        mvc.perform(get(path + "/submission-preview").param("recordVersion", "3").session(backup))
+                .andExpect(status().isForbidden());
+        start.put("expectedVersion", version + 4);
+        mvc.perform(policyRequest(post(team + "/delegations"), admin).content(start.toString()))
+                .andExpect(status().isNoContent());
+        // 模拟上一轮修改待办完成时刚刚跨过替班截止，检查整轮写入和待办一起回滚。
+        doReturn(atEnd).when(policyTimes).now();
+        PolicyReviewWorkflow workflowSpy = AopTestUtils.getUltimateTargetObject(submissionWorkflow);
+        doAnswer(
+                        invocation -> {
+                            var stage = invocation.callRealMethod();
+                            assertThat(
+                                            jdbc.queryForObject(
+                                                    "SELECT COUNT(*) FROM policy_review_delivery WHERE policy_id=? AND version=2",
+                                                    Integer.class,
+                                                    id))
+                                    .isPositive();
+                            doReturn(atEnd.plusSeconds(1)).when(policyTimes).now();
+                            return stage;
+                        })
+                .doCallRealMethod()
+                .when(workflowSpy)
+                .submitted(any(), any(), any());
+        mvc.perform(confirmedSubmission(path, backup, 3))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("POLICY_PLATFORM_FORBIDDEN"));
+        mvc.perform(get(path).session(backup)).andExpect(jsonPath("$.recordVersion").value(3));
+        for (var table :
+                List.of(
+                        "policy_round_platform",
+                        "policy_goods_detail",
+                        "policy_audit_log",
+                        "policy_review_round",
+                        "policy_review_delivery")) {
+            assertThat(
+                            jdbc.queryForObject(
+                                    "SELECT COUNT(*) FROM "
+                                            + table
+                                            + " WHERE policy_id=? AND version=2",
+                                    Integer.class,
+                                    id))
+                    .as(table)
+                    .isZero();
+        }
+        start.put("expectedVersion", version + 5).put("endAt", "2099-01-01T19:00:00");
+        mvc.perform(policyRequest(post(team + "/delegations"), admin).content(start.toString()))
+                .andExpect(status().isNoContent());
+        mvc.perform(confirmedSubmission(path, backup, 3)).andExpect(status().isOk());
+        assertThat(
+                        jdbc.queryForObject(
+                                "SELECT applicant_id FROM policy_apply WHERE id=?",
+                                String.class,
+                                id))
+                .isEqualTo(backupId);
+        assertThat(
+                        jdbc.queryForObject(
+                                "SELECT current_version FROM policy_apply WHERE id=?",
+                                Integer.class,
+                                id))
+                .isEqualTo(2);
+    }
+
+    @Test
+    void expiredBackupCanWithdrawOwnRoundAndResubmitOnlyStillAssignedPlatforms() throws Exception {
+        session("test-tenant", "both-primary", "OPERATIONS");
+        var backup = session("test-tenant", "both-backup", "OPERATIONS");
+        assignPlatforms("both-primary", "BILLION:PDD");
+        assignPlatforms("both-backup", "BILLION:TAOBAO");
+        var backupId = accountId("both-backup");
+        jdbc.update(
+                "INSERT INTO user_platform_assignment(tenant_key,perspective,platform_code,user_id,member_kind) VALUES('test-tenant','BILLION','PDD',?,'BACKUP')",
+                backupId);
+        jdbc.update(
+                """
+                INSERT INTO platform_delegation(tenant_key,perspective,platform_code,primary_user_id,
+                 primary_user_name,backup_user_id,backup_user_name,started_by,started_by_name,started_at,end_at)
+                VALUES('test-tenant','BILLION','PDD',?,'主办',?,'备班',?,'管理员','2020-01-01 08:00:00','2099-01-01 18:00:00')
+                """,
+                accountId("both-primary"),
+                backupId,
+                accountId("admin"));
+        var form = attachmentPolicyForm(putOnSale(importedGoodForEditing()), "unused");
+        form.remove("attachmentInfo");
+        form.withArray("selectedPlatforms").add("TAOBAO");
+        var assignments =
+                ((ObjectNode) form.at("/goodsForm/cards/0")).withArray("platformAssignments");
+        assignments.addObject().put("platformCode", "TAOBAO").put("planKey", "fixed");
+        String id = createPolicy(backup, form.toString()).path("id").asText();
+        String path = "/api/policies/" + id;
+        mvc.perform(confirmedSubmission(path, backup, 1)).andExpect(status().isOk());
+        jdbc.update(
+                "UPDATE platform_delegation SET end_at='2020-02-01 08:00:00' WHERE backup_user_id=?",
+                backupId);
+        mvc.perform(
+                        policyRequest(post(path + "/withdraw"), backup)
+                                .content("{\"recordVersion\":2,\"submissionVersion\":1}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("WITHDRAWN"));
+        form.put("recordVersion", 3);
+        mvc.perform(policyRequest(put(path + "/draft"), backup).content(form.toString()))
+                .andExpect(status().isForbidden());
+        form.putArray("selectedPlatforms").add("TAOBAO");
+        assignments.remove(0);
+        mvc.perform(policyRequest(put(path + "/draft"), backup).content(form.toString()))
+                .andExpect(status().isOk());
+        mvc.perform(confirmedSubmission(path, backup, 4)).andExpect(status().isOk());
+        var platformsByRound =
+                "SELECT platform_code FROM policy_round_platform WHERE policy_id=? AND version=? ORDER BY platform_code";
+        assertThat(jdbc.queryForList(platformsByRound, String.class, id, 1))
+                .containsExactly("PDD", "TAOBAO");
+        assertThat(jdbc.queryForList(platformsByRound, String.class, id, 2))
+                .containsExactly("TAOBAO");
+    }
+
     private String accountId(String openId) {
         return jdbc.queryForObject(
                 "SELECT id FROM user_info WHERE tenant_key='test-tenant' AND open_id=?",
                 String.class,
                 openId);
+    }
+
+    private void assertSubmissionDuringHandoverIsRejected(
+            MockHttpServletRequestBuilder endShift, MockHttpServletRequestBuilder submit)
+            throws Exception {
+        var worker = Executors.newSingleThreadExecutor();
+        var started = new CountDownLatch(1);
+        try {
+            var pending =
+                    new TransactionTemplate(transactions)
+                            .execute(
+                                    transaction -> {
+                                        try {
+                                            mvc.perform(endShift).andExpect(status().isNoContent());
+                                            // 提交请求与尚未提交的交班事务同时存在，须在交班完成后取最新资格。
+                                            var attempt =
+                                                    worker.submit(
+                                                            () -> {
+                                                                started.countDown();
+                                                                return mvc.perform(submit)
+                                                                        .andReturn()
+                                                                        .getResponse()
+                                                                        .getStatus();
+                                                            });
+                                            assertThat(started.await(10, TimeUnit.SECONDS))
+                                                    .isTrue();
+                                            return attempt;
+                                        } catch (Exception e) {
+                                            throw new IllegalStateException(e);
+                                        }
+                                    });
+            assertThat(pending.get(10, TimeUnit.SECONDS)).isEqualTo(403);
+        } finally {
+            worker.shutdownNow();
+        }
     }
 
     @Test
@@ -2896,7 +4932,7 @@ class GoodsSyncIntegrationTest {
 
     @Test
     void applicantConfirmsPlatformHistoryAcrossOwnersWithinTheSameChannel() throws Exception {
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         var owner = session("test-tenant", "platform-owner", "OPERATIONS");
         assignPlatforms("platform-owner", "RETAIL:JD", "RETAIL:PDD", "BILLION:PDD");
         var colleague = session("test-tenant", "platform-colleague", "OPERATIONS");
@@ -2904,7 +4940,10 @@ class GoodsSyncIntegrationTest {
         form.remove("attachmentInfo");
         form.put("startTime", "2020-01-01T00:00:00+08:00");
         form.put("endTime", "2099-11-30T18:00:00+08:00");
-        form.put("perspective", "RETAIL").put("verifyType", "SALES").put("estimated", false);
+        form.put("perspective", "RETAIL")
+                .put("verifyType", "SALES")
+                .put("estimated", false)
+                .put("contentScene", false);
         form.putArray("sceneTypes").add("NATIONAL_SUB");
         form.putArray("selectedPlatforms").add("JD");
         var card = (ObjectNode) form.path("goodsForm").path("cards").get(0);
@@ -3002,7 +5041,7 @@ class GoodsSyncIntegrationTest {
 
     @Test
     void appliesApprovedRoundsAtTheirOwnStartAndThroughTheLastSecond() throws Exception {
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         var owner = session("test-tenant", "coverage-owner", "OPERATIONS");
         assignPlatforms("coverage-owner", "BILLION:PDD", "BILLION:TAOBAO");
         var outside = session("other-tenant", "coverage-external", "ADMIN");
@@ -3052,11 +5091,11 @@ class GoodsSyncIntegrationTest {
     }
 
     @Test
-    void concurrentApprovalsRecheckTheSameConfigAcrossColorsAndPreserveBothRounds()
-            throws Exception {
-        var black = importedGoodForEditing();
+    void concurrentApprovalsRecheckTheSameGoodsAndPreserveBothRounds() throws Exception {
+        var black = putOnSale(importedGoodForEditing());
         jdbc.update("INSERT INTO color_dict (color_name) VALUES ('白色')");
         var product = (ObjectNode) editBody(black).path("product");
+        product.put("name", "Find X8 白色 16+512").put("policyName", "Find X8 16+512");
         product.put(
                 "colorId",
                 jdbc.queryForObject(
@@ -3072,8 +5111,8 @@ class GoodsSyncIntegrationTest {
         var owner = session("test-tenant", "decision-race", "OPERATIONS");
         assignPlatforms("decision-race", "BILLION:PDD");
         var ids = new ArrayList<String>();
-        for (var good : List.of(black, white)) {
-            var form = attachmentPolicyForm(good, UUID.randomUUID().toString());
+        for (int i = 0; i < 2; i++) {
+            var form = attachmentPolicyForm(black, UUID.randomUUID().toString());
             form.remove("attachmentInfo");
             ((ObjectNode) form.at("/goodsForm/cards/0")).put("cardType", "SPECIFIED");
             form.put("startTime", "2099-03-01T00:00:00+08:00")
@@ -3142,6 +5181,26 @@ class GoodsSyncIntegrationTest {
                             .addObject()
                             .put("through", scope.path("segments").get(0).path("through").asText());
             decision.set("scope", scope.path("scope"));
+            decision.put("choice", "SELECT")
+                    .putArray("selectedPolicyIds")
+                    .add(Long.parseLong(approved));
+            mvc.perform(policyRequest(post(path + "/submit"), owner).content(body.toString()))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+            decision.remove("selectedPolicyIds");
+            decision.put("choice", "CHOOSE_ONE").put("policyId", Long.parseLong(approved));
+            mvc.perform(policyRequest(post(path + "/submit"), owner).content(body.toString()))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+            decision.put("policyId", approved);
+            var numericScope = (ObjectNode) scope.path("scope").deepCopy();
+            numericScope.put("goodsId", numericScope.path("goodsId").asLong());
+            decision.set("scope", numericScope);
+            mvc.perform(policyRequest(post(path + "/submit"), owner).content(body.toString()))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+            decision.set("scope", scope.path("scope"));
+            decision.remove("policyId");
             decision.put("choice", "RETURN_TO_EDIT");
             mvc.perform(policyRequest(post(path + "/submit"), owner).content(body.toString()))
                     .andExpect(status().isConflict())
@@ -3172,17 +5231,16 @@ class GoodsSyncIntegrationTest {
                                     .get(0)
                                     .asText())
                     .isEqualTo(approved);
-            for (var good : List.of(white, black))
-                mvc.perform(
-                                effectiveRequest(
-                                        good.path("id").asText(),
-                                        "PDD",
-                                        "2099-03-15T09:00:00+08:00"))
-                        .andExpect(jsonPath("$.policies.length()").value(1))
-                        .andExpect(jsonPath("$.policies[*].winner.id").value(contains(approved)));
+            mvc.perform(
+                            effectiveRequest(
+                                    black.path("id").asText(), "PDD", "2099-03-15T09:00:00+08:00"))
+                    .andExpect(jsonPath("$.policies[*].winner.id").value(contains(approved)));
+            mvc.perform(
+                            effectiveRequest(
+                                    white.path("id").asText(), "PDD", "2099-03-15T09:00:00+08:00"))
+                    .andExpect(jsonPath("$.policies").isEmpty());
 
-            var winningGood = first == 200 ? black : white;
-            var extra = attachmentPolicyForm(winningGood, UUID.randomUUID().toString());
+            var extra = attachmentPolicyForm(black, UUID.randomUUID().toString());
             extra.remove("attachmentInfo");
             ((ObjectNode) extra.at("/goodsForm/cards/0")).put("cardType", "SPECIFIED");
             extra.put("startTime", "2099-03-10T00:00:00+08:00")
@@ -3207,15 +5265,21 @@ class GoodsSyncIntegrationTest {
         }
     }
 
-    @Test
-    void retailSelectionsAreSavedPerPeriodAndRestoredAfterEachOverlap() throws Exception {
-        var good = importedGoodForEditing();
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void retailSelectionsAreSavedPerPeriodAndRestoredAfterEachOverlap(boolean noScenes)
+            throws Exception {
+        var good = putOnSale(importedGoodForEditing());
         var owner = session("test-tenant", "retail-segments", "OPERATIONS");
         assignPlatforms("retail-segments", "RETAIL:PDD");
         var form = attachmentPolicyForm(good, UUID.randomUUID().toString());
         form.remove("attachmentInfo");
-        form.put("perspective", "RETAIL").put("estimated", false).put("verifyType", "SALES");
-        form.putArray("sceneTypes").add("NATIONAL_SUB").add("LOCAL_SUB");
+        form.put("perspective", "RETAIL")
+                .put("estimated", false)
+                .put("contentScene", false)
+                .put("verifyType", "SALES");
+        var firstScenes = form.putArray("sceneTypes");
+        if (!noScenes) firstScenes.add("NATIONAL_SUB").add("LOCAL_SUB");
         var ids = new ArrayList<String>();
         for (var dates : List.of(List.of("01", "30"), List.of("10", "20"), List.of("15", "25"))) {
             form.put("startTime", "2099-06-" + dates.get(0) + "T00:00:00+08:00")
@@ -3313,15 +5377,23 @@ class GoodsSyncIntegrationTest {
     @Test
     void modelSummaryAndTimelineReadApprovedSnapshotsForAdminsIncludingOffSaleGoods()
             throws Exception {
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         var owner = session("test-tenant", "timeline-owner", "OPERATIONS");
         assignPlatforms("timeline-owner", "BILLION:PDD");
         var id =
                 coveragePolicy(
-                        owner, good, "2020-01-01", "2099-12-31", "2020-01-01 08:00:00", false);
+                        owner, good, "2020-01-01", "2099-12-31", "2020-01-02 08:00:00", false);
         mvc.perform(timelineRequest(good, "2020-01-01", "2099-12-31").session(admin))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.configurationGoodsCount").value(1))
+                .andExpect(
+                        jsonPath("$.configurationGoods[0].goodsId").value(good.path("id").asText()))
+                .andExpect(
+                        jsonPath("$.configurationGoods[0].goodsName")
+                                .value(good.path("goodsName").asText()))
+                .andExpect(
+                        jsonPath("$.configurationGoods[0].colorName")
+                                .value(good.path("colorName").asText()))
                 .andExpect(jsonPath("$.tracks").isEmpty());
         mvc.perform(reviewRound(id, 2, 1, "APPROVE")).andExpect(status().isOk());
         jdbc.update("UPDATE goods SET status=4 WHERE id=?", good.path("id").asLong());
@@ -3348,6 +5420,9 @@ class GoodsSyncIntegrationTest {
                                 .andExpect(jsonPath("$.tracks.length()").value(1))
                                 .andExpect(jsonPath("$.tracks[0].perspective").value("BILLION"))
                                 .andExpect(jsonPath("$.configurationGoodsCount").value(1))
+                                .andExpect(
+                                        jsonPath("$.configurationGoods[0].goodsId")
+                                                .value(good.path("id").asText()))
                                 .andExpect(jsonPath("$.tracks[0].policies[0].policyId").value(id))
                                 .andExpect(
                                         jsonPath(
@@ -3362,10 +5437,12 @@ class GoodsSyncIntegrationTest {
         assertThat(Instant.parse(planned.path("startAt").asText()))
                 .isEqualTo(Instant.parse(history.path("asOf").asText()).plusSeconds(1));
         assertThat(planned.path("adoptedAuditLogIds").get(0).asText()).isEqualTo(auditId);
-        assertThat(track.path("segments").get(0).path("excludedAuditLogIds").get(0).asText())
-                .isEqualTo(auditId);
-        assertThat(track.path("segments").get(1).path("adoptedAuditLogIds").get(0).asText())
-                .isEqualTo(auditId);
+        var actual = track.path("segments");
+        assertThat(actual.size()).isOne();
+        assertThat(actual.get(0).path("startAt").asText()).isEqualTo("2020-01-01T09:00:00+08:00");
+        assertThat(actual.get(0).path("endAt").isNull()).isTrue();
+        assertThat(actual.get(0).path("adoptedAuditLogIds").get(0).asText()).isEqualTo(auditId);
+        assertThat(actual.get(0).path("excludedAuditLogIds").size()).isZero();
         mvc.perform(
                         effectiveRequest(
                                 good.path("id").asText(), "PDD", history.path("asOf").asText()))
@@ -3404,10 +5481,11 @@ class GoodsSyncIntegrationTest {
     @Test
     void applicantTimelineFollowsCurrentChannelAssignmentsAcrossAuthorsAndMultiPlatformPolicies()
             throws Exception {
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         // 百亿整组提交后新增同配置商品，零售使用指定卡仅申报原商品。
         jdbc.update("INSERT INTO color_dict (color_name) VALUES ('白色')");
         var sibling = (ObjectNode) editBody(good).path("product");
+        sibling.put("name", "Find X8 白色 16+512").put("policyName", "Find X8 16+512");
         sibling.put(
                 "colorId",
                 jdbc.queryForObject(
@@ -3423,7 +5501,10 @@ class GoodsSyncIntegrationTest {
         mvc.perform(mutation(GOODS).content(sibling.toString())).andExpect(status().isCreated());
         var form = attachmentPolicyForm(good, "unused");
         form.remove("attachmentInfo");
-        form.put("perspective", "RETAIL").put("estimated", false).put("verifyType", "SALES");
+        form.put("perspective", "RETAIL")
+                .put("estimated", false)
+                .put("contentScene", false)
+                .put("verifyType", "SALES");
         form.put("startTime", "2020-01-01T09:00:00+08:00");
         form.putArray("sceneTypes").add("NATIONAL_SUB");
         form.withArray("selectedPlatforms").add("TAOBAO");
@@ -3452,6 +5533,12 @@ class GoodsSyncIntegrationTest {
                                 .andExpect(jsonPath("$.tracks[0].perspective").value("RETAIL"))
                                 .andExpect(jsonPath("$.tracks[0].platformCode").value("PDD"))
                                 .andExpect(jsonPath("$.configurationGoodsCount").value(2))
+                                .andExpect(
+                                        jsonPath("$.configurationGoods[*].colorName")
+                                                .value(
+                                                        contains(
+                                                                good.path("colorName").asText(),
+                                                                "白色")))
                                 .andExpect(
                                         jsonPath("$.tracks[0].goodsIds")
                                                 .value(contains(good.path("id").asText())))
@@ -3508,6 +5595,8 @@ class GoodsSyncIntegrationTest {
         mvc.perform(applicantTimelineRequest(good).session(viewer))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.configurationGoodsCount").value(0))
+                .andExpect(jsonPath("$.configurationGoods").isArray())
+                .andExpect(jsonPath("$.configurationGoods").isEmpty())
                 .andExpect(jsonPath("$.tracks").isEmpty());
         mvc.perform(applicantTimelineRequest(good).session(viewer).param("platformCode", "PDD"))
                 .andExpect(status().isForbidden());
@@ -3545,7 +5634,7 @@ class GoodsSyncIntegrationTest {
     @Test
     void approvedFuturePolicyAppearsInFutureAndMixedQueriesWithoutAdoptionHistory()
             throws Exception {
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         var owner = session("test-tenant", "scheduled-owner", "OPERATIONS");
         assignPlatforms("scheduled-owner", "BILLION:PDD");
         var today = LocalDate.now(java.time.ZoneId.of("Asia/Shanghai"));
@@ -3555,7 +5644,7 @@ class GoodsSyncIntegrationTest {
         form.put("startTime", month.plusDays(1) + "T00:00:00+08:00")
                 .put("endTime", month.plusDays(4) + "T00:00:00+08:00");
         var plan = (ObjectNode) form.at("/goodsForm/cards/0/subsidyPlans/0");
-        plan.put("fixedAmount", "100.00").put("maxSubsidyAmount", "200.00");
+        plan.put("fixedAmount", "100.00");
         var id = createPolicy(owner, form.toString()).path("id").asText();
         mvc.perform(confirmedSubmission("/api/policies/" + id, owner, 1))
                 .andExpect(status().isOk());
@@ -3578,9 +5667,12 @@ class GoodsSyncIntegrationTest {
                     .andExpect(jsonPath("$.tracks[0].policies[0].policyId").value(id))
                     .andExpect(jsonPath("$.tracks[0].policies[0].matchesQuery").value(true))
                     .andExpect(
+                            jsonPath("$.tracks[0].policies[0].selections[0].subsidy.fixedAmount")
+                                    .value("100.00"))
+                    .andExpect(
                             jsonPath(
                                             "$.tracks[0].policies[0].selections[0].subsidy.maxSubsidyAmount")
-                                    .value("200.00"))
+                                    .doesNotHaveJsonPath())
                     .andExpect(jsonPath("$.tracks[0].segments").isEmpty())
                     .andExpect(
                             jsonPath("$.tracks[0].plannedSegments[0].startAt")
@@ -3608,9 +5700,10 @@ class GoodsSyncIntegrationTest {
     @org.junit.jupiter.params.provider.ValueSource(strings = {"RETAIL", "BILLION"})
     void approvedAdjustmentEndsTheEntirePolicyAcrossProductsAndPlatforms(String channel)
             throws Exception {
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         jdbc.update("INSERT INTO color_dict (color_name) VALUES ('浅青色')");
         var product = (ObjectNode) editBody(good).path("product");
+        product.put("name", "Find X8 浅青色 16+512").put("policyName", "Find X8 16+512");
         product.put(
                 "colorId",
                 jdbc.queryForObject(
@@ -3629,7 +5722,7 @@ class GoodsSyncIntegrationTest {
         form.remove("attachmentInfo");
         form.put("perspective", channel);
         if ("RETAIL".equals(channel)) {
-            form.put("estimated", false).put("verifyType", "SALES");
+            form.put("estimated", false).put("contentScene", false).put("verifyType", "SALES");
             form.putArray("sceneTypes").add("NATIONAL_SUB");
         }
         form.put("startTime", "2099-03-01T00:00:00+08:00")
@@ -3680,6 +5773,15 @@ class GoodsSyncIntegrationTest {
                 .andExpect(status().isBadRequest());
         change.put("reason", "原活动整单结束");
         var target = (ObjectNode) change.path("target");
+        for (String field : List.of("policyId", "auditLogId")) {
+            change.set("target", target.deepCopy().put(field, target.path(field).asLong()));
+            mvc.perform(
+                            policyRequest(post(path + "/submission-preview"), owner)
+                                    .content(body.toString()))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        }
+        change.set("target", target);
         var validGoodsId = good.path("id").asText();
         target.put("policyId", id);
         mvc.perform(
@@ -3810,9 +5912,12 @@ class GoodsSyncIntegrationTest {
 
     @Test
     void applicantCanEndAnUnrelatedApprovedPolicyWithinAssignedPlatforms() throws Exception {
-        var oldGood = importedGoodForEditing();
+        var oldGood = putOnSale(importedGoodForEditing());
         var newProduct = (ObjectNode) editBody(oldGood).path("product");
-        newProduct.put("modelName", "另一款测试机型");
+        newProduct
+                .put("modelName", "另一款测试机型")
+                .put("name", "另一款测试机型 星耀黑 16+512")
+                .put("policyName", "另一款测试机型 16+512");
         var newGood =
                 json.readTree(
                         mvc.perform(mutation(GOODS).content(newProduct.toString()))
@@ -3837,7 +5942,10 @@ class GoodsSyncIntegrationTest {
         assignPlatforms("new-policy-owner", "BILLION:PDD", "RETAIL:JD");
         var form = attachmentPolicyForm(newGood, "unused");
         form.remove("attachmentInfo");
-        form.put("perspective", "RETAIL").put("verifyType", "SALES").put("estimated", false);
+        form.put("perspective", "RETAIL")
+                .put("verifyType", "SALES")
+                .put("estimated", false)
+                .put("contentScene", false);
         form.putArray("sceneTypes").add("NATIONAL_SUB");
         form.putArray("selectedPlatforms").add("JD");
         ((ObjectNode) form.at("/goodsForm/cards/0/platformAssignments/0"))
@@ -3923,7 +6031,7 @@ class GoodsSyncIntegrationTest {
     @Test
     void accompanyingRetailExtensionContinuesOneSelectionThroughTheOriginalDeadline()
             throws Exception {
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         var owner = session("test-tenant", "retail-continuation-owner", "OPERATIONS");
         assignPlatforms("retail-continuation-owner", "RETAIL:PDD");
         var form = attachmentPolicyForm(good, "unused");
@@ -3933,7 +6041,10 @@ class GoodsSyncIntegrationTest {
         var continuation = "2099-01-10T00:00:01+08:00";
         var mainEnd = "2099-01-13T00:00:00+08:00";
         var extendedEnd = "2099-01-14T00:00:00+08:00";
-        form.put("perspective", "RETAIL").put("estimated", false).put("verifyType", "ACTIVATION");
+        form.put("perspective", "RETAIL")
+                .put("estimated", false)
+                .put("contentScene", false)
+                .put("verifyType", "ACTIVATION");
         form.putArray("sceneTypes").add("NATIONAL_SUB");
         form.put("startTime", start).put("endTime", oldEnd);
         var original = createPolicy(owner, form.toString()).path("id").asText();
@@ -4087,7 +6198,7 @@ class GoodsSyncIntegrationTest {
     @Test
     void batchExtensionRequiresTheApprovedSourcesRoundProductsPlatformsAndPlanReferences()
             throws Exception {
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         var owner = session("test-tenant", "extension-source-snapshot", "OPERATIONS");
         assignPlatforms("extension-source-snapshot", "BILLION:PDD");
         var source =
@@ -4154,7 +6265,7 @@ class GoodsSyncIntegrationTest {
     @Test
     void batchExtensionsConfirmTheParentSiblingsAndOtherApprovedPoliciesInOneTransaction()
             throws Exception {
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         var owner = session("test-tenant", "batch-extension-owner", "OPERATIONS");
         session("test-tenant", "batch-transfer", "OPERATIONS");
         assignPlatforms("batch-extension-owner", "BILLION:PDD", "BILLION:TAOBAO");
@@ -4308,7 +6419,7 @@ class GoodsSyncIntegrationTest {
 
     @Test
     void directlyAdjustsMultiplePoliciesOnceAndKeepsTheSelectedExecutionPeriods() throws Exception {
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         var owner = session("test-tenant", "direct-adjust-owner", "OPERATIONS");
         var other = session("test-tenant", "direct-adjust-other", "OPERATIONS");
         assignPlatforms("direct-adjust-owner", "BILLION:PDD");
@@ -4410,7 +6521,7 @@ class GoodsSyncIntegrationTest {
 
     @Test
     void twoEarlyEndAdjustmentsAreApprovedTogetherWithTheirOwnTimesAndReasons() throws Exception {
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         var owner = session("test-tenant", "batch-end-owner", "OPERATIONS");
         var other = session("test-tenant", "batch-end-other", "OPERATIONS");
         assignPlatforms("batch-end-owner", "BILLION:PDD", "BILLION:TAOBAO");
@@ -4582,7 +6693,7 @@ class GoodsSyncIntegrationTest {
 
     @Test
     void standaloneAdjustmentsAuthorizeProofsAndKeepTheApprovedSnapshot() throws Exception {
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         var owner = session("test-tenant", "change-owner", "OPERATIONS");
         var other = session("test-tenant", "other-owner", "OPERATIONS");
         assignPlatforms("change-owner", "BILLION:PDD");
@@ -4627,6 +6738,11 @@ class GoodsSyncIntegrationTest {
                 json.readTree(preview.getResponse().getContentAsByteArray())
                         .path("confirmationToken")
                         .asText());
+        mvc.perform(policyRequest(post(endpoint), owner).content(body.toString()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$", aMapWithSize(2)))
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"))
+                .andExpect(jsonPath("$.message").isString());
         mvc.perform(
                         policyRequest(post(endpoint), owner)
                                 .header("Idempotency-Key", UUID.randomUUID().toString())
@@ -4813,6 +6929,8 @@ class GoodsSyncIntegrationTest {
             ObjectNode body,
             JsonNode preview,
             java.util.function.BiConsumer<JsonNode, ObjectNode> adjustChoice) {
+        if (preview.path("lateSubmission").path("required").asBoolean())
+            body.put("lateReason", "补录已开始的活动");
         var choices = body.putArray("decisions");
         for (var scope : preview.path("applicability").path("scopes")) {
             for (var segment : scope.path("segments")) {
@@ -4840,7 +6958,7 @@ class GoodsSyncIntegrationTest {
 
     @Test
     void uploadsBindsRestoresAndPreservesPolicyAttachmentsWithScopedDownloads() throws Exception {
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         var owner = session("test-tenant", "attachment-owner", "OPERATIONS");
         assignPlatforms("attachment-owner", "BILLION:PDD");
         var other = session("test-tenant", "attachment-other", "OPERATIONS");
@@ -4948,6 +7066,73 @@ class GoodsSyncIntegrationTest {
                 .andExpect(jsonPath("$.code").value("POLICY_AUDIT_NOT_FOUND"));
     }
 
+    @ParameterizedTest
+    @CsvSource({"false, 1", "true, 5"})
+    void fiveRejectedRoundsReferenceTheirOwnSubmissionAndOnlyStoreUploadedFiles(
+            boolean reuploadEachRound, int expectedFileCount) throws Exception {
+        var owner = session("test-tenant", "attachment-resubmit", "OPERATIONS");
+        assignPlatforms("attachment-resubmit", "BILLION:PDD");
+        var good = putOnSale(importedGoodForEditing());
+        long filesBefore = storedAttachmentFileCount();
+        String name = "政策说明.pdf";
+        String fileId = uploadChangeFile(owner, name);
+        var draft = createPolicy(owner, attachmentPolicyForm(good, fileId).toString());
+        String id = draft.required("id").asText();
+        String path = "/api/policies/" + id;
+        int recordVersion = draft.required("recordVersion").asInt();
+        var roundFiles = new ArrayList<String>();
+        for (int round = 1; round <= 5; round++) {
+            if (round > 1 && reuploadEachRound) fileId = uploadChangeFile(owner, name);
+            var form =
+                    attachmentPolicyForm(good, fileId)
+                            .put("recordVersion", recordVersion)
+                            .put("specialRemark", "第" + round + "轮说明");
+            mvc.perform(policyRequest(put(path + "/draft"), owner).content(form.toString()))
+                    .andExpect(status().isOk());
+            mvc.perform(confirmedSubmission(path, owner, recordVersion + 1))
+                    .andExpect(status().isOk());
+            mvc.perform(reviewRound(id, recordVersion + 2, round, "REJECT"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("REJECTED"));
+            recordVersion += 3;
+            roundFiles.add(fileId);
+        }
+
+        String history = "/api/admin/policies/" + id + "/audit-logs";
+        var result =
+                mvc.perform(get(history).session(admin))
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$.total").value(5))
+                        .andExpect(jsonPath("$.items.length()").value(5))
+                        .andReturn();
+        var logs = json.readTree(result.getResponse().getContentAsByteArray()).required("items");
+        for (int round = 1; round <= 5; round++) {
+            var log = logs.get(logs.size() - round);
+            String roundPath = history + "/" + log.required("id").asText();
+            String expectedFile = roundFiles.get(round - 1);
+            mvc.perform(get(roundPath).session(admin))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.log.submissionVersion").value(round))
+                    .andExpect(jsonPath("$.log.auditStatus").value("REJECTED"))
+                    .andExpect(jsonPath("$.snapshot.form.specialRemark").value("第" + round + "轮说明"))
+                    .andExpect(jsonPath("$.snapshot.form.attachmentInfo.length()").value(1))
+                    .andExpect(
+                            jsonPath("$.snapshot.form.attachmentInfo[0].id").value(expectedFile));
+            mvc.perform(get(roundPath + "/attachments/" + expectedFile + "/content").session(admin))
+                    .andExpect(status().isOk())
+                    .andExpect(content().bytes("%PDF-1.7".getBytes(StandardCharsets.UTF_8)));
+        }
+        assertThat(roundFiles.stream().distinct().count()).isEqualTo(expectedFileCount);
+        assertThat(storedAttachmentFileCount() - filesBefore).isEqualTo(expectedFileCount);
+    }
+
+    private long storedAttachmentFileCount() throws IOException {
+        try (var files = Files.walk(attachmentDirectory)) {
+            return files.filter(path -> path.endsWith("content") && Files.isRegularFile(path))
+                    .count();
+        }
+    }
+
     @Test
     void attachmentDeletionWaitsForBindingTransactionAndRejectsCommittedReference()
             throws Exception {
@@ -5025,7 +7210,7 @@ class GoodsSyncIntegrationTest {
 
     @Test
     void keepsSpecialRemarkInTheDraftAndSubmittedRound() throws Exception {
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         var owner = session("test-tenant", "remark-only-owner", "OPERATIONS");
         assignPlatforms("remark-only-owner", "BILLION:PDD");
         var form = attachmentPolicyForm(good, UUID.randomUUID().toString());
@@ -5113,7 +7298,7 @@ class GoodsSyncIntegrationTest {
     void rejectsDeletionAfterSubmissionOrWhenSubmissionHistoryExists() throws Exception {
         var owner = session("test-tenant", "draft-delete-history", "OPERATIONS");
         assignPlatforms("draft-delete-history", "BILLION:PDD");
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         for (String state : List.of("PENDING", "APPROVED", "REJECTED")) {
             String id = createPolicy(owner, "{\"perspective\":\"BILLION\"}").path("id").asText();
             jdbc.update(
@@ -5197,7 +7382,7 @@ class GoodsSyncIntegrationTest {
 
     @Test
     void draftDeletionAndSubmissionCannotBothSucceed() throws Exception {
-        var good = importedGoodForEditing();
+        var good = putOnSale(importedGoodForEditing());
         var owner = session("test-tenant", "draft-delete-race", "OPERATIONS");
         assignPlatforms("draft-delete-race", "BILLION:PDD");
         var form = attachmentPolicyForm(good, UUID.randomUUID().toString());
@@ -5307,7 +7492,10 @@ class GoodsSyncIntegrationTest {
     @Test
     void submittingAndDeletingTheSameProductCannotBothSucceed() throws Exception {
         var imported = importedGoodForEditing();
-        var product = ((ObjectNode) editBody(imported).path("product")).put("rom", "256GB");
+        var product =
+                ((ObjectNode) editBody(imported).path("product"))
+                        .put("rom", "256GB")
+                        .put("status", 1);
         var created =
                 mvc.perform(mutation(GOODS).content(product.toString()))
                         .andExpect(status().isCreated())
@@ -5322,7 +7510,7 @@ class GoodsSyncIntegrationTest {
                 "startTime":"2026-11-10T09:00:00+08:00","endTime":"2099-11-20T18:00:00+08:00",
                 "goodsForm":{"cards":[{"key":"specified","cardType":"SPECIFIED","followsOrderPlatforms":true,
                 "targets":[{"goodsId":"%s","spuId":"%s","ram":"16GB","rom":"256GB"}],
-                "subsidyPlans":[{"key":"ratio","subsidyMode":"RATIO","ratio":"9.25","priceBase":"POLICY_PRICE"}],
+                "subsidyPlans":[{"key":"ratio","subsidyMode":"RATIO","ratio":"9.25","priceBase":"POLICY_PRICE","maxSubsidyAmount":"120.00"}],
                 "platformAssignments":[{"platformCode":"PDD","planKey":"ratio","quantity":null}]}]}}
                 """
                         .formatted(goodsId, selected.path("spuId").asText());
@@ -5447,6 +7635,190 @@ class GoodsSyncIntegrationTest {
     }
 
     @Test
+    void persistsAllTextBeforeTheFinalConfigurationForAnUnlistedModel() throws Exception {
+        String model = "星河 Q7 (星图联名) 2+8";
+        String policy = model + " 12+512";
+        var source = goods(model + " 清风蓝 12+512", "Q7-NEW", "12+512", model, "星河系列", policy, null);
+        importForCleaning(List.of(source));
+        startClean(OPPO, null, false, 1);
+        cleaning.processNextBatch();
+
+        mvc.perform(get(GOODS).session(admin).param("keyword", "Q7-NEW"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].modelName").value(model))
+                .andExpect(jsonPath("$.items[0].policyName").value(policy))
+                .andExpect(jsonPath("$.items[0].seriesName").value("星河系列"))
+                .andExpect(jsonPath("$.items[0].ram").value("12GB"))
+                .andExpect(jsonPath("$.items[0].rom").value("512GB"))
+                .andExpect(jsonPath("$.items[0].status").value(2));
+        assertThat(jdbc.queryForObject("SELECT name FROM spu", String.class)).isEqualTo(model);
+    }
+
+    @Test
+    void importsAndReviewsTrailingAPoliciesAsASeparateCatalogModel() throws Exception {
+        String model = "Find X9s Pro";
+        String marked = "Find X9s Pro（A）";
+        String policy = "Find X9s Pro 12+256";
+        String title = "Find X9s Pro 白色 12+256";
+        String series = "FindX系列";
+        importForCleaning(
+                List.of(
+                        goods(title, "X9-STD", "12+256", model, series, policy, null),
+                        goods(title, "X9-AUTO", "12+256", model, series, policy + "A", null),
+                        goods(
+                                "Find X9s Pro 白色/星耀黑 12+256",
+                                "X9-REVIEW",
+                                "12+256",
+                                model,
+                                series,
+                                policy + "A",
+                                null)));
+        startClean(OPPO, null, false, 3);
+        cleaning.processNextBatch();
+
+        mvc.perform(get(GOODS).session(admin).param("keyword", "X9-STD"))
+                .andExpect(jsonPath("$.items[0].modelName").value(model));
+        var result =
+                mvc.perform(get(GOODS).session(admin).param("keyword", "X9-AUTO"))
+                        .andExpect(jsonPath("$.items[0].modelName").value(marked))
+                        .andExpect(jsonPath("$.items[0].goodsName").value(title))
+                        .andExpect(jsonPath("$.items[0].policyName").value(policy + "A"))
+                        .andExpect(jsonPath("$.items[0].ram").value("12GB"))
+                        .andExpect(jsonPath("$.items[0].rom").value("256GB"))
+                        .andReturn();
+        var auto = json.readTree(result.getResponse().getContentAsByteArray()).path("items").get(0);
+        String markedSpuId = auto.path("spuId").asText();
+        var edit = editBody(auto);
+        ((ObjectNode) edit.path("product")).put("modelName", marked + "\u00a0").put("status", 1);
+        mvc.perform(putGoods(GOODS + "/" + auto.path("id").asText(), edit))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.modelName").value(marked))
+                .andExpect(jsonPath("$.spuId").value(markedSpuId));
+
+        String path = SOURCES + "/" + sourceId("X9-REVIEW");
+        mvc.perform(get(path).session(admin))
+                .andExpect(jsonPath("$.candidate.modelName").value(marked))
+                .andExpect(jsonPath("$.candidate.suggestedAction").value("REVIEW"));
+        mvc.perform(mutation(path + "/review").content(sourceApproval(series, model, "12+256")))
+                .andExpect(status().isBadRequest());
+        mvc.perform(mutation(path + "/review").content(sourceApproval(series, marked, "12+256")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.result.status").value("MANUAL_PASSED"));
+
+        mvc.perform(get(GOODS).session(admin).param("keyword", marked))
+                .andExpect(jsonPath("$.total").value(2))
+                .andExpect(jsonPath("$.items[*].spuId", contains(markedSpuId, markedSpuId)));
+        assertThat(jdbc.queryForList("SELECT name FROM spu", String.class))
+                .containsExactlyInAnyOrder(model, marked);
+    }
+
+    @Test
+    void importsCompleteOnePlusModelsAndKeepsTheirVariantsAndSourceErrorsSeparate()
+            throws Exception {
+        String series = "一加Ace系列";
+        String base = "一加Ace5";
+        String model = "一加Ace5 至尊版";
+        String policy = model + " 16+256";
+        var sources =
+                List.of(
+                        goods(
+                                model + " 清风蓝 16+256",
+                                "ACE-BLUE",
+                                "16+256",
+                                model,
+                                series,
+                                policy,
+                                null),
+                        goods(
+                                model + " 幻影黑 16+256",
+                                "ACE-BLACK",
+                                "16+256",
+                                model,
+                                series,
+                                policy,
+                                null),
+                        goods(
+                                model + " 燃力钛 16+1T",
+                                "ACE-TB",
+                                "16+1T",
+                                model,
+                                series,
+                                model + " 16+1T",
+                                null),
+                        goods(
+                                base + " 清风蓝 16+256",
+                                "ACE-BASE",
+                                "16+256",
+                                base,
+                                series,
+                                base + " 16+256",
+                                null),
+                        goods(
+                                model + " 幻影黑 16+256",
+                                "ACE-BAD-MODEL",
+                                "16+256",
+                                base,
+                                series,
+                                policy,
+                                null),
+                        goods(
+                                model + " 幻影黑 16+256",
+                                "ACE-BAD-SKU",
+                                "12+256",
+                                model,
+                                series,
+                                policy,
+                                null));
+        importForCleaning(ONEPLUS, sources);
+        startClean(ONEPLUS, null, false, sources.size());
+        cleaning.processNextBatch();
+        assertThat(jdbc.queryForList("SELECT name FROM spu", String.class))
+                .containsExactlyInAnyOrder(base, model);
+        assertThat(jdbc.queryForObject("SELECT name FROM series", String.class)).isEqualTo(series);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM goods WHERE status=2", Integer.class))
+                .isEqualTo(4);
+        assertThat(
+                        jdbc.queryForList(
+                                """
+                SELECT c.color_name FROM goods g JOIN spu p ON p.id=g.spu_id JOIN color_dict c ON c.id=g.color_id
+                WHERE p.name=? AND g.ram='16GB' AND g.rom='256GB'
+                """,
+                                String.class,
+                                model))
+                .containsExactlyInAnyOrder("清风蓝", "幻影黑");
+        mvc.perform(get(GOODS).session(admin).param("keyword", "ACE-TB"))
+                .andExpect(jsonPath("$.items[0].modelName").value(model))
+                .andExpect(jsonPath("$.items[0].policyName").value(model + " 16+1T"))
+                .andExpect(jsonPath("$.items[0].rom").value("1024GB"))
+                .andExpect(jsonPath("$.items[0].edition").doesNotHaveJsonPath());
+        for (String number : List.of("ACE-BAD-MODEL", "ACE-BAD-SKU")) {
+            mvc.perform(get(SOURCES + "/" + sourceId(number)).session(admin))
+                    .andExpect(jsonPath("$.result.suggestedAction").value("CORRECT_SOURCE"))
+                    .andExpect(jsonPath("$.mappingStatus").value("UNMAPPED"));
+        }
+        var misplaced =
+                goods(
+                        model + " 星耀黑 16+256",
+                        "ACE-BAD-SERIES",
+                        "16+256",
+                        model,
+                        "另一系列",
+                        policy,
+                        null);
+        importForCleaning(ONEPLUS, List.of(misplaced));
+        startClean(ONEPLUS, null, false, 1);
+        cleaning.processNextBatch();
+        String path = SOURCES + "/" + sourceId(misplaced.goodsNo());
+        mvc.perform(get(path).session(admin))
+                .andExpect(jsonPath("$.result.suggestedAction").value("CORRECT_SOURCE"))
+                .andExpect(jsonPath("$.mappingStatus").value("UNMAPPED"));
+        mvc.perform(mutation(path + "/review").content(sourceApproval("另一系列", model, "16+256")))
+                .andExpect(status().isBadRequest());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM goods", Integer.class)).isEqualTo(4);
+    }
+
+    @Test
     void cleansRealNameShapesAndReviewsConflictsAndExclusions() throws Exception {
         importForCleaning(
                 List.of(
@@ -5467,14 +7839,14 @@ class GoodsSyncIntegrationTest {
                                 "A5 活力版 8+256",
                                 null),
                         goods(
-                                "A5 活力版 琥珀黑 12+256",
+                                "A5 活力版 琥珀黑 8+128",
                                 "A5-H3",
                                 "12+256",
                                 "A5 活力版",
                                 "A系列",
                                 "A5 活力版 12+256",
                                 null),
-                        goods("A11 暮辰紫 8+256", "A11-Z", "6+256", "A11", "A系列", "A116+256", null),
+                        goods("A11 暮辰紫 8+256", "A11-Z", "8+256", "A11", "A系列", "A11 6+256", null),
                         goods(
                                 "Reno16 星河紫 12+256 简装版",
                                 "R16-Z",
@@ -5509,6 +7881,10 @@ class GoodsSyncIntegrationTest {
                 .andExpect(jsonPath("$.status").value("COMPLETED"))
                 .andExpect(jsonPath("$.resultCounts.AUTO_PASSED").value(3))
                 .andExpect(jsonPath("$.resultCounts.REVIEW_REQUIRED").value(4));
+        mvc.perform(get(GOODS).session(admin).param("keyword", "A5-H3"))
+                .andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].ram").value("12GB"))
+                .andExpect(jsonPath("$.items[0].rom").value("256GB"));
         mvc.perform(
                         get("/api/admin/catalog/cleaning/results")
                                 .session(admin)
@@ -5516,7 +7892,8 @@ class GoodsSyncIntegrationTest {
                                 .param("status", "REVIEW_REQUIRED"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.total").value(1))
-                .andExpect(jsonPath("$.items[0].issueCode").value("SPEC_CONFLICT"));
+                .andExpect(jsonPath("$.items[0].suggestedAction").value("CORRECT_SOURCE"))
+                .andExpect(jsonPath("$.items[0].spec").value("6GB+256GB"));
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM color_dict", Integer.class)).isOne();
         long excluded = sourceId("R12-X");
         mvc.perform(get(SOURCES + "/" + excluded).session(admin))
@@ -5535,29 +7912,20 @@ class GoodsSyncIntegrationTest {
         long shortPack = sourceId("R16-Z");
         mvc.perform(get(SOURCES + "/" + shortPack).session(admin))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.candidate.colorName").value("星河紫"))
-                .andExpect(
-                        jsonPath("$.candidate.displayGoodsName").value("Reno16 星河紫 12+256（简装版）"));
+                .andExpect(jsonPath("$.result.suggestedAction").value("CORRECT_SOURCE"))
+                .andExpect(jsonPath("$.original.goodsField1").value("Reno16 12+256 简装"));
         mvc.perform(
                         mutation(SOURCES + "/" + shortPack + "/review")
                                 .content(
                                         """
                 {"recordVersion":1,"decision":"APPROVE",
-                 "target":{"seriesName":"Reno系列","modelName":"Reno16","spec":"12GB+256GB 简装版","colorName":"星河紫"}}
+                 "target":{"seriesName":"Reno系列","modelName":"Reno16","spec":"12GB+256GB","colorName":"星河紫"}}
                 """))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.result.status").value("MANUAL_PASSED"))
-                .andExpect(jsonPath("$.goodsId").isString())
-                .andExpect(jsonPath("$.reviewedBy").isString())
-                .andExpect(jsonPath("$.reviewReason").value("审核通过"));
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("CATALOG_CLEAN_INVALID_REQUEST"));
         mvc.perform(get(GOODS).session(admin).param("keyword", "R16-Z"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.total").value(1))
-                .andExpect(jsonPath("$.items[0].productNo").value("R16-Z"))
-                .andExpect(jsonPath("$.items[0].status").value(1))
-                .andExpect(jsonPath("$.items[0].edition").value("简装版"))
-                .andExpect(jsonPath("$.items[0].goodsName").value("Reno16 星河紫 12+256 简装版"))
-                .andExpect(jsonPath("$.items[0].policyName").value("Reno16 12+256 简装"));
+                .andExpect(jsonPath("$.total").value(0));
         assertThat(
                         jdbc.queryForObject(
                                 "SELECT COUNT(*) FROM catalog_operation_log WHERE entity_type = 'CLEAN_JOB' OR action_type LIKE 'CLEAN_%'",
@@ -5579,12 +7947,12 @@ class GoodsSyncIntegrationTest {
         importForCleaning(
                 List.of(
                         goods(
-                                "K10 星耀黑 12+256-活力版",
+                                "K10活力版 星耀黑 12+256",
                                 "K10-H",
                                 "12+256",
                                 "K10活力版",
                                 "K系列",
-                                "K10 12+256",
+                                "K10活力版 12+256",
                                 null)));
         mvc.perform(cleanRequest(OPPO, null, false, 2, "stale"))
                 .andExpect(status().isConflict())
@@ -5656,7 +8024,7 @@ class GoodsSyncIntegrationTest {
                                 "12+512",
                                 "Reno17",
                                 "Reno系列",
-                                "Reon17 12+256",
+                                "Reno17 12+256",
                                 null),
                         goods(
                                 "Reno17 冰月白 12+512",
@@ -5664,7 +8032,7 @@ class GoodsSyncIntegrationTest {
                                 "12+512",
                                 "Reno17",
                                 "Reno系列",
-                                "Reon17 Pro 12+512",
+                                "Reno17 Pro 12+512",
                                 null),
                         goods(
                                 "Reno17 12+512 蓝/紫",
@@ -5672,7 +8040,7 @@ class GoodsSyncIntegrationTest {
                                 "12+512",
                                 "Reno17",
                                 "Reno系列",
-                                null,
+                                "Reno17 12+512",
                                 null),
                         goods(
                                 "Reno17（奇遇喵）",
@@ -5688,7 +8056,7 @@ class GoodsSyncIntegrationTest {
                                 "12+512",
                                 "Reno17",
                                 "Reno系列",
-                                null,
+                                "Reno17 12+512",
                                 null),
                         goods(
                                 "Reno17 12+512 蓝/紫",
@@ -5696,7 +8064,7 @@ class GoodsSyncIntegrationTest {
                                 "12+512",
                                 "Reno17",
                                 "Reno系列",
-                                "Reon17 12+512",
+                                "Reno17 12+512",
                                 null)));
         String initial = startClean(OPPO, null, false, 8);
         cleaning.processNextBatch();
@@ -5716,20 +8084,22 @@ class GoodsSyncIntegrationTest {
                                 .session(admin)
                                 .param("brandName", OPPO)
                                 .param("includeReviews", "true"))
-                .andExpect(jsonPath("$.eligible").value(5));
-        String rerun = startClean(OPPO, null, true, 5);
+                .andExpect(jsonPath("$.eligible").value(7));
+        String rerun = startClean(OPPO, null, true, 7);
         assertThat(rerun).isNotEqualTo(initial);
         cleaning.processNextBatch();
         mvc.perform(get(SOURCES + "/" + sourceId("ALIAS")).session(admin))
-                .andExpect(jsonPath("$.result.status").value("AUTO_PASSED"))
-                .andExpect(jsonPath("$.result.modelName").value("Reno17"))
+                .andExpect(jsonPath("$.result.suggestedAction").value("CORRECT_SOURCE"))
+                .andExpect(jsonPath("$.result.modelName").value("Reon17"))
                 .andExpect(jsonPath("$.result.colorName").value("冰月白"))
                 .andExpect(jsonPath("$.original.goodsField1").value("Reon17 12+512"));
         mvc.perform(get(SOURCES + "/" + sourceId("ALIAS-PRO")).session(admin))
-                .andExpect(jsonPath("$.result.status").value("AUTO_PASSED"))
+                .andExpect(jsonPath("$.result.suggestedAction").value("CORRECT_SOURCE"))
+                .andExpect(jsonPath("$.result.modelName").value("Reon17 Pro"))
                 .andExpect(jsonPath("$.result.colorName").value("初雪白"));
         mvc.perform(get(SOURCES + "/" + sourceId("SPEC-CONFLICT")).session(admin))
-                .andExpect(jsonPath("$.result.issueCode").value("SPEC_CONFLICT"))
+                .andExpect(jsonPath("$.result.suggestedAction").value("CORRECT_SOURCE"))
+                .andExpect(jsonPath("$.result.spec").value("12GB+256GB"))
                 .andExpect(jsonPath("$.result.colorName").value("月夜黑"));
         mvc.perform(get(SOURCES + "/" + sourceId("OTHER-MODEL")).session(admin))
                 .andExpect(jsonPath("$.result.status").value("REVIEW_REQUIRED"))
@@ -5747,7 +8117,7 @@ class GoodsSyncIntegrationTest {
                 .andExpect(jsonPath("$.result.status").value("MANUAL_PASSED"))
                 .andExpect(jsonPath("$.result.recordVersion").value(2));
         mvc.perform(get(CLEANING + "/jobs/" + rerun).session(admin))
-                .andExpect(jsonPath("$.total").value(5));
+                .andExpect(jsonPath("$.total").value(7));
     }
 
     private MockHttpServletRequestBuilder cleanRequest(
@@ -5773,7 +8143,7 @@ class GoodsSyncIntegrationTest {
     }
 
     @Test
-    void includesCommittedGoodsAfterEndingAnIncompleteImport() throws Exception {
+    void incompleteOrCancelledImportsNeverEnterTheCleaningPool() throws Exception {
         String importId = start(OPPO, UUID.randomUUID().toString());
         when(upstream.queryPage(any()))
                 .thenReturn(new JackyunGoodsPage(OPPO, List.of(ORIGINAL), CURSOR))
@@ -5782,15 +8152,29 @@ class GoodsSyncIntegrationTest {
         step(importId);
         assertThat(state(importId)).isEqualTo("PAUSED");
         mvc.perform(get(CLEANING + "/preview").session(admin).param("brandName", OPPO))
-                .andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.total").value(0))
                 .andExpect(jsonPath("$.eligible").value(0));
         mvc.perform(control(importId, "cancel", version(importId))).andExpect(status().isOk());
         mvc.perform(get(CLEANING + "/preview").session(admin).param("brandName", OPPO))
-                .andExpect(jsonPath("$.eligible").value(1));
-        startClean(OPPO, null, false, 1);
-        cleaning.processNextBatch();
-        mvc.perform(get(SOURCES + "/" + sourceId("SAMPLE")).session(admin))
-                .andExpect(jsonPath("$.result.status").value("REVIEW_REQUIRED"));
+                .andExpect(jsonPath("$.total").value(0))
+                .andExpect(jsonPath("$.eligible").value(0));
+        mvc.perform(cleanRequest(OPPO, null, false, 1, "after-cancel"))
+                .andExpect(status().isConflict());
+        mvc.perform(get(CLEANING + "/results").session(admin))
+                .andExpect(jsonPath("$.total").value(0));
+        mvc.perform(get(SOURCES).session(admin)).andExpect(jsonPath("$.total").value(0));
+        assertThat(stageRows(importId)).isZero();
+    }
+
+    private int stageRows(String jobId) {
+        return jdbc.queryForObject(
+                "SELECT COUNT(*) FROM goods_sync_stage_item WHERE job_id=?", Integer.class, jobId);
+    }
+
+    private java.util.Map<String, Object> sourceState(long id) {
+        return jdbc.queryForMap(
+                "SELECT goods_name, goods_no, sku_name, cate_name, goods_field1, goods_field4, gmt_modified, last_seen_job_id, record_version, clean_status, mapping_status, goods_id FROM source_goods_item WHERE id=?",
+                id);
     }
 
     private static String testSku(String goodsNo) {
@@ -5823,10 +8207,14 @@ class GoodsSyncIntegrationTest {
     }
 
     private String importForCleaning(List<Goods> goods) throws Exception {
-        String id = start(OPPO, UUID.randomUUID().toString());
+        return importForCleaning(OPPO, goods);
+    }
+
+    private String importForCleaning(String brand, List<Goods> goods) throws Exception {
+        String id = start(brand, UUID.randomUUID().toString());
         when(upstream.queryPage(any()))
-                .thenReturn(new JackyunGoodsPage(OPPO, goods, CURSOR))
-                .thenReturn(new JackyunGoodsPage(OPPO, List.of(), CURSOR));
+                .thenReturn(new JackyunGoodsPage(brand, goods, CURSOR))
+                .thenReturn(new JackyunGoodsPage(brand, List.of(), CURSOR));
         step(id);
         step(id);
         return id;

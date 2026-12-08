@@ -13,7 +13,6 @@ public record ApplicantCatalogResponse(
         String seriesName,
         String spuId,
         String modelName,
-        String edition,
         String ram,
         String rom,
         String goodsName,
@@ -29,7 +28,6 @@ public record ApplicantCatalogResponse(
                 goods.seriesName(),
                 Long.toString(goods.spuId()),
                 goods.modelName(),
-                goods.edition(),
                 goods.ram(),
                 goods.rom(),
                 goods.goodsName(),
@@ -42,22 +40,13 @@ public record ApplicantCatalogResponse(
             List<SeriesOption> series,
             List<ModelOption> models,
             List<Configuration> configurations) {
-        public static Options from(
-                List<CatalogConfiguration> rows, Long brandId, Long seriesId, Long spuId) {
-            var byBrand =
-                    rows.stream()
-                            .filter(row -> brandId == null || brandId == row.brandId())
-                            .toList();
-            var bySeries =
-                    byBrand.stream()
-                            .filter(row -> seriesId == null || seriesId == row.seriesId())
-                            .toList();
+        public static Options from(List<CatalogConfiguration> rows) {
             return new Options(
                     rows.stream()
                             .map(row -> new Option(Long.toString(row.brandId()), row.brandName()))
                             .distinct()
                             .toList(),
-                    byBrand.stream()
+                    rows.stream()
                             .map(
                                     row ->
                                             new SeriesOption(
@@ -66,18 +55,16 @@ public record ApplicantCatalogResponse(
                                                     row.seriesName()))
                             .distinct()
                             .toList(),
-                    bySeries.stream()
+                    rows.stream()
                             .map(
                                     row ->
                                             new ModelOption(
                                                     Long.toString(row.spuId()),
                                                     Long.toString(row.seriesId()),
-                                                    row.modelName(),
-                                                    row.edition()))
+                                                    row.modelName()))
                             .distinct()
                             .toList(),
-                    bySeries.stream()
-                            .filter(row -> spuId == null || spuId == row.spuId())
+                    rows.stream()
                             .map(
                                     row ->
                                             new Configuration(
@@ -93,7 +80,7 @@ public record ApplicantCatalogResponse(
 
     public record SeriesOption(String id, String brandId, String name) {}
 
-    public record ModelOption(String id, String seriesId, String name, String edition) {}
+    public record ModelOption(String id, String seriesId, String name) {}
 
     public record Configuration(String spuId, String ram, String rom) {}
 }

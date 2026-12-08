@@ -44,6 +44,7 @@ export function createForm() {
     verifyType: 'SALES',
     scenes: ['NATIONAL_SUB'],
     estimated: false,
+    contentScene: false,
     startTime: '',
     endTime: '',
     remark: '',
@@ -59,6 +60,7 @@ export function changeChannel(form, channel) {
   form.verifyType = channel === 'RETAIL' ? 'SALES' : null
   form.scenes = channel === 'RETAIL' ? ['NATIONAL_SUB'] : null
   form.estimated = channel === 'RETAIL' ? false : null
+  form.contentScene = channel === 'RETAIL' ? false : null
 }
 export function changeSubsidy(subsidy, mode) {
   subsidy.mode = mode

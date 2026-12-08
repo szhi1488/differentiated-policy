@@ -16,10 +16,11 @@ public interface GoodsSyncJobMapper {
     String DUE =
             "status IN ('QUEUED', 'RUNNING') AND next_request_at <= CURRENT_TIMESTAMP "
                     + "AND (lease_until IS NULL OR lease_until <= CURRENT_TIMESTAMP)";
-    String OWNED =
+    String OWNER =
             "id = #{job.id} AND source_key = #{job.sourceKey} "
                     + "AND status = 'RUNNING' AND record_version = #{job.recordVersion} "
-                    + "AND worker_token = #{token} AND lease_until > CURRENT_TIMESTAMP";
+                    + "AND worker_token = #{token}";
+    String OWNED = OWNER + " AND lease_until > CURRENT_TIMESTAMP";
 
     @Select(
             "SELECT "
@@ -33,6 +34,14 @@ public interface GoodsSyncJobMapper {
 
     @Select("SELECT " + FIELDS + " FROM goods_sync_job WHERE " + SCOPE + " AND id = #{id}")
     GoodsSyncJob find(String sourceKey, long id);
+
+    @Select(
+            "SELECT "
+                    + FIELDS
+                    + " FROM goods_sync_job WHERE "
+                    + SCOPE
+                    + " AND id = #{id} FOR UPDATE")
+    GoodsSyncJob lockForControl(String sourceKey, long id);
 
     @Select(
             "SELECT "
@@ -72,14 +81,15 @@ public interface GoodsSyncJobMapper {
                     + " AND status = 'CANCELLED' AND error_code IS NOT NULL")
     Boolean coolingDown(String sourceKey);
 
+    // 领取时核对已读页数，防止较早选中任务的执行者用旧游标开工。
     @Update(
             """
         UPDATE goods_sync_job SET status = 'RUNNING', worker_token = #{token},
           lease_until = TIMESTAMPADD(SECOND, 90, CURRENT_TIMESTAMP),
           started_at = COALESCE(started_at, CURRENT_TIMESTAMP),
-          fencing_token = fencing_token + 1, record_version = record_version + 1
+          fencing_token = fencing_token + 1
         WHERE id = #{job.id} AND source_key = #{job.sourceKey}
-          AND record_version = #{job.recordVersion} AND
+          AND record_version = #{job.recordVersion} AND page_count = #{job.pageCount} AND
         """
                     + DUE)
     int claim(GoodsSyncJob job, String token);
@@ -94,10 +104,11 @@ public interface GoodsSyncJobMapper {
           page_count = page_count + 1, worker_token = NULL, lease_until = NULL,
           next_request_at = TIMESTAMPADD(SECOND, #{delaySeconds}, CURRENT_TIMESTAMP),
           finished_at = CASE WHEN #{status} = 'SUCCEEDED' THEN CURRENT_TIMESTAMP ELSE NULL END,
-          record_version = record_version + 1
+          record_version = record_version + CASE WHEN #{status} = 'SUCCEEDED' THEN 1 ELSE 0 END
         WHERE
         """
-                    + OWNED)
+                    + OWNER
+                    + " AND (#{status} = 'SUCCEEDED' OR lease_until > CURRENT_TIMESTAMP)")
     int advance(
             GoodsSyncJob job,
             String token,
@@ -116,18 +127,22 @@ public interface GoodsSyncJobMapper {
           record_version = record_version + 1
         WHERE
         """
-                    + OWNED)
-    int pause(GoodsSyncJob job, String token, String code, int delaySeconds);
+                    + OWNER
+                    + " AND (#{publishing} OR lease_until > CURRENT_TIMESTAMP)")
+    int pause(GoodsSyncJob job, String token, String code, int delaySeconds, boolean publishing);
 
     @Update(
             """
         UPDATE goods_sync_job SET status = #{status},
           error_code = CASE WHEN #{status} = 'CANCELLED' THEN error_code ELSE NULL END,
+          content_count = CASE WHEN #{status} = 'CANCELLED' THEN 0 ELSE content_count END,
           finished_at = CASE WHEN #{status} = 'CANCELLED' THEN CURRENT_TIMESTAMP ELSE NULL END,
+          worker_token = NULL, lease_until = NULL,
           record_version = record_version + 1
         WHERE id = #{job.id} AND source_key = #{job.sourceKey}
-          AND record_version = #{job.recordVersion} AND status = 'PAUSED'
-          AND (#{status} = 'CANCELLED' OR next_request_at <= CURRENT_TIMESTAMP)
+          AND record_version = #{job.recordVersion}
+          AND ((#{status} = 'CANCELLED' AND status IN ('QUEUED', 'RUNNING', 'PAUSED'))
+            OR (#{status} = 'QUEUED' AND status = 'PAUSED' AND next_request_at <= CURRENT_TIMESTAMP))
         """)
     int control(GoodsSyncJob job, String status);
 }

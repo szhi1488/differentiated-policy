@@ -12,6 +12,21 @@ export class RequestError extends Error {
     this.code = code
   }
 }
+
+function httpError(status, body) {
+  const fallback = {
+    401: '会话已失效，请重新登录。',
+    403: '无权访问此内容，请联系管理员。',
+    409: '内容或状态已变化，请保留编辑内容并刷新核对。',
+  }[status]
+  return new RequestError(
+    body?.message || fallback || '应用请求失败，请稍后重试。',
+    'business',
+    status,
+    body?.code,
+  )
+}
+
 /** 保留 HTTP 状态，取消覆盖响应体读取；请求层不弹窗、不自动重试写操作。 */
 export async function request(path, options = {}) {
   const {
@@ -74,13 +89,7 @@ export async function request(path, options = {}) {
       throw new DOMException('aborted', 'AbortError')
     }
     if (!response.ok) {
-      const fallback =
-        {
-          401: '会话已失效，请重新登录。',
-          403: '无权访问此内容，请联系管理员。',
-          409: '内容或状态已变化，请保留编辑内容并刷新核对。',
-        }[response.status] || '应用请求失败，请稍后重试。'
-      throw new RequestError(data?.message || fallback, 'business', response.status, data?.code)
+      throw httpError(response.status, data)
     }
     if (parseError) {
       throw new RequestError('应用响应解析失败。', 'parse', response.status)
@@ -89,6 +98,10 @@ export async function request(path, options = {}) {
   } catch (error) {
     if (error instanceof RequestError) {
       throw error
+    }
+    // 错误正文断流或读取超时，响应头中的 HTTP 状态仍然有效。调用方主动取消仍走取消分支。
+    if (response && !response.ok && (!controller.signal.aborted || timedOut)) {
+      throw httpError(response.status)
     }
     if (controller.signal.aborted || error.name === 'AbortError') {
       throw new RequestError(

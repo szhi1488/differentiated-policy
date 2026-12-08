@@ -12,15 +12,19 @@ import java.util.List;
 /** 登记执行期、平台交接及商品导入暂停提醒，发送前重新核对范围与人员。 */
 public interface ExecutionNotices {
     String EXPIRY_REMINDER = "EXPIRY_REMINDER";
+    String LATE_SUBMISSION = "LATE_SUBMISSION";
 
     /** 启用调度时登记仍有效及未来的已批政策。 */
     void initialize(LocalDateTime at);
 
-    /** 在批准事务内登记本次新申请的执行提醒。 */
+    /** 在采购终审通过的事务内登记执行提醒，补提轮次还登记给运营统筹人的私聊。 */
     void approved(PolicyApply entry, Snapshot snapshot, LocalDateTime at);
 
-    /** 在时间调整直接生效的事务内登记该项群公告并重算执行期提醒。 */
+    /** 在办理事务内重算或取消执行期提醒。延期、普通缩期和撤销另发群公告。 */
     void timeAdjusted(PolicyTimeChange change);
+
+    /** 在已批政策改期的事务内重排执行提醒。 */
+    void policyAmended(String tenant, long id, LocalDateTime at);
 
     /** 在分工事务内登记指定渠道平台的交接。 */
     void platformChanged(

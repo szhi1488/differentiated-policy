@@ -2,20 +2,15 @@ package com.company.policy.service;
 
 import com.company.policy.dto.ChannelPlatform;
 import com.company.policy.dto.PolicyDraftRequest;
-import com.company.policy.dto.PolicyListQuery;
 import com.company.policy.dto.PolicyTimelineQuery;
 import com.company.policy.vo.CurrentUserResponse;
 import com.company.policy.vo.PolicyResponse;
-import com.company.policy.vo.PolicyResponse.AuditDetail;
-import com.company.policy.vo.PolicyResponse.AuditSummary;
-import com.company.policy.vo.PolicyResponse.Detail;
-import com.company.policy.vo.PolicyResponse.Page;
-import com.company.policy.vo.PolicyResponse.Summary;
 import com.company.policy.vo.PolicySubsidyTimeline;
 import java.util.List;
 
-/** 供申请人保存草稿、提交政策，并查询本人的申请和审核记录。 */
+/** 办理申请人的草稿、预览、提交和撤回，并提供填报所需的平台及补贴查询。 */
 public interface PolicyApplyService {
+    /** 按用途返回本人的提交席位、实际分工平台或可查阅正式政策的平台。 */
     List<ChannelPlatform> assignedPlatforms(CurrentUserResponse session, String usage);
 
     /** 按申请人当前负责的平台分工查询机型补贴历史和后续计划。 */
@@ -25,7 +20,7 @@ public interface PolicyApplyService {
     PolicyResponse create(
             CurrentUserResponse session, PolicyDraftRequest request, String requestKey);
 
-    /** 校验记录版本后，保存本人草稿或已驳回申请的修改。 */
+    /** 校验记录版本后，保存本人草稿、已驳回或已撤回申请的修改。 */
     PolicyResponse save(CurrentUserResponse session, long id, PolicyDraftRequest request);
 
     /** 核对版本后，删除本人从未正式提交过的草稿。 */
@@ -43,19 +38,7 @@ public interface PolicyApplyService {
     PolicyResponse submit(
             CurrentUserResponse session, long id, PolicyDraftRequest.Submission request);
 
-    /** 读取本人申请详情，可编辑状态返回当前表单，待审或已通过状态返回提交快照。 */
-    Detail detail(CurrentUserResponse session, long id);
-
-    /** 按筛选条件分页查询本人的政策申请。 */
-    Page<Summary> mine(CurrentUserResponse session, PolicyListQuery query);
-
-    Page<Summary> shared(CurrentUserResponse session, PolicyListQuery query);
-
-    Detail sharedDetail(CurrentUserResponse session, long id);
-
-    /** 分页查询本人指定申请的历轮提交和审核记录。 */
-    Page<AuditSummary> auditLogs(CurrentUserResponse session, long id, int page, int pageSize);
-
-    /** 读取本人指定申请某一轮的提交快照和审核结果。 */
-    AuditDetail auditDetail(CurrentUserResponse session, long id, long logId);
+    /** 撤回本人尚无正式审核决定的最新轮次。 */
+    PolicyResponse withdraw(
+            CurrentUserResponse session, long id, PolicyDraftRequest.Withdrawal request);
 }

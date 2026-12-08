@@ -10,7 +10,9 @@ import {
   reviewCleaningSource,
   startCleaningJob,
 } from '../api/catalog'
+import { RequestError } from '../api/request'
 import { createRequestId } from '../utils/request-id'
+import { isWriteOutcomeUnknown } from '../utils/request-outcome'
 import { useLatestQuery } from './useLatestQuery'
 import { useVisibleTaskPolling } from './useVisibleTaskPolling'
 
@@ -22,9 +24,9 @@ const previewDefaults = {
   includeReviews: false,
 }
 
-export function useCatalogCleaning() {
+export function useCatalogCleaning({ waitForScope = false } = {}) {
   const filters = reactive({ ...emptyFilters })
-  const applied = ref({ ...emptyFilters })
+  const applied = ref(waitForScope ? null : { ...emptyFilters })
   const tab = ref('')
   const page = ref(1)
   const size = ref(20)
@@ -55,7 +57,7 @@ export function useCatalogCleaning() {
   const detailId = ref('')
   const detail = useLatestQuery()
   const reviewError = ref('')
-  const reviewConflict = ref(false)
+  const reviewNeedsReload = ref(false)
   let write
   let disposed = false
   let startRequest
@@ -65,6 +67,9 @@ export function useCatalogCleaning() {
   )
 
   function loadResults() {
+    if (!applied.value) {
+      return
+    }
     const { brandName, dateMode, createdDate, keyword } = applied.value
     return table.run((signal) =>
       readCleaningResults(
@@ -97,8 +102,12 @@ export function useCatalogCleaning() {
     applied.value = { ...filters, keyword: filters.keyword.trim() }
   }
 
-  function reset(defaultBrand = '') {
-    Object.assign(filters, emptyFilters, { brandName: defaultBrand })
+  function reset(defaultBrand = '', createdDate = null) {
+    Object.assign(filters, emptyFilters, {
+      brandName: defaultBrand,
+      dateMode: createdDate ? 'DATE' : 'ALL',
+      createdDate,
+    })
     tab.value = ''
     search()
   }
@@ -114,13 +123,13 @@ export function useCatalogCleaning() {
   }
 
   function openStart() {
-    if (busy.value) {
+    if (busy.value || !applied.value) {
       return
     }
-    Object.assign(scope, previewDefaults, { brandName: applied.value.brandName })
-    if (applied.value.dateMode === 'DATE') {
-      scope.createdDate = applied.value.createdDate
-    }
+    Object.assign(scope, previewDefaults, {
+      brandName: applied.value.brandName,
+      createdDate: applied.value.dateMode === 'DATE' ? applied.value.createdDate : null,
+    })
     previewSearch.value = ''
     previewKeyword.value = ''
     previewPage.value = 1
@@ -179,11 +188,6 @@ export function useCatalogCleaning() {
 
   watch([historyOpen, historyPage], loadHistory)
 
-  function openHistory() {
-    historyOpen.value = true
-    void pollProgress('dialog')
-  }
-
   async function readProgress(signal, reason) {
     try {
       const previous = active.value
@@ -226,6 +230,8 @@ export function useCatalogCleaning() {
       !startOpen.value ||
       !previewReady.value ||
       submittedJob.value ||
+      active.value ||
+      preview.loading.value ||
       busy.value ||
       !expectedTotal
     ) {
@@ -299,41 +305,82 @@ export function useCatalogCleaning() {
   }
 
   function loadDetail() {
-    reviewError.value = ''
-    reviewConflict.value = false
-    return detail.run((signal) => readCleaningSource(detailId.value, signal))
+    const id = detailId.value
+    if (!id || action.value === 'review') {
+      return
+    }
+    return detail.run(async (signal) => {
+      const current = await readCleaningSource(id, signal)
+      const row = current?.result
+      if (row?.id !== id || !row.status || !Number.isInteger(row.recordVersion)) {
+        throw new Error('来源商品详情不完整，请重新读取。')
+      }
+      return current
+    })
   }
 
+  watch(detail.data, (current) => {
+    if (current?.result.id === detailId.value) {
+      if (reviewNeedsReload.value) {
+        void loadResults()
+      }
+      reviewError.value = ''
+      reviewNeedsReload.value = false
+    }
+  })
+
   function openDetail(row) {
+    if (action.value === 'review') {
+      return
+    }
     detailId.value = row.id
     void loadDetail()
   }
 
   async function review(body) {
     const row = detail.data.value?.result
-    if (!row || reviewConflict.value) {
+    if (
+      busy.value ||
+      reviewNeedsReload.value ||
+      row?.id !== detailId.value ||
+      row?.status !== 'REVIEW_REQUIRED' ||
+      !detail.data.value.candidate
+    ) {
       return false
     }
     reviewError.value = ''
     return runWrite(
       'review',
       async (signal) => {
-        await reviewCleaningSource(row.id, { ...body, recordVersion: row.recordVersion }, signal)
+        const saved = await reviewCleaningSource(
+          row.id,
+          { ...body, recordVersion: row.recordVersion },
+          signal,
+        )
         if (disposed) {
           return
         }
-        detailId.value = ''
+        const status = body.decision === 'APPROVE' ? 'MANUAL_PASSED' : 'EXCLUDED'
+        if (saved?.result?.id !== row.id || saved.result.status !== status) {
+          throw new RequestError('未收到本次审核的处理结果。', 'parse')
+        }
+        if (detailId.value === row.id) {
+          detailId.value = ''
+        }
         void loadResults()
       },
       (error) => {
-        reviewError.value = error.message
-        reviewConflict.value = error.status === 409
+        if (detailId.value === row.id) {
+          const unknown = isWriteOutcomeUnknown(error)
+          reviewError.value = unknown ? `审核结果待核对。${error.message}` : error.message
+          reviewNeedsReload.value = unknown || [401, 403, 404, 409].includes(error.status)
+        }
       },
     )
   }
 
   async function runWrite(name, operation, onError) {
-    if (busy.value) {
+    if (disposed || busy.value) {
       return false
     }
     write = new AbortController()
@@ -344,14 +391,14 @@ export function useCatalogCleaning() {
       return !disposed
     } catch (error) {
       if (!disposed && error.kind !== 'cancelled') {
-        if (name !== 'review') {
-          actionError.value = ['timeout', 'network', 'parse'].includes(error.kind)
-            ? '提交结果待确认，请先在清洗记录核对是否已受理。'
-            : error.message
-        }
         onError?.(error)
         if (name !== 'review') {
-          void pollProgress()
+          const uncertain = isWriteOutcomeUnknown(error)
+          actionError.value = uncertain ? '提交结果待确认，请核对任务是否已受理。' : error.message
+          if (uncertain) {
+            historyOpen.value = true
+          }
+          void pollProgress(uncertain ? 'dialog' : undefined)
         }
       }
       return false
@@ -371,6 +418,7 @@ export function useCatalogCleaning() {
 
   return {
     filters,
+    applied,
     tab,
     page,
     size,
@@ -398,7 +446,6 @@ export function useCatalogCleaning() {
     history,
     historyPage,
     historySize,
-    openHistory,
     loadHistory,
     active,
     progressError,
@@ -412,6 +459,6 @@ export function useCatalogCleaning() {
     loadDetail,
     review,
     reviewError,
-    reviewConflict,
+    reviewConflict: reviewNeedsReload,
   }
 }

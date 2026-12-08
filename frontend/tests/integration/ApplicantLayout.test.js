@@ -20,6 +20,7 @@ import { createAuthSession, authSession } from '../../src/composables/useAuthSes
 import { catalogCenterSamples } from '../fixtures/catalog-center'
 import { direct, endOption, matchedPreview } from '../fixtures/policy-applicability'
 import { createForm } from '../../src/utils/policy-form'
+import { policyDraft } from '../../src/utils/policy-draft'
 
 const retail = RETAIL_PLATFORMS.map(([platformCode]) => ({ perspective: 'RETAIL', platformCode }))
 const crossChannel = [
@@ -47,7 +48,6 @@ const catalog = active.map((item, index) => {
     seriesName: item.series,
     spuId: item.spuId,
     modelName: item.model,
-    edition: item.version,
     ram,
     rom,
     goodsName: item.name,
@@ -61,21 +61,16 @@ const white = catalog.find(
 const whiteConfig = [white.spuId, white.ram, white.rom].join('/')
 const distinct = (items) =>
   unique(items.map((item) => JSON.stringify(item))).map((item) => JSON.parse(item))
-const options = {
-  brands: distinct(catalog.map(({ brandId: id, brandName: name }) => ({ id, name }))),
+const catalogOptions = (items) => ({
+  brands: distinct(items.map(({ brandId: id, brandName: name }) => ({ id, name }))),
   series: distinct(
-    catalog.map(({ seriesId: id, seriesName: name, brandId }) => ({ id, name, brandId })),
+    items.map(({ seriesId: id, seriesName: name, brandId }) => ({ id, name, brandId })),
   ),
   models: distinct(
-    catalog.map(({ spuId: id, modelName: name, seriesId, edition }) => ({
-      id,
-      name,
-      seriesId,
-      edition,
-    })),
+    items.map(({ spuId: id, modelName: name, seriesId }) => ({ id, name, seriesId })),
   ),
-  configurations: distinct(catalog.map(({ spuId, ram, rom }) => ({ spuId, ram, rom }))),
-}
+  configurations: distinct(items.map(({ spuId, ram, rom }) => ({ spuId, ram, rom }))),
+})
 const reply = (body, status = 200) => ({ status, ok: status < 400, json: async () => body })
 let rows
 let draft
@@ -83,12 +78,15 @@ let savedStatus
 let version
 let fetchMock
 let applicability
+let lateSubmission
 let submitFailure
 let submitResponseMode
 let auditRounds
 let submissionVersion
-let uploadFailure
+let failedUploadName
 let rejectedAdjustments
+let rejectedLateSubmission
+let restoredDecisions
 beforeEach(() => {
   permitted = retail
   rows = catalog
@@ -96,35 +94,49 @@ beforeEach(() => {
   savedStatus = 'DRAFT'
   version = 0
   applicability = direct
+  lateSubmission = null
   submitFailure = null
   submitResponseMode = null
   auditRounds = []
   submissionVersion = 0
-  uploadFailure = null
+  failedUploadName = null
   rejectedAdjustments = []
+  rejectedLateSubmission = null
+  restoredDecisions = []
   fetchMock = vi.fn(async (path, init) => {
     const url = new URL(path, 'http://test.local')
     if (url.pathname === '/api/policies/platforms') {
       return reply(permitted)
     }
     if (url.pathname === '/api/attachments' && init.method === 'POST') {
-      if (uploadFailure) {
-        return reply({ message: uploadFailure }, 503)
-      }
       const file = init.body.get('file')
+      if (file.name === failedUploadName) {
+        return reply({ message: '文件存储暂不可用' }, 503)
+      }
       return reply({ id: `file-${file.name}`, originalName: file.name }, 201)
     }
     if (url.pathname.startsWith('/api/attachments/') && init.method === 'DELETE') {
       return reply(null, 204)
     }
-    if (
-      url.pathname === '/api/catalog/options' ||
-      url.pathname === '/api/catalog/subsidy-options'
-    ) {
-      return reply(options)
+    if (url.pathname === '/api/catalog/options') {
+      const scoped = rows.filter((row) =>
+        ['brandId', 'seriesId', 'spuId'].every(
+          (id) => !url.searchParams.has(id) || row[id] === url.searchParams.get(id),
+        ),
+      )
+      const field = url.searchParams.get('level').toLowerCase()
+      return reply({ ...catalogOptions([]), [field]: catalogOptions(scoped)[field] })
+    }
+    if (url.pathname === '/api/catalog/subsidy-options') {
+      return reply(catalogOptions(catalog))
     }
     if (url.pathname === '/api/policies/subsidy-timeline') {
-      return reply({ asOf: '2026-11-23T12:00:00+08:00', configurationGoodsCount: 0, tracks: [] })
+      return reply({
+        asOf: '2026-11-23T12:00:00+08:00',
+        configurationGoodsCount: 0,
+        configurationGoods: [],
+        tracks: [],
+      })
     }
     if (url.pathname === '/api/catalog/goods') {
       const filters = ['brandId', 'seriesId', 'spuId', 'ram', 'rom']
@@ -193,6 +205,27 @@ beforeEach(() => {
       draft = null
       return reply(null, 204)
     }
+    if (
+      (url.pathname === '/api/policies/321/draft' && init.method === 'PUT') ||
+      url.pathname === '/api/policies/321/submission-preview' ||
+      url.pathname === '/api/policies/321/submit'
+    ) {
+      if (!draft) {
+        return reply({ code: 'POLICY_NOT_FOUND', message: '未找到此申请。' }, 404)
+      }
+      if (!['DRAFT', 'REJECTED', 'WITHDRAWN'].includes(savedStatus)) {
+        return reply(
+          { code: 'POLICY_STATE_CONFLICT', message: '当前申请状态不允许保存或提交。' },
+          409,
+        )
+      }
+      const expected = init.body
+        ? JSON.parse(init.body).recordVersion
+        : Number(url.searchParams.get('recordVersion'))
+      if (expected !== version) {
+        return reply({ code: 'POLICY_VERSION_CONFLICT', message: '申请已被修改。' }, 409)
+      }
+    }
     if (url.pathname === '/api/policies/drafts' || url.pathname === '/api/policies/321/draft') {
       draft = JSON.parse(init.body)
       version++
@@ -203,21 +236,37 @@ beforeEach(() => {
         return reply({ code: 'POLICY_VALIDATION_FAILED', message: submitFailure }, 400)
       }
       if (init.method === 'POST') {
-        expect(JSON.parse(init.body).recordVersion).toBe(version)
         return reply({
           snapshot: { form: draft, goods: rows },
+          lateSubmission,
           applicability,
+          restoredDecisions,
           confirmationToken: 'adjusted-' + version,
         })
       }
-      expect(Number(url.searchParams.get('recordVersion'))).toBe(version)
       return reply({
         snapshot: { form: draft, goods: rows },
+        lateSubmission,
         applicability,
+        restoredDecisions: rejectedAdjustments.length ? [] : restoredDecisions,
         confirmationToken: 'scope-' + version,
       })
     }
     if (url.pathname === '/api/policies/321/submit') {
+      if (submitResponseMode === 'missing-reviewer') {
+        return reply(
+          {
+            code: 'POLICY_REVIEW_ASSIGNEES_MISSING',
+            message: '请管理员提前为本品牌指定终审采购。',
+          },
+          409,
+        )
+      }
+      if (submitResponseMode === 'became-late') {
+        submitResponseMode = null
+        lateSubmission = { required: true, recipientConfigured: true }
+        return reply({ code: 'POLICY_LATE_REASON_REQUIRED', message: '请填写补提原因' }, 400)
+      }
       if (submitFailure) {
         return reply({ code: 'POLICY_VALIDATION_FAILED', message: submitFailure }, 400)
       }
@@ -257,6 +306,20 @@ beforeEach(() => {
           auditRounds.find(({ log }) => log.submissionVersion === submissionVersion)
             ?.reviewProgress ?? null,
         endAdjustments: savedStatus === 'REJECTED' ? rejectedAdjustments : [],
+        lateSubmission: savedStatus === 'REJECTED' ? rejectedLateSubmission : null,
+      })
+    }
+    if (url.pathname === '/api/policy-reviews/321') {
+      return reply({
+        ...record(),
+        currentSubmissionVersion: submissionVersion,
+        snapshot: {
+          id: '321',
+          submissionVersion,
+          form: draft,
+          goods: rows,
+          consent: { decisions: [] },
+        },
       })
     }
     throw new Error(`意外请求 ${path}`)
@@ -281,6 +344,10 @@ function button(text) {
   return result
 }
 async function confirmFormSubmission() {
+  const contentScene = wrapper.find('[aria-label="是否为内容场"]')
+  if (contentScene.exists() && !contentScene.find('input:checked').exists()) {
+    await contentScene.get('input[value="false"]').setValue()
+  }
   await wrapper.get('form').trigger('submit')
   await flushPromises()
 }
@@ -317,6 +384,8 @@ async function chooseGoodsFilter(label, value) {
   const picker = wrapper
     .findAllComponents(ElSelect)
     .find((select) => select.props('ariaLabel') === label)
+  picker.vm.$emit('visible-change', true)
+  await flushPromises()
   picker.vm.$emit('update:modelValue', value)
   await flushPromises()
 }
@@ -346,9 +415,151 @@ async function openMenu(router, label) {
 }
 
 describe('申请人工作台组件协作', () => {
-  it('重试同轮修改任务保留输入与暂存附件，遇到新服务端版本仅在确认后替换', async () => {
+  it('手机导航在选中当前入口或按 Escape 后恢复关闭状态', async () => {
+    window.matchMedia.mockImplementationOnce(() => ({
+      matches: true,
+      addEventListener() {},
+      removeEventListener() {},
+    }))
+    await render()
+    const toggle = wrapper.get('[aria-controls="applicant-sidebar"]')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    await toggle.trigger('click')
+    expect(wrapper.get('#applicant-sidebar').classes()).toContain('is-open')
+    await wrapper.get('.workspace-nav-item[aria-current="page"]').trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    await toggle.trigger('click')
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await flushPromises()
+    expect(wrapper.find('.workspace-menu-mask').exists()).toBe(false)
+    await vi.waitFor(() => expect(document.activeElement).toBe(toggle.element))
+    await toggle.trigger('click')
+    await vi.waitFor(() =>
+      expect(document.activeElement).toBe(wrapper.get('.workspace-nav-item.is-active').element),
+    )
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await vi.waitFor(() => expect(document.activeElement).toBe(toggle.element))
+  })
+
+  it('本人从列表和详情撤回尚无人办理的本轮，冲突保留原因，撤回后同号重提', async () => {
+    draft = {
+      perspective: 'RETAIL',
+      selectedPlatforms: ['JD'],
+      verifyType: 'SALES',
+      sceneTypes: ['NATIONAL_SUB'],
+      estimated: false,
+      contentScene: true,
+      startTime: null,
+      endTime: null,
+      specialRemark: '本轮促销',
+      attachmentInfo: [],
+      goodsForm: { cards: [] },
+    }
+    savedStatus = 'PENDING'
+    submissionVersion = 2
+    version = 4
+    const writes = []
+    let available = false
+    const handle = fetchMock.getMockImplementation()
+    fetchMock.mockImplementation(async (path, init) => {
+      if (path === '/api/policies/321/withdraw') {
+        writes.push(JSON.parse(init.body))
+        version++
+        if (writes.length === 1) {
+          return reply({ message: '政策版本已变化。' }, 409)
+        }
+        savedStatus = 'WITHDRAWN'
+        return reply({ id: '321', status: savedStatus, recordVersion: version, submissionVersion })
+      }
+      const original = await handle(path, init)
+      if (path.startsWith('/api/policies/mine?') || path === '/api/policies/321') {
+        const body = await original.json()
+        const fields = { canWithdraw: available && savedStatus === 'PENDING' }
+        if (body.items) {
+          body.items.forEach((item) => Object.assign(item, fields))
+        } else {
+          Object.assign(body, fields)
+          if (savedStatus === 'WITHDRAWN') {
+            body.reviewProgress = {
+              submissionVersion,
+              status: savedStatus,
+              productReviewers: [],
+              purchaseReviewers: [],
+              applicantName: '申请人',
+              withdrawnByName: '运营小何',
+              withdrawReason: writes[1].reason,
+              withdrawnAt: '2026-11-28T12:34:56+08:00',
+            }
+          }
+        }
+        return reply(body)
+      }
+      return original
+    })
+    const router = await render('/apply/submissions')
+    expect(wrapper.text()).not.toContain('撤回申请')
+    available = true
+    await button('刷新').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('button').some((item) => item.text() === '撤回申请')).toBe(true)
+    await button('详情').trigger('click')
+    await flushPromises()
+    const inDrawer = wrapper
+      .get('.submission-detail')
+      .findAll('button')
+      .find((item) => item.text() === '撤回申请')
+    expect(inDrawer).toBeDefined()
+    await inDrawer.trigger('click')
+    await flushPromises()
+    const dialog = () => wrapper.get('[aria-label="撤回本轮申请"]')
+    const action = (label) =>
+      dialog()
+        .findAll('button')
+        .find((item) => item.text() === label)
+    const boundary = '𠮷'.repeat(512)
+    await dialog()
+      .get('textarea')
+      .setValue('  ' + boundary + '  ')
+    expect(action('确认撤回').element.disabled).toBe(false)
+    await dialog()
+      .get('textarea')
+      .setValue(boundary + '超')
+    expect(action('确认撤回').element.disabled).toBe(true)
+    await vi.waitFor(() => expect(dialog().text()).toContain('最多填写 512 字'))
+    await dialog().get('textarea').setValue('  更正补贴  ')
+    await action('确认撤回').trigger('click')
+    await flushPromises()
+    expect(dialog().text()).toContain('政策版本已变化')
+    expect(dialog().get('textarea').element.value).toContain('更正补贴')
+    expect(writes).toHaveLength(1)
+    await action('重新核对本轮').trigger('click')
+    await flushPromises()
+    expect(writes).toHaveLength(1)
+    const confirm = action('确认撤回')
+    await Promise.all([confirm.trigger('click'), confirm.trigger('click')])
+    await flushPromises()
+    expect(writes).toEqual([
+      { recordVersion: 4, submissionVersion: 2, reason: '更正补贴' },
+      { recordVersion: 5, submissionVersion: 2, reason: '更正补贴' },
+    ])
+    const detail = wrapper.get('.submission-detail').text()
+    for (const word of ['已撤回', '运营小何', '2026-11-28 12:34:56', '更正补贴']) {
+      expect(detail).toContain(word)
+    }
+    await button('继续编辑').trigger('click')
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/apply?policyId=321'))
+    await addModel()
+    await confirmFormSubmission()
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/apply'))
+    expect(submissionVersion).toBe(3)
+    expect(savedStatus).toBe('PENDING')
+    expect(fetchMock.mock.calls.some(([path]) => path === '/api/policies/drafts')).toBe(false)
+  })
+
+  it('回到同一退回轮保留输入，先保存附件，再次保存才采用与另一页冲突的备注', async () => {
     savedStatus = 'REJECTED'
     submissionVersion = 2
+    version = 3
     draft = {
       perspective: 'RETAIL',
       selectedPlatforms: ['JD'],
@@ -391,22 +602,35 @@ describe('申请人工作台组件协作', () => {
     version++
     draft.specialRemark = '服务端最新内容'
     await router.push(revision)
-    await vi.waitFor(() => expect(wrapper.text()).toContain('服务端版本需重新核对'))
+    await vi.waitFor(() => expect(remark().element.value).toBe('本地修改'))
     expect(confirm).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('暂存证明.pdf')
+    expect(button('保存草稿').element.disabled).toBe(false)
+    expect(wrapper.text()).not.toContain('读取服务端版本')
+    expect(wrapper.find('[aria-label="服务端版本"]').exists()).toBe(false)
+    const savedMessage = vi.spyOn(ElMessage, 'success')
+    await button('保存草稿').trigger('click')
+    await flushPromises()
+    expect(draft.specialRemark).toBe('服务端最新内容')
+    expect(draft.attachmentInfo.map((file) => file.originalName)).toEqual(['暂存证明.pdf'])
     expect(remark().element.value).toBe('本地修改')
     expect(wrapper.text()).toContain('暂存证明.pdf')
-    expect(button('保存草稿').element.disabled).toBe(true)
-    const reads = () => fetchMock.mock.calls.filter(([path]) => path === '/api/policies/321').length
-    const before = reads()
-    await button('读取服务端版本').trigger('click')
-    await vi.waitFor(() => expect(remark().element.value).toBe('本地修改'))
-    expect(reads()).toBe(before)
-    expect(wrapper.text()).toContain('暂存证明.pdf')
-    confirm.mockResolvedValueOnce('confirm')
-    await button('读取服务端版本').trigger('click')
-    await vi.waitFor(() => expect(remark().element.value).toBe('服务端最新内容'))
-    expect(reads()).toBe(before + 1)
-    expect(wrapper.text()).not.toContain('暂存证明.pdf')
+    const warning = () => wrapper.find('.form-actions [role="alert"]')
+    expect(warning().text()).toContain('特别备注')
+    expect(savedMessage).not.toHaveBeenCalled()
+    expect(button('提交申请').element.disabled).toBe(true)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(draft.specialRemark).toBe('服务端最新内容')
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/submit'))).toBe(false)
+    await button('保存草稿').trigger('click')
+    await flushPromises()
+    expect(draft.specialRemark).toBe('本地修改')
+    expect(draft.attachmentInfo.map((file) => file.originalName)).toEqual(['暂存证明.pdf'])
+    expect(savedMessage).toHaveBeenCalledExactlyOnceWith('草稿保存成功')
+    expect(warning().exists()).toBe(false)
+    expect(button('提交申请').element.disabled).toBe(false)
+    expect(submissionVersion).toBe(2)
   })
 
   it('退回链接只打开本人当前驳回轮，取消替换保留输入且不读目标', async () => {
@@ -513,7 +737,7 @@ describe('申请人工作台组件协作', () => {
     await flushPromises()
     expect(options()).toEqual([])
     expect(button('提交申请').element.disabled).toBe(true)
-    await button('移除已移交的京东').trigger('click')
+    await button('移除京东').trigger('click')
     await flushPromises()
     expect(wrapper.get('[aria-label="特别备注"]').element.value).toBe('移交后保留输入')
     wrapper
@@ -522,6 +746,29 @@ describe('申请人工作台组件协作', () => {
       .vm.$emit('update:modelValue', 'BILLION')
     await flushPromises()
     expect(options()).toEqual(['淘宝'])
+  })
+
+  it('替班到期后保存被拒绝，保留原输入并可在重新启用后继续提报', async () => {
+    permitted = [{ perspective: 'RETAIL', platformCode: 'JD' }]
+    await render()
+    await selectPlatform('京东')
+    await wrapper.get('[aria-label="特别备注"]').setValue('续班后继续')
+    permitted = []
+    fetchMock.mockImplementationOnce(() =>
+      reply({ code: 'POLICY_PLATFORM_FORBIDDEN', message: '该平台的提报资格已变化' }, 403),
+    )
+    await button('保存草稿').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('当前输入已保留')
+    expect(button('提交申请').element.disabled).toBe(true)
+    expect(wrapper.get('[aria-label="特别备注"]').element.value).toBe('续班后继续')
+    permitted = [{ perspective: 'RETAIL', platformCode: 'JD' }]
+    await button('重新读取提报平台').trigger('click')
+    await flushPromises()
+    await button('保存草稿').trigger('click')
+    await flushPromises()
+    expect(draft.selectedPlatforms).toEqual(['JD'])
+    expect(draft.specialRemark).toBe('续班后继续')
   })
 
   it('政策提交分组可收起和展开，保留表单内容及菜单往返状态', async () => {
@@ -557,6 +804,217 @@ describe('申请人工作台组件协作', () => {
     expect(savedStatus).toBe('PENDING')
   })
 
+  it('补提原因仅随正式提交发送，运营统筹人未配置时仍可返回编辑并保留输入', async () => {
+    lateSubmission = { required: true, recipientConfigured: false }
+    await render()
+    await selectPlatform('京东')
+    await addModel()
+    await confirmFormSubmission()
+    expect(wrapper.text()).toContain('请联系管理员在政策审核设置中指定')
+    const reason = () => wrapper.get('textarea[aria-label="补提原因"]')
+    await reason().setValue('  平台延迟提供排期  ')
+    expect(button('直接提交').element.disabled).toBe(true)
+    await button('返回编辑').trigger('click')
+    await flushPromises()
+    expect(savedStatus).toBe('DRAFT')
+    expect(draft).not.toHaveProperty('lateReason')
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/submit'))).toHaveLength(0)
+
+    lateSubmission.recipientConfigured = true
+    await confirmFormSubmission()
+    expect(reason().element.value.trim()).toBe('平台延迟提供排期')
+    await reason().setValue('   ')
+    expect(button('直接提交').element.disabled).toBe(true)
+    const boundary = '📱'.repeat(512)
+    await reason().setValue(' ' + boundary + ' ')
+    expect(reason().element.value.trim()).toBe(boundary)
+    expect(button('直接提交').element.disabled).toBe(false)
+    await reason().setValue(boundary + '超')
+    expect(reason().element.value).toBe(boundary + '超')
+    expect(button('直接提交').element.disabled).toBe(true)
+    await vi.waitFor(() => expect(wrapper.text()).toContain('补提原因最多填写 512 字'))
+    await reason().setValue('  平台延迟提供排期  ')
+    await button('直接提交').trigger('click')
+    await flushPromises()
+    const posted = fetchMock.mock.calls.find(([url]) => url.endsWith('/submit'))
+    expect(JSON.parse(posted[1].body)).toEqual({ recordVersion: 2, lateReason: '平台延迟提供排期' })
+    expect(savedStatus).toBe('PENDING')
+  })
+
+  it('28 日补提时须一并确认 27 日已结束的交叉段，再将整单送审', async ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-11-28T12:00:00+08:00'))
+    onTestFinished(() => vi.useRealTimers())
+    lateSubmission = { required: true, recipientConfigured: true }
+    applicability = matchedPreview()
+    const { scope, segments, policies } = applicability.scopes[0]
+    scope.goodsId = white.goodsId
+    for (const policy of policies) {
+      policy.selections[0].products = [white]
+    }
+    Object.assign(segments[0], {
+      from: '2026-11-27T09:30:00+08:00',
+      through: '2026-11-27T23:59:59+08:00',
+    })
+    Object.assign(segments[1], {
+      from: '2026-11-28T00:00:00+08:00',
+      through: '2026-11-30T23:59:59+08:00',
+    })
+    await render()
+    await selectPlatform('京东')
+    await addModel(white)
+    wrapper
+      .getComponent(ElDatePicker)
+      .vm.$emit('update:modelValue', ['2026-11-27T09:30:00', '2026-11-30T23:59:59'])
+    await confirmFormSubmission()
+    const dialog = wrapper.get('.submission-coverage-dialog')
+    expect(dialog.text()).toMatch(/采购终审通过后.*申报开始时间/)
+    const [past, current] = dialog.findAll('.scope-segment')
+    expect(past.findAll('time').map((time) => time.text())).toEqual([
+      '2026-11-27 09:30:00',
+      '2026-11-27 23:59:59',
+    ])
+    await dialog.get('textarea[aria-label="补提原因"]').setValue('平台昨日确认活动')
+    await current.get('input[value="119"]').setValue(true)
+    expect(button('确认整单并提交').element.disabled).toBe(true)
+    await past.get('input[value="321"]').setValue(true)
+    await button('确认整单并提交').trigger('click')
+    await button('确认提交').trigger('click')
+    await flushPromises()
+    const posted = fetchMock.mock.calls.find(([path]) => path.endsWith('/submit'))
+    expect(JSON.parse(posted[1].body)).toEqual({
+      recordVersion: 1,
+      confirmationToken: 'scope-1',
+      decisions: [
+        {
+          scope,
+          through: '2026-11-27T23:59:59+08:00',
+          choice: 'SELECT',
+          selectedPolicyIds: ['321'],
+        },
+        {
+          scope,
+          through: '2026-11-30T23:59:59+08:00',
+          choice: 'SELECT',
+          selectedPolicyIds: ['119'],
+        },
+      ],
+      lateReason: '平台昨日确认活动',
+    })
+    expect(document.body.textContent).toContain('申请已提交，等待审核')
+  })
+
+  it('跨月补交已结束的政策时保留原日期，明确历史补贴影响并要求填写原因', async () => {
+    lateSubmission = { required: true, recipientConfigured: true, periodEnded: true }
+    await render()
+    await selectPlatform('京东')
+    await addModel()
+    wrapper
+      .getComponent(ElDatePicker)
+      .vm.$emit('update:modelValue', ['2026-10-01T00:00:00', '2026-10-31T23:59:59'])
+    await confirmFormSubmission()
+    const dialog = wrapper.get('.submission-coverage-dialog')
+    expect(dialog.text()).toContain('历史补贴')
+    expect(button('直接提交').element.disabled).toBe(true)
+    await dialog
+      .get('textarea[aria-label="补提原因"]')
+      .setValue('12 月才收到平台对 10 月活动的确认')
+    await button('直接提交').trigger('click')
+    await flushPromises()
+    expect(draft.startTime).toBe('2026-10-01T00:00:00+08:00')
+    expect(draft.endTime).toBe('2026-10-31T23:59:59+08:00')
+    const posted = fetchMock.mock.calls.find(([url]) => url.endsWith('/submit'))
+    expect(JSON.parse(posted[1].body).lateReason).toBe('12 月才收到平台对 10 月活动的确认')
+    expect(savedStatus).toBe('PENDING')
+  })
+
+  it('确认交叉段后跨过开始时间时保留已选政策，填写补提原因后重试原轮', async () => {
+    applicability = matchedPreview()
+    submitResponseMode = 'became-late'
+    await render()
+    await selectPlatform('京东')
+    await addModel()
+    await confirmFormSubmission()
+    await wrapper.get('.scope-segment input[value="118"]').setValue(true)
+    await wrapper.get('.scope-segment input[value="119"]').setValue(true)
+    await button('确认整单并提交').trigger('click')
+    await button('确认提交').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('填写补提原因')
+    expect(wrapper.find('.scope-segment').exists()).toBe(false)
+    expect(button('直接提交').element.disabled).toBe(true)
+    await wrapper.get('textarea[aria-label="补提原因"]').setValue('核对平台促销期间跨过了开始时间')
+    await button('直接提交').trigger('click')
+    await flushPromises()
+    const requests = fetchMock.mock.calls
+      .filter(([url]) => url.endsWith('/submit'))
+      .map(([, init]) => JSON.parse(init.body))
+    expect(requests).toHaveLength(2)
+    expect(requests[0].decisions).toHaveLength(2)
+    expect(requests[1]).toEqual({ ...requests[0], lateReason: '核对平台促销期间跨过了开始时间' })
+    expect(submissionVersion).toBe(1)
+  })
+
+  it('跨月补交被退回后可移除上轮已过期的延期，并按原业务日期重提', async () => {
+    draft = policyDraft({
+      ...createForm(),
+      platforms: ['JD'],
+      startTime: '2026-10-01T00:00:00',
+      endTime: '2026-10-31T23:59:59',
+    })
+    savedStatus = 'REJECTED'
+    version = 3
+    submissionVersion = 1
+    const option = {
+      ...endOption,
+      canExtend: true,
+      target: { ...endOption.target, previousEnd: '2026-11-30T23:59:59+08:00' },
+    }
+    const reason = '平台在 12 月补发了活动政策'
+    rejectedAdjustments = [
+      { target: option.target, endTime: '2026-12-05T23:59:59+08:00', reason: '延长平台活动' },
+    ]
+    rejectedLateSubmission = { reason }
+    lateSubmission = { required: true, recipientConfigured: true, periodEnded: true }
+    applicability = { ...direct, adjustmentOptions: [option] }
+    const originalFetch = fetchMock.getMockImplementation()
+    fetchMock.mockImplementation((url, init) => {
+      if (
+        url.endsWith('/submission-preview') &&
+        init.method === 'POST' &&
+        JSON.parse(init.body).endAdjustments.length
+      ) {
+        return reply({
+          applicability: {
+            ...applicability,
+            status: 'NO_EFFECTIVE_PERIOD',
+            canDirectSubmit: false,
+          },
+          lateSubmission,
+        })
+      }
+      return originalFetch(url, init)
+    })
+    await render('/apply?policyId=321')
+    await addModel()
+    await confirmFormSubmission()
+    expect(wrapper.get('.policy-end-dialog textarea').element.value).toBe('延长平台活动')
+    await button('移除调整').trigger('click')
+    await button('核对调整').trigger('click')
+    await button('确认调整').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('textarea[aria-label="补提原因"]').element.value).toBe(reason)
+    await button('直接提交').trigger('click')
+    await flushPromises()
+    const posted = fetchMock.mock.calls.filter(([url]) => url.endsWith('/321/submit'))
+    expect(posted).toHaveLength(1)
+    const body = JSON.parse(posted[0][1].body)
+    expect(body.endAdjustments ?? []).toEqual([])
+    expect(body.lateReason).toBe(reason)
+    expect(draft.endTime).toBe('2026-10-31T23:59:59+08:00')
+    expect(submissionVersion).toBe(2)
+  })
+
   it.each([false, true])(
     '我的提交可直接批准单张和混合批量时间调整，处理延期交叉（%s）',
     async (mixed) => {
@@ -588,6 +1046,8 @@ describe('申请人工作台组件协作', () => {
                 requests[0].body.endAdjustments.map(({ target }) => ({
                   id: target.policyId,
                   status: 'APPROVED',
+                  recordVersion: target.recordVersion + 1,
+                  submissionVersion: 1,
                 })),
               )
         }
@@ -597,7 +1057,7 @@ describe('申请人工作台组件协作', () => {
       expect(wrapper.get('.form-actions').text()).not.toContain('调整政策时间')
       await router.push('/apply/submissions')
       await flushPromises()
-      await wrapper.get('.submissions-filters .submissions-adjust').trigger('click')
+      await button('调整政策时间').trigger('click')
       await flushPromises()
       const editor = wrapper.get('.policy-end-dialog')
       await editor.get('.end-options input[value="518"]').setValue(true)
@@ -654,99 +1114,126 @@ describe('申请人工作台组件协作', () => {
     },
   )
 
-  it('直接通过时旧单截止已变，重新读取候选并保留原因，重新核对后才能提交', async () => {
-    const base = '/api/policies/time-adjustments'
-    const updatedTarget = {
-      ...endOption.target,
-      recordVersion: 4,
-      previousEnd: '2026-12-30T23:59:59+08:00',
-    }
-    let updated = false
-    const originalFetch = fetchMock.getMockImplementation()
-    const attempts = []
-    fetchMock.mockImplementation(async (path, init) => {
-      if (path === base + '/options') {
-        return reply([updated ? { ...endOption, target: updatedTarget } : endOption])
+  it.each([false, true])(
+    '独立改期 409 保留输入，重新读取候选并核对后才能提交（首次回读失败 %s）',
+    async (readFails) => {
+      const base = '/api/policies/time-adjustments'
+      const updatedTarget = {
+        ...endOption.target,
+        recordVersion: 4,
+        previousEnd: '2026-12-30T23:59:59+08:00',
       }
-      if (path === base + '/preview') {
-        return reply({ applicability: direct, confirmationToken: updated ? 'new' : 'old' })
-      }
-      if (path === base) {
-        attempts.push(JSON.parse(init.body))
-        if (!updated) {
-          updated = true
-          return reply({ message: '原单截止已变化', code: 'POLICY_ADJUSTMENT_CHANGED' }, 409)
+      let updated = false
+      let failNextRead = readFails
+      const originalFetch = fetchMock.getMockImplementation()
+      const attempts = []
+      fetchMock.mockImplementation(async (path, init) => {
+        if (path === base + '/options') {
+          if (updated && failNextRead) {
+            failNextRead = false
+            throw new TypeError('候选读取中断')
+          }
+          return reply([updated ? { ...endOption, target: updatedTarget } : endOption])
         }
-        return reply([{ id: endOption.target.policyId, status: 'APPROVED' }])
+        if (path === base + '/preview') {
+          return reply({ applicability: direct, confirmationToken: updated ? 'new' : 'old' })
+        }
+        if (path === base) {
+          attempts.push(JSON.parse(init.body))
+          if (!updated) {
+            updated = true
+            return reply({ message: '原单截止已变化', code: 'POLICY_ADJUSTMENT_CHANGED' }, 409)
+          }
+          return reply([
+            {
+              id: updatedTarget.policyId,
+              status: 'APPROVED',
+              recordVersion: updatedTarget.recordVersion + 1,
+              submissionVersion: 1,
+            },
+          ])
+        }
+        return originalFetch(path, init)
+      })
+      await render('/apply/submissions')
+      await button('调整政策时间').trigger('click')
+      await flushPromises()
+      const editor = wrapper.get('.policy-end-dialog')
+      await editor.get('.end-options input[value="518"]').setValue(true)
+      await button('添加所选政策').trigger('click')
+      editor.getComponent(ElDatePicker).vm.$emit('update:modelValue', '2026-12-15T12:34:56')
+      await editor.get('textarea').setValue('活动结束')
+      await button('核对调整').trigger('click')
+      await flushPromises()
+      await button('确认并直接通过').trigger('click')
+      await flushPromises()
+      expect(editor.text()).toContain('原单截止已变化')
+      if (readFails) {
+        expect(button('核对调整').element.disabled).toBe(false)
+        expect(editor.get('textarea').element.value).toBe('活动结束')
+        await button('核对调整').trigger('click')
+        await flushPromises()
+        expect(button('核对调整').element.disabled).toBe(false)
+        expect(attempts).toHaveLength(1)
       }
-      return originalFetch(path, init)
-    })
-    await render('/apply/submissions')
-    await button('调整政策时间').trigger('click')
-    await flushPromises()
-    const editor = wrapper.get('.policy-end-dialog')
-    await editor.get('.end-options input[value="518"]').setValue(true)
-    await button('添加所选政策').trigger('click')
-    editor.getComponent(ElDatePicker).vm.$emit('update:modelValue', '2026-12-15T12:34:56')
-    await editor.get('textarea').setValue('活动结束')
-    await button('核对调整').trigger('click')
-    await flushPromises()
-    await button('确认并直接通过').trigger('click')
-    await flushPromises()
-    expect(editor.text()).toContain('原单截止已变化')
-    expect(editor.text()).toContain('2026-12-30 23:59:59')
-    expect(editor.get('textarea').element.value).toBe('活动结束')
-    expect(attempts).toHaveLength(1)
-    await button('核对调整').trigger('click')
-    await flushPromises()
-    await button('确认并直接通过').trigger('click')
-    await flushPromises()
-    expect(attempts[1].endAdjustments[0].target).toEqual(updatedTarget)
-    expect(attempts[1].confirmationToken).toBe('new')
-    expect(wrapper.find('.policy-end-dialog').exists()).toBe(false)
-  })
+      expect(editor.text()).toContain('2026-12-30 23:59:59')
+      expect(editor.get('textarea').element.value).toBe('活动结束')
+      expect(attempts).toHaveLength(1)
+      await button('核对调整').trigger('click')
+      await flushPromises()
+      await button('确认并直接通过').trigger('click')
+      await flushPromises()
+      expect(attempts[1].endAdjustments[0].target).toEqual(updatedTarget)
+      expect(attempts[1].confirmationToken).toBe('new')
+      expect(wrapper.find('.policy-end-dialog').exists()).toBe(false)
+    },
+  )
 
-  it('负责平台移交后移除已失去资格的原单', async () => {
-    const base = '/api/policies/time-adjustments'
-    const successor = {
-      ...endOption,
-      policyCode: 'ZC-000519',
-      target: { ...endOption.target, policyId: '519', auditLogId: '720' },
-    }
-    let replaced = false
-    const originalFetch = fetchMock.getMockImplementation()
-    fetchMock.mockImplementation(async (path, init) => {
-      if (path === base + '/options') {
-        return reply([replaced ? successor : endOption])
+  it.each(['519', '518'])(
+    '改期候选变化时保留原轮输入，明确移除后才能选择新目标 %s',
+    async (nextId) => {
+      const base = '/api/policies/time-adjustments'
+      const successor = {
+        ...endOption,
+        policyCode: 'ZC-' + nextId.padStart(6, '0'),
+        target: { ...endOption.target, policyId: nextId, auditLogId: '720' },
       }
-      if (path === base + '/preview') {
-        replaced = true
-        return reply(
-          { message: '所选政策的负责平台已变化', code: 'POLICY_ADJUSTMENT_CHANGED' },
-          409,
-        )
-      }
-      return originalFetch(path, init)
-    })
-    await render('/apply/submissions')
-    await button('调整政策时间').trigger('click')
-    await flushPromises()
-    const editor = wrapper.get('.policy-end-dialog')
-    await editor.get('.end-options input[value="518"]').setValue(true)
-    await button('添加所选政策').trigger('click')
-    editor.getComponent(ElDatePicker).vm.$emit('update:modelValue', '2026-12-15T12:34:56')
-    await editor.get('textarea').setValue('缩短活动时间')
-    await button('核对调整').trigger('click')
-    await flushPromises()
-    expect(editor.get('.end-card').text()).toContain('这张政策已不可调整')
-    expect(button('核对调整').element.disabled).toBe(true)
-    await button('移除调整').trigger('click')
-    expect(editor.find('.end-options input[value="518"]').exists()).toBe(false)
-    await editor.get('.end-options input[value="519"]').setValue(true)
-    await button('添加所选政策').trigger('click')
-    expect(editor.get('.end-card').text()).toContain('ZC-000519')
-    expect(fetchMock.mock.calls.some(([path]) => path === base)).toBe(false)
-  })
+      let replaced = false
+      const originalFetch = fetchMock.getMockImplementation()
+      fetchMock.mockImplementation(async (path, init) => {
+        if (path === base + '/options') {
+          return reply([replaced ? successor : endOption])
+        }
+        if (path === base + '/preview') {
+          replaced = true
+          return reply(
+            { message: '所选政策的负责平台已变化', code: 'POLICY_ADJUSTMENT_CHANGED' },
+            409,
+          )
+        }
+        return originalFetch(path, init)
+      })
+      await render('/apply/submissions')
+      await button('调整政策时间').trigger('click')
+      await flushPromises()
+      const editor = wrapper.get('.policy-end-dialog')
+      await editor.get('.end-options input[value="518"]').setValue(true)
+      await button('添加所选政策').trigger('click')
+      editor.getComponent(ElDatePicker).vm.$emit('update:modelValue', '2026-12-15T12:34:56')
+      await editor.get('textarea').setValue('缩短活动时间')
+      await button('核对调整').trigger('click')
+      await flushPromises()
+      expect(editor.get('.end-card').text()).toContain('这张政策已不可调整')
+      expect(editor.get('textarea').element.value).toBe('缩短活动时间')
+      expect(editor.get('.end-card').text()).toContain('2026-12-15 12:34:56')
+      expect(button('核对调整').element.disabled).toBe(true)
+      await button('移除调整').trigger('click')
+      await editor.get(`.end-options input[value="${nextId}"]`).setValue(true)
+      await button('添加所选政策').trigger('click')
+      expect(editor.get('.end-card').text()).toContain(successor.policyCode)
+      expect(fetchMock.mock.calls.some(([path]) => path === base)).toBe(false)
+    },
+  )
 
   it('返回编辑保留已保存草稿、商品及附件，直至逐段确认执行政策', async () => {
     applicability = matchedPreview()
@@ -820,7 +1307,7 @@ describe('申请人工作台组件协作', () => {
         fetchMock.mock.calls.filter(([url]) => url.includes('/submission-preview?')),
       ).toHaveLength(2)
       expect(wrapper.findAll('.scope-segment')).toHaveLength(2)
-      expect(wrapper.get('.scope-segment input[value="119"]').element.checked).toBe(false)
+      expect(wrapper.get('.scope-segment input[value="119"]').element.checked).toBe(hit)
       expect(savedStatus).toBe('DRAFT')
       await wrapper.get('.scope-segment input[value="238"]').setValue(true)
       await wrapper.get('.scope-segment input[value="119"]').setValue(true)
@@ -916,20 +1403,91 @@ describe('申请人工作台组件协作', () => {
     },
   )
 
-  it('提交结果未确认时保留申请地址及全部输入，不清空为新申请', async () => {
+  it.each([
+    ['保存草稿', false],
+    ['提交申请', false],
+    ['保存草稿', true],
+    ['提交申请', true],
+  ])('提交超时后通过「%s」回查已提交轮且不重发（有新编辑 %s）', async (action, edited) => {
     const router = await render()
     await selectPlatform('京东')
     await addModel()
     await wrapper.get('[aria-label="特别备注"]').setValue('待核对内容')
+    await wrapper.get('[aria-label="是否为内容场"] input[value="true"]').setValue()
     const previous = JSON.parse(JSON.stringify(wrapper.findComponent(ElForm).props('model')))
-    submitResponseMode = 'unknown'
+    const serve = fetchMock.getMockImplementation()
+    let canRead = false
+    fetchMock.mockImplementation((path, init) =>
+      path === '/api/policies/321' && !canRead
+        ? reply({ message: '暂时无法查询申请' }, 503)
+        : serve(path, init),
+    )
+    submitResponseMode = 'confirmed'
     await confirmFormSubmission()
     await flushPromises()
     expect(router.currentRoute.value.query.policyId).toBe('321')
     expect(wrapper.findComponent(ElForm).props('model')).toEqual(previous)
-    expect(document.body.textContent).toContain('请求结果待核对。当前输入已保留')
     expect(wrapper.text()).toContain('QA-321')
-    expect(button('提交申请').attributes('disabled')).toBeDefined()
+    expect(savedStatus).toBe('PENDING')
+    expect(submissionVersion).toBe(1)
+    expect(button(action).element.disabled).toBe(false)
+    expect(wrapper.text()).not.toContain('读取服务端版本')
+    if (edited) {
+      await wrapper.get('[aria-label="特别备注"]').setValue('回执丢失后补写')
+      const input = wrapper.get('input[type="file"]')
+      Object.defineProperty(input.element, 'files', {
+        value: [new File(['%PDF'], '待核对附件.pdf')],
+        configurable: true,
+      })
+      await input.trigger('change')
+      await flushPromises()
+    }
+    savedStatus = 'REJECTED'
+    version++
+    canRead = true
+    const savedMessage = vi.spyOn(ElMessage, 'success')
+    if (action === '提交申请') {
+      await wrapper.get('form').trigger('submit')
+    } else {
+      await button('保存草稿').trigger('click')
+    }
+    await flushPromises()
+    if (edited) {
+      expect(router.currentRoute.value.query.policyId).toBe('321')
+      expect(wrapper.get('[aria-label="特别备注"]').element.value).toBe('回执丢失后补写')
+      expect(wrapper.text()).toContain('待核对附件.pdf')
+      expect(draft.specialRemark).toBe('待核对内容')
+    } else {
+      await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/apply'))
+      expect(wrapper.findComponent(ElForm).props('model')).toEqual(createForm())
+    }
+    expect(
+      fetchMock.mock.calls.filter(([url]) => url === '/api/policy-reviews/321?submissionVersion=1'),
+    ).toHaveLength(1)
+    expect(fetchMock.mock.calls.some(([, init]) => init.method === 'PUT')).toBe(false)
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/321/submit'))).toHaveLength(1)
+    expect(savedMessage).not.toHaveBeenCalledWith('草稿保存成功')
+  })
+
+  it('提交超时后原单仍是草稿，再次提交时先回查原单再送审', async () => {
+    const router = await render()
+    await selectPlatform('京东')
+    await addModel()
+    submitResponseMode = 'unknown'
+    await confirmFormSubmission()
+    expect(savedStatus).toBe('DRAFT')
+    expect(submissionVersion).toBe(0)
+    expect(fetchMock.mock.calls.filter(([path]) => path.endsWith('/submit'))).toHaveLength(1)
+    expect(button('提交申请').element.disabled).toBe(false)
+
+    const previousRequests = fetchMock.mock.calls.length
+    submitResponseMode = null
+    await confirmFormSubmission()
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/apply'))
+    const retriedPaths = fetchMock.mock.calls.slice(previousRequests).map(([path]) => path)
+    expect(retriedPaths[0]).toBe('/api/policies/321')
+    expect(retriedPaths.filter((path) => path.endsWith('/submit'))).toHaveLength(1)
+    expect(submissionVersion).toBe(1)
   })
 
   it('删除本人草稿需确认，取消保留内容，成功后刷新并清除该草稿编辑缓存', async () => {
@@ -1031,28 +1589,161 @@ describe('申请人工作台组件协作', () => {
     expect(document.body.textContent).toContain('草稿已删除')
   })
 
-  it('版本冲突弹出错误后仍可读取服务端版本恢复编辑', async () => {
+  it('保存过期草稿时合并双方改动的独立字段', async () => {
     await render()
     await button('保存草稿').trigger('click')
     await flushPromises()
+    await wrapper.get('[aria-label="特别备注"]').setValue('保留本地备注')
+    version++
+    draft.selectedPlatforms = ['JD']
+    await button('保存草稿').trigger('click')
+    await flushPromises()
+    expect(draft).toMatchObject({ selectedPlatforms: ['JD'], specialRemark: '保留本地备注' })
+    expect(wrapper.get('.el-check-tag.is-checked').text()).toBe('京东')
+    expect(wrapper.find('.form-actions [role="alert"]').exists()).toBe(false)
+  })
+
+  it('金额尚未填完时先保存备注，保留旧金额和本地输入直到补全', async () => {
+    const router = await render()
+    await selectPlatform('京东')
+    await addModel()
+    const amount = () => wrapper.get('[aria-label="方案 1 补贴金额"]')
+    await amount().setValue('10.00')
+    await button('保存草稿').trigger('click')
+    await flushPromises()
+    const savedMessage = vi.spyOn(ElMessage, 'success')
+    await amount().setValue('12.')
+    await wrapper.get('[aria-label="特别备注"]').setValue('已确认平台活动')
+    await button('保存草稿').trigger('click')
+    await flushPromises()
+    expect(draft.specialRemark).toBe('已确认平台活动')
+    expect(draft.goodsForm.cards[0].subsidyPlans[0].fixedAmount).toBe('10.00')
+    expect(amount().element.value).toBe('12.')
+    expect(savedMessage).not.toHaveBeenCalled()
+    await confirmFormSubmission()
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/submit'))).toBe(false)
+    await openMenu(router, '我的提交')
+    await openMenu(router, '提交政策')
+    expect(amount().element.value).toBe('12.')
+    await amount().setValue('12.50')
+    await button('保存草稿').trigger('click')
+    await flushPromises()
+    expect(draft.goodsForm.cards[0].subsidyPlans[0].fixedAmount).toBe('12.50')
+    expect(savedMessage).toHaveBeenCalledExactlyOnceWith('草稿保存成功')
+  })
+
+  it.each([409, 503])('首次保存返回 %s 时按创建标识的状态决定能否重试', async (status) => {
+    const router = await render()
+    const remark = wrapper.get('[aria-label="特别备注"]')
+    await remark.setValue('首次填写内容')
     fetchMock.mockImplementationOnce(async () =>
-      reply({ code: 'POLICY_VERSION_CONFLICT', message: '申请已被更新，请重新读取。' }, 409),
+      status === 409
+        ? reply({ code: 'POLICY_CREATE_CONFLICT', message: '创建标识已使用。' }, 409)
+        : reply({ message: '首次保存回执未送达。' }, 503),
     )
     await button('保存草稿').trigger('click')
     await flushPromises()
-    expect(document.querySelector('.el-message--error')?.textContent).toContain(
-      '申请已被更新，请重新读取。',
-    )
-    expect(wrapper.find('.el-alert').exists()).toBe(false)
-    expect(button('保存草稿').attributes('disabled')).toBeDefined()
-    await button('读取服务端版本').trigger('click')
+    expect(remark.element.value).toBe('首次填写内容')
+    expect(button('提交申请').element.disabled).toBe(true)
+    expect(button('保存草稿').element.disabled).toBe(status === 409)
+    const creates = () => fetchMock.mock.calls.filter(([path]) => path === '/api/policies/drafts')
+    if (status === 409) {
+      await button('前往我的提交核对').trigger('click')
+      await vi.waitFor(() => expect(router.currentRoute.value.name).toBe('submissions'))
+      expect(creates()).toHaveLength(1)
+      return
+    }
+    await remark.setValue('回执丢失后继续填写')
+    await button('保存草稿').trigger('click')
     await flushPromises()
-    const confirm = [...document.querySelectorAll('.el-message-box button')].find((item) =>
-      item.textContent.includes('读取服务端版本'),
-    )
-    confirm.click()
+    expect(creates()).toHaveLength(2)
+    const [[, first], [, retried]] = creates()
+    expect(retried.headers['Idempotency-Key']).toBe(first.headers['Idempotency-Key'])
+    expect(retried.body).toBe(first.body)
+    expect(draft.specialRemark).toBe('回执丢失后继续填写')
+    expect(router.currentRoute.value.query.policyId).toBe('321')
+  })
+
+  it('审核人未配置时保留草稿，补齐分工后仍可直接保存及提交', async () => {
+    const router = await render()
+    await selectPlatform('京东')
+    await addModel()
+    await wrapper.get('[aria-label="方案 1 补贴金额"]').setValue('20.00')
+    wrapper
+      .findComponent(ElDatePicker)
+      .vm.$emit('update:modelValue', ['2026-12-04T09:00:00', '2026-12-05T18:00:00'])
+    await wrapper.get('[aria-label="特别备注"]').setValue('等审核分工就绪')
+    submitResponseMode = 'missing-reviewer'
+    await confirmFormSubmission()
+    expect(document.body.textContent).toContain('请管理员提前为本品牌指定终审采购')
+    expect(draft.specialRemark).toBe('等审核分工就绪')
+    expect(savedStatus).toBe('DRAFT')
+    expect(button('保存草稿').element.disabled).toBe(false)
+    expect(button('提交申请').element.disabled).toBe(false)
+    expect(wrapper.text()).not.toContain('读取服务端版本')
+    expect(wrapper.find('.form-actions [role="alert"]').exists()).toBe(false)
+    await wrapper.get('[aria-label="特别备注"]').setValue('已补充交接说明')
+    await button('保存草稿').trigger('click')
     await flushPromises()
-    expect(button('保存草稿').attributes('disabled')).toBeUndefined()
+    expect(draft.specialRemark).toBe('已补充交接说明')
+    submitResponseMode = null
+    await confirmFormSubmission()
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/apply'))
+    expect(savedStatus).toBe('PENDING')
+    expect(submissionVersion).toBe(1)
+  })
+
+  it('选品首次只取品牌，同一张申请重开和回到相同筛选范围时只刷新商品分页', async () => {
+    const router = await render()
+    await selectPlatform('京东')
+    const requests = (path) =>
+      fetchMock.mock.calls
+        .map(([url]) => new URL(url, 'http://localhost'))
+        .filter((url) => url.pathname === path)
+    const options = () =>
+      requests('/api/catalog/options').map((url) => Object.fromEntries(url.searchParams))
+    await openGoodsPicker()
+    expect(options()).toEqual([{ level: 'BRANDS' }])
+    await chooseGoodsFilter('商品品牌', white.brandId)
+    await chooseGoodsFilter('商品系列', white.seriesId)
+    await chooseGoodsFilter('商品机型', white.spuId)
+    expect(options()).toEqual([
+      { level: 'BRANDS' },
+      { level: 'SERIES', brandId: white.brandId },
+      { level: 'MODELS', brandId: white.brandId, seriesId: white.seriesId },
+      {
+        level: 'CONFIGURATIONS',
+        brandId: white.brandId,
+        seriesId: white.seriesId,
+        spuId: white.spuId,
+      },
+    ])
+    const pages = requests('/api/catalog/goods').length
+    document.querySelector('.policy-picker-footer button').click()
+    await flushPromises()
+    await openGoodsPicker()
+    expect(requests('/api/catalog/goods')).toHaveLength(pages + 1)
+    await chooseGoodsFilter('商品品牌', white.brandId)
+    await chooseGoodsFilter('商品系列', white.seriesId)
+    await chooseGoodsFilter('商品机型', white.spuId)
+    expect(options()).toHaveLength(4)
+    expect(requests('/api/catalog/goods').length).toBeGreaterThan(pages)
+
+    document.querySelector('.policy-picker-footer button').click()
+    await flushPromises()
+    await router.push({ name: 'submissions' })
+    await router.push({ name: 'apply' })
+    await flushPromises()
+    await openGoodsPicker()
+    expect(options()).toHaveLength(4)
+    document.querySelector('.policy-picker-footer button').click()
+    await flushPromises()
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValueOnce('confirm')
+    await button('清空表单').trigger('click')
+    await flushPromises()
+    await selectPlatform('京东')
+    await openGoodsPicker()
+    expect(options().slice(4)).toEqual([{ level: 'BRANDS' }])
   })
 
   it('选品加载失败弹出错误，保留重试入口并可恢复查询', async () => {
@@ -1060,7 +1751,7 @@ describe('申请人工作台组件协作', () => {
     await selectPlatform('京东')
     const normal = fetchMock.getMockImplementation()
     fetchMock.mockImplementation((path, init) =>
-      path === '/api/catalog/options'
+      new URL(path, 'http://localhost').pathname === '/api/catalog/options'
         ? reply({ message: '商品筛选项暂不可用' }, 503)
         : normal(path, init),
     )
@@ -1078,10 +1769,11 @@ describe('申请人工作台组件协作', () => {
     expect(document.querySelector('.policy-goods-picker').textContent).not.toContain('重试筛选项')
   })
 
-  it('多文件上传失败阻止保存，重试后绑定、刷新回填及移除引用', async () => {
+  it('草稿先保存表单和成功的附件，失败文件留在页面并在重试成功后绑定', async () => {
     const savedMessage = vi.spyOn(ElMessage, 'success')
     await render()
-    uploadFailure = '文件存储暂不可用'
+    await wrapper.get('[aria-label="特别备注"]').setValue('附件分批上传')
+    failedUploadName = '政策二.pdf'
     const input = wrapper.get('input[type="file"]')
     const files = [new File(['%PDF-1.7'], '政策一.pdf'), new File(['%PDF-1.7'], '政策二.pdf')]
     Object.defineProperty(input.element, 'files', { value: files, configurable: true })
@@ -1092,13 +1784,17 @@ describe('申请人工作台组件协作', () => {
     expect(wrapper.text()).toContain('上传失败')
     await button('保存草稿').trigger('click')
     await flushPromises()
-    expect(draft).toBeNull()
+    expect(draft.specialRemark).toBe('附件分批上传')
+    expect(draft.attachmentInfo).toEqual([
+      { type: 'FILE', id: 'file-政策一.pdf', originalName: '政策一.pdf' },
+    ])
     expect(savedMessage).not.toHaveBeenCalled()
-    expect(document.querySelector('.el-message--warning')?.textContent).toContain('有文件上传失败')
-    expect(wrapper.text()).not.toContain('有文件上传失败')
-    uploadFailure = null
-    await button('重试').trigger('click')
-    await flushPromises()
+    expect(wrapper.text()).toContain('政策二.pdf')
+    expect(wrapper.text()).toContain('上传失败')
+    await confirmFormSubmission()
+    expect(fetchMock.mock.calls.some(([url]) => url.includes('/submission-preview'))).toBe(false)
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/submit'))).toBe(false)
+    failedUploadName = null
     await button('重试').trigger('click')
     await flushPromises()
     await button('保存草稿').trigger('click')
@@ -1128,36 +1824,121 @@ describe('申请人工作台组件协作', () => {
     expect(router.currentRoute.value.query.policyId).toBe('321')
   })
 
-  it('零售场景可全选、清空或单独取消，保存后回填并在本人详情显示', async () => {
-    await render('/apply')
-    const inputs = () => wrapper.get('[aria-label="涉及场景"]').findAll('input[type="checkbox"]')
-    const checked = () => inputs().map((item) => item.element.checked)
-    expect(checked()).toEqual([false, true, false, false])
-    await inputs()[0].setValue(true)
-    expect(checked()).toEqual([true, true, true, true])
+  it('有未写完整的链接时，点击提交仍会保存其他可用内容', async () => {
+    await render()
+    const link = wrapper.get('[aria-label="附件链接"]')
+    await link.setValue('链接还没粘贴完整')
+    await wrapper.get('[aria-label="特别备注"]').setValue('库存活动资料')
+    expect(link.element.validity.typeMismatch).toBe(true)
+    button('提交申请').element.click()
+    await flushPromises()
+    expect(draft).toMatchObject({ specialRemark: '库存活动资料', attachmentInfo: [] })
+    expect(link.element.value).toBe('链接还没粘贴完整')
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/submit'))).toBe(false)
+  })
+
+  it('运营新建零售政策默认选否，直接提交时按非内容场保存', async () => {
+    await render()
+    const selected = wrapper.get('[aria-label="是否为内容场"] input:checked')
+    expect(selected.element.value).toBe('false')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(draft.contentScene).toBe(false)
+    expect(savedStatus).toBe('PENDING')
+  })
+
+  it('未填内容场的零售草稿须补选，保存后可回填并改选提交', async () => {
+    draft = { ...policyDraft(createForm()), contentScene: null }
+    version = 1
+    await render('/apply?policyId=321')
+    const group = () => wrapper.get('[aria-label="是否为内容场"]')
+    expect(group().find('input:checked').exists()).toBe(false)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(draft.contentScene).toBeNull()
+    expect(document.body.textContent).toContain('请选择是否为内容场')
+    expect(savedStatus).toBe('DRAFT')
+
+    await group().get('input[value="true"]').setValue()
     await button('保存草稿').trigger('click')
     await flushPromises()
-    expect(draft.sceneTypes).toEqual(['NATIONAL_SUB', 'LOCAL_SUB', 'SELF_SUB'])
-    await inputs()[0].setValue(false)
-    expect(checked()).toEqual([false, false, false, false])
-    await inputs()[0].setValue(true)
-    await inputs()[2].setValue(false)
-    await button('保存草稿').trigger('click')
-    await flushPromises()
-    expect(draft.sceneTypes).toEqual(['NATIONAL_SUB', 'SELF_SUB'])
+    expect(draft.contentScene).toBe(true)
     wrapper.unmount()
     wrapper = null
     const router = await render('/apply?policyId=321')
-    expect(checked()).toEqual([false, true, false, true])
+    expect(group().get('input:checked').element.value).toBe('true')
+    await group().get('input[value="false"]').setValue()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(draft.contentScene).toBe(false)
+    expect(savedStatus).toBe('PENDING')
     await router.push('/apply/submissions')
     await flushPromises()
     await button('详情').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('国补、自补')
-    expect(wrapper.findComponent(PolicyReviewMembers).exists()).toBe(false)
+    expect(
+      wrapper
+        .get('.submission-content')
+        .findAll('tr')
+        .map((row) => row.text()),
+    ).toContain('是否为内容场否')
   })
 
-  it.each(['同一轮次', '已变更截止', '已无分工'])(
+  it('零售场景可全选、清空或单独取消，保存后回填并在本人详情显示', async () => {
+    await render('/apply')
+    const labels = () => wrapper.get('[aria-label="涉及场景"]').findAll('label')
+    const checked = () =>
+      labels()
+        .filter((item) => item.get('input').element.checked)
+        .map((item) => item.text())
+    const choose = (name, value) =>
+      labels()
+        .find((item) => item.text() === name)
+        .get('input')
+        .setValue(value)
+    expect(labels().map((item) => item.text())).toContain('无')
+    expect(checked()).toEqual(['国补'])
+    await choose('全部', true)
+    expect(checked()).toEqual(['全部', '国补', '地补', '自补'])
+    await button('保存草稿').trigger('click')
+    await flushPromises()
+    expect(draft.sceneTypes).toEqual(['NATIONAL_SUB', 'LOCAL_SUB', 'SELF_SUB'])
+    await choose('全部', false)
+    expect(checked()).toEqual(['无'])
+    await choose('全部', true)
+    await choose('地补', false)
+    await button('保存草稿').trigger('click')
+    await flushPromises()
+    expect(draft.sceneTypes).toEqual(['NATIONAL_SUB', 'SELF_SUB'])
+    await choose('无', true)
+    expect(checked()).toEqual(['无'])
+    await button('保存草稿').trigger('click')
+    await flushPromises()
+    expect(draft.sceneTypes).toEqual([])
+    wrapper.unmount()
+    wrapper = null
+    const router = await render('/apply?policyId=321')
+    expect(checked()).toEqual(['无'])
+    await choose('自补', true)
+    expect(checked()).toEqual(['自补'])
+    await choose('自补', false)
+    expect(checked()).toEqual(['无'])
+    await confirmFormSubmission()
+    expect(draft.sceneTypes).toEqual([])
+    expect(savedStatus).toBe('PENDING')
+    await router.push('/apply/submissions')
+    await flushPromises()
+    await button('详情').trigger('click')
+    await flushPromises()
+    expect(
+      wrapper
+        .get('.submission-content')
+        .findAll('tr')
+        .map((row) => row.text()),
+    ).toContain('补贴场景无')
+  })
+
+  it.each(['同一轮次', '已变更截止', '已无分工', '重提时跨过开始时间'])(
     '驳回后保存并返回仍核对上轮批量调整、原因和文件（%s）',
     async (scenario) => {
       draft = {
@@ -1166,6 +1947,7 @@ describe('申请人工作台组件协作', () => {
         verifyType: 'SALES',
         sceneTypes: ['NATIONAL_SUB'],
         estimated: false,
+        contentScene: false,
         startTime: null,
         endTime: null,
         specialRemark: '',
@@ -1175,6 +1957,9 @@ describe('申请人工作台组件协作', () => {
       savedStatus = 'REJECTED'
       version = 3
       submissionVersion = 1
+      if (scenario === '重提时跨过开始时间') {
+        submitResponseMode = 'became-late'
+      }
       const target =
         scenario === '已变更截止'
           ? { ...endOption.target, previousEnd: '2026-12-27T12:34:56+08:00' }
@@ -1201,6 +1986,16 @@ describe('申请人工作台组件协作', () => {
       await button('继续编辑').trigger('click')
       await flushPromises()
       await confirmFormSubmission()
+      if (scenario === '同一轮次' || scenario === '重提时跨过开始时间') {
+        expect(wrapper.find('.policy-end-dialog').exists()).toBe(false)
+        expect(wrapper.text()).toContain('本次申请调整 1 张政策的截止时间')
+        const previewPosts = fetchMock.mock.calls.filter(
+          ([url, init]) => url.endsWith('/submission-preview') && init.method === 'POST',
+        )
+        expect(JSON.parse(previewPosts.at(-1)[1].body).endAdjustments).toEqual(rejectedAdjustments)
+        await button('修改时间调整').trigger('click')
+        await flushPromises()
+      }
       const editor = wrapper.get('.policy-end-dialog')
       expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/submit'))).toBe(false)
       if (scenario === '已无分工') {
@@ -1223,12 +2018,139 @@ describe('申请人工作台组件协作', () => {
         await button('确认提交').trigger('click')
       }
       await flushPromises()
-      const submitted = fetchMock.mock.calls.find(([url]) => url.endsWith('/submit'))
+      if (scenario === '重提时跨过开始时间') {
+        expect(wrapper.find('.policy-end-dialog').exists()).toBe(false)
+        await wrapper.get('textarea[aria-label="补提原因"]').setValue('退回期间活动已经开始')
+        await button('直接提交').trigger('click')
+        await flushPromises()
+        const posts = fetchMock.mock.calls
+          .filter(([url]) => url.endsWith('/submit'))
+          .map(([, init]) => JSON.parse(init.body))
+        expect(posts).toHaveLength(2)
+        expect(posts[1]).toEqual({ ...posts[0], lateReason: '退回期间活动已经开始' })
+        expect(
+          fetchMock.mock.calls.some(
+            ([url, init]) => url.startsWith('/api/attachments/') && init.method === 'DELETE',
+          ),
+        ).toBe(false)
+      }
+      const submitted = fetchMock.mock.calls.filter(([url]) => url.endsWith('/submit')).at(-1)
       const expected = scenario === '已无分工' ? [] : [{ ...rejectedAdjustments[0], target }]
       expect(JSON.parse(submitted[1].body).endAdjustments).toEqual(expected)
       expect(submissionVersion).toBe(2)
     },
   )
+
+  it.each([
+    ['PRODUCT_REVIEW', '产品运营初审'],
+    ['PURCHASE_REVIEW', '采购终审'],
+  ])('%s退回后从我的提交回填表单、补提原因和仍有效的逐段选择', async (stage, label) => {
+    savedStatus = 'REJECTED'
+    submissionVersion = 1
+    version = 3
+    auditRounds = [{ log: { submissionVersion, auditStatus: 'REJECTED', rejectedAtStage: stage } }]
+    applicability = matchedPreview()
+    const [{ scope, policies, segments }] = applicability.scopes
+    const good = { ...white, ...policies[0].selections[0].products[0] }
+    const { goodsId, spuId, ram, rom } = good
+    rows = [good]
+    draft = {
+      perspective: 'RETAIL',
+      selectedPlatforms: ['JD'],
+      verifyType: 'SALES',
+      sceneTypes: ['NATIONAL_SUB', 'LOCAL_SUB'],
+      estimated: true,
+      contentScene: false,
+      startTime: '2026-11-01T08:00:00+08:00',
+      endTime: '2026-11-22T23:59:59+08:00',
+      specialRemark: '上轮的活动说明',
+      attachmentInfo: [
+        { type: 'LINK', url: 'https://example.com/activity' },
+        { type: 'FILE', id: 'file-10', originalName: '活动文件.pdf' },
+      ],
+      goodsForm: {
+        cards: [
+          {
+            key: 'model-1',
+            cardType: 'COMMON',
+            followsOrderPlatforms: true,
+            targets: [{ goodsId, spuId, ram, rom }],
+            subsidyPlans: [
+              {
+                key: 'plan-1',
+                subsidyMode: 'FIXED',
+                fixedAmount: '150.00',
+              },
+            ],
+            platformAssignments: [{ platformCode: 'JD', planKey: 'plan-1', quantity: null }],
+          },
+        ],
+      },
+    }
+    const original = structuredClone(draft)
+    rejectedLateSubmission = {
+      reason: '平台活动晚于原定时间通知',
+      submittedAt: '2026-11-01T09:30:00+08:00',
+      startTime: draft.startTime,
+      recipientId: '18',
+      recipientName: '运营统筹',
+    }
+    lateSubmission = { required: true, recipientConfigured: true }
+    const decisions = segments.map(({ through }, index) => ({
+      scope,
+      through,
+      choice: 'SELECT',
+      selectedPolicyIds: index === 0 ? ['118', '321'] : ['119'],
+    }))
+    // 采购退回样例在重提前发生范围变化，服务端只允许回填第一段。
+    const changed = stage === 'PURCHASE_REVIEW'
+    restoredDecisions = changed ? decisions.slice(0, 1) : decisions
+    if (!changed) {
+      applicability.adjustmentOptions = [endOption]
+      rejectedAdjustments = [
+        {
+          target: endOption.target,
+          endTime: '2026-12-15T12:34:56+08:00',
+          reason: '平台原活动提前结束',
+          attachmentInfo: [{ type: 'FILE', id: 'file-23', originalName: '调整证明.pdf' }],
+        },
+      ]
+    }
+
+    await render('/apply/submissions')
+    await button('继续编辑').trigger('click')
+    await vi.waitFor(() => expect(wrapper.get('.policy-rejection').text()).toContain(label))
+    expect(wrapper.get('[aria-label="特别备注"]').element.value).toBe(original.specialRemark)
+    expect(wrapper.get('[aria-label="下载附件 活动文件.pdf"]').text()).toBe('活动文件.pdf')
+    await confirmFormSubmission()
+    expect(draft).toEqual({ ...original, recordVersion: 3 })
+    const reason = wrapper.get('textarea[aria-label="补提原因"]')
+    expect(reason.element.value).toBe(rejectedLateSubmission.reason)
+    const [first, second] = wrapper.findAll('.scope-segment')
+    expect(first.get('input[value="321"]').element.checked).toBe(true)
+    expect(first.get('input[value="118"]').element.checked).toBe(true)
+    expect(second.get('input[value="321"]').element.checked).toBe(false)
+    expect(second.get('input[value="119"]').element.checked).toBe(!changed)
+    expect(button('确认整单并提交').element.disabled).toBe(changed)
+    if (changed) {
+      await second.get('input[value="119"]').setValue(true)
+    }
+    await first.get('input[value="321"]').setValue(false)
+    await reason.setValue('已补齐活动通知')
+    await button('确认整单并提交').trigger('click')
+    await button('确认提交').trigger('click')
+    await flushPromises()
+    const submitted = fetchMock.mock.calls.filter(([url]) => url.endsWith('/submit'))
+    expect(submitted).toHaveLength(1)
+    expect(JSON.parse(submitted[0][1].body)).toEqual({
+      recordVersion: 4,
+      confirmationToken: changed ? 'scope-4' : 'adjusted-4',
+      decisions: [{ ...decisions[0], selectedPolicyIds: ['118'] }, decisions[1]],
+      lateReason: '已补齐活动通知',
+      ...(changed ? {} : { endAdjustments: rejectedAdjustments }),
+    })
+    expect(submissionVersion).toBe(2)
+  })
 
   it('申请人仅查看当前申请和驳回原因，并以最新版本重新提交原单', async () => {
     draft = {
@@ -1237,6 +2159,7 @@ describe('申请人工作台组件协作', () => {
       verifyType: 'SALES',
       sceneTypes: ['NATIONAL_SUB'],
       estimated: false,
+      contentScene: true,
       startTime: null,
       endTime: null,
       specialRemark: '当前可编辑说明',
@@ -1299,7 +2222,13 @@ describe('申请人工作台组件协作', () => {
     expect(wrapper.text()).not.toContain('历轮审核')
     expect(wrapper.text()).not.toContain('提交快照')
     expect(wrapper.text()).not.toContain('第 1 轮')
-    expect(wrapper.find('[role="tab"]').exists()).toBe(false)
+    const detailTabs = wrapper.get('[aria-label="申请详情内容"]').findAll('[role="tab"]')
+    expect(detailTabs.map((tab) => tab.text())).toEqual(['当前申请', '时间调整记录', '撤销记录'])
+    await detailTabs[1].trigger('click')
+    expect(wrapper.text()).toContain('暂无时间调整记录')
+    await detailTabs[2].trigger('click')
+    expect(wrapper.text()).toContain('暂无撤销记录')
+    await detailTabs[0].trigger('click')
     expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/9007199254740993'))).toBe(false)
     await button('继续编辑').trigger('click')
     await vi.waitFor(() => expect(wrapper.find('.policy-form').exists()).toBe(true))
@@ -1470,6 +2399,12 @@ describe('申请人工作台组件协作', () => {
     expect(router.currentRoute.value.query.policyId).toBe('654')
     complete(reply({ message: '读取目标申请失败' }, 503))
     await flushPromises()
+    expect(button('重新加载').element.disabled).toBe(false)
+    await button('重新加载').trigger('click')
+    await flushPromises()
+    complete(reply({ message: '目标申请暂时无法读取' }, 503))
+    await flushPromises()
+    expect(fetchMock.mock.calls.filter(([url]) => url === '/api/policies/654')).toHaveLength(2)
     await router.push('/apply?policyId=321')
     await flushPromises()
     expect(router.currentRoute.value.query.policyId).toBe('321')
@@ -1963,18 +2898,78 @@ describe('申请人工作台组件协作', () => {
       ['拼多多', '京东', '抖音'],
     )
     expect(wrapper.get('[aria-label="方案 1 补贴金额"]').element.value).toBe('0.10')
+    expect(
+      wrapper
+        .findAll('.policy-subsidy')[0]
+        .findAll('.el-form-item__label')
+        .map((label) => label.text()),
+    ).toEqual(['补贴方式', '补贴金额'])
     wrapper
       .findAllComponents(ElSelect)
       .find((item) => item.find('input[aria-label="方案 1 补贴方式"]').exists())
       .vm.$emit('update:modelValue', 'RATIO')
     await flushPromises()
     expect(wrapper.find('[aria-label="方案 1 补贴金额"]').exists()).toBe(false)
+    const scheme = wrapper.findAll('.policy-subsidy')[0]
+    expect(scheme.findAll('.el-form-item__label').map((label) => label.text())).toEqual([
+      '补贴方式',
+      '补贴比例',
+      '每台补贴上限',
+      '计算基数',
+    ])
+    expect(scheme.findAll('.el-input-group__append').map((item) => item.text())).toEqual([
+      '%',
+      '元',
+    ])
+    expect(scheme.findAll('.el-form-item.is-required')).toHaveLength(4)
+    await scheme.get('[aria-label="方案 1 补贴比例"]').setValue('10.00')
+    scheme
+      .findAllComponents(ElSelect)
+      .find((item) => item.props('ariaLabel') === '方案 1 计算基数')
+      .vm.$emit('update:modelValue', 'RETAIL_PRICE')
+    wrapper
+      .findComponent(ElDatePicker)
+      .vm.$emit('update:modelValue', ['2026-12-04T09:00:00', '2026-12-05T18:00:00'])
+    await button('保存草稿').trigger('click')
+    await flushPromises()
+    expect(draft.goodsForm.cards[0].subsidyPlans[0]).toMatchObject({
+      subsidyMode: 'RATIO',
+      ratio: '10.00',
+      maxSubsidyAmount: null,
+    })
+    await confirmFormSubmission()
+    expect(document.body.textContent).toContain('请填写每台补贴上限')
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/submit'))).toBe(false)
+    await scheme.get('[aria-label="方案 1 每台补贴上限"]').setValue('260.00')
+    const unassigned = wrapper.findAll('.policy-subsidy')[1]
+    expect(unassigned.get('.policy-subsidy-platforms').text()).toBe('未分配平台')
+    unassigned.getComponent(ElSelect).vm.$emit('update:modelValue', 'RATIO')
+    await flushPromises()
+    await confirmFormSubmission()
+    expect(document.body.textContent).toContain('请填写每台补贴上限')
+    expect(draft.goodsForm.cards[0].subsidyPlans[1].maxSubsidyAmount).toBeNull()
+    expect(savedStatus).toBe('DRAFT')
+    await unassigned.get('[aria-label="方案 2 每台补贴上限"]').setValue('0.00')
+    await button('保存草稿').trigger('click')
+    await flushPromises()
+    expect(draft.goodsForm.cards[0].subsidyPlans[0]).toMatchObject({
+      subsidyMode: 'RATIO',
+      ratio: '10.00',
+      maxSubsidyAmount: '260.00',
+    })
+    expect(draft.goodsForm.cards[0].subsidyPlans[1].maxSubsidyAmount).toBe('0.00')
+    wrapper.unmount()
+    wrapper = null
+    await render('/apply?policyId=321')
+    expect(wrapper.get('[aria-label="方案 1 每台补贴上限"]').element.value).toBe('260.00')
+    expect(wrapper.get('[aria-label="方案 2 每台补贴上限"]').element.value).toBe('0.00')
     wrapper
       .findAllComponents(ElSelect)
       .find((item) => item.find('input[aria-label="方案 1 补贴方式"]').exists())
       .vm.$emit('update:modelValue', 'FIXED')
     await flushPromises()
     expect(wrapper.get('[aria-label="方案 1 补贴金额"]').element.value).toBe('')
+    expect(wrapper.find('[aria-label="方案 1 每台补贴上限"]').exists()).toBe(false)
   })
 
   it('同一表单切换百亿后仅显示百亿平台与公共字段', async () => {
@@ -1992,7 +2987,9 @@ describe('申请人工作台组件协作', () => {
   })
 
   it('取消渠道清除时保留内容，确认后切换渠道并清空明细', async () => {
+    permitted = crossChannel
     await render()
+    await wrapper.get('[aria-label="是否为内容场"] input[value="true"]').setValue()
     await selectPlatform('京东')
     await addModel()
     await wrapper.get('[aria-label="方案 1 补贴金额"]').setValue('0')
@@ -2005,6 +3002,7 @@ describe('申请人工作台组件协作', () => {
     cancel.click()
     await flushPromises()
     expect(channel.props('modelValue')).toBe('RETAIL')
+    expect(wrapper.get('[aria-label="是否为内容场"] input:checked').element.value).toBe('true')
     expect(wrapper.get('[aria-label="方案 1 补贴金额"]').element.value).toBe('0')
     channel.vm.$emit('update:modelValue', 'BILLION')
     await flushPromises()
@@ -2016,6 +3014,9 @@ describe('申请人工作台组件协作', () => {
     expect(channel.props('modelValue')).toBe('BILLION')
     expect(wrapper.findAll('.el-radio-group')).toHaveLength(0)
     expect(wrapper.find('.policy-model-card').exists()).toBe(false)
+    await button('保存草稿').trigger('click')
+    await flushPromises()
+    expect(draft.contentScene).toBeNull()
   })
 
   it('日期精确到秒且可清空，文件上传后能移除，提交失败保留草稿', async () => {
@@ -2042,6 +3043,7 @@ describe('申请人工作台组件协作', () => {
     await flushPromises()
     expect(wrapper.text()).not.toContain('说明.pdf')
     submitFailure = '请选择整单平台。'
+    await wrapper.get('[aria-label="是否为内容场"] input[value="false"]').setValue()
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(document.querySelector('.el-message--error')?.textContent).toContain(

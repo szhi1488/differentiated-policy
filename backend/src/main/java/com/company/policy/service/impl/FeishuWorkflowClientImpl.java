@@ -98,8 +98,28 @@ public class FeishuWorkflowClientImpl implements FeishuWorkflowClient {
             String idempotencyKey,
             Runnable beforePost) {
         var content = FeishuGroupPost.content(json, summary, mentionOpenIds);
+        return sendToChat(chatId, "post", content, mentionOpenIds, idempotencyKey, beforePost);
+    }
+
+    @Override
+    public String sendGroupCard(
+            String chatId,
+            JsonNode card,
+            List<String> mentionOpenIds,
+            String idempotencyKey,
+            Runnable beforePost) {
+        return sendToChat(chatId, "interactive", card, mentionOpenIds, idempotencyKey, beforePost);
+    }
+
+    private String sendToChat(
+            String chatId,
+            String type,
+            JsonNode content,
+            List<String> mentionOpenIds,
+            String idempotencyKey,
+            Runnable beforePost) {
         if (!mentionOpenIds.isEmpty()) verifyGroupMembers(chatId, mentionOpenIds);
-        return sendMessage("chat_id", chatId, "post", content, idempotencyKey, beforePost);
+        return sendMessage("chat_id", chatId, type, content, idempotencyKey, beforePost);
     }
 
     private void verifyGroupMembers(String chatId, List<String> recipients) {

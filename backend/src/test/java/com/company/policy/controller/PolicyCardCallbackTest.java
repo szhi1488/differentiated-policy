@@ -92,7 +92,7 @@ class PolicyCardCallbackTest {
                 TENANT,
                 id,
                 """
-            {"submissionVersion":1,"consent":{"endAdjustments":[{"target":{"policyId":"41","auditLogId":"11","previousEnd":"2026-12-22T00:00:00+08:00","recordVersion":3},
+            {"applicantName":"首轮小林","submissionVersion":1,"consent":{"endAdjustments":[{"target":{"policyId":"41","auditLogId":"11","previousEnd":"2026-12-22T00:00:00+08:00","recordVersion":3},
             "endTime":"2026-12-20T00:00:00+08:00","reason":"渠道提前结束"}]}}
             """);
         jdbc.update(
@@ -206,7 +206,10 @@ class PolicyCardCallbackTest {
                         .put("perspective", "RETAIL")
                         .put("from", "2026-12-01T00:00:00")
                         .put("through", "2026-12-04T23:59:59");
-        segment.set("scope", json.valueToTree(Map.of("platformCode", "JD", "goodsId", "8")));
+        segment.set(
+                "scope",
+                json.valueToTree(
+                        Map.of("perspective", "RETAIL", "platformCode", "JD", "goodsId", "8")));
         return segment;
     }
 
@@ -276,6 +279,22 @@ class PolicyCardCallbackTest {
                 .orElseThrow();
     }
 
+    private static void assertPendingCardFooter(JsonNode card, String name) {
+        var elements = card.at("/body/elements");
+        assertSubmitterLine(elements, elements.size() - 3, name);
+        assertThat(elements.path(elements.size() - 2).path("tag").asText()).isEqualTo("hr");
+        assertThat(elements.path(elements.size() - 1).path("tag").asText()).isEqualTo("form");
+    }
+
+    private static void assertSubmitterLine(JsonNode elements, int index, String name) {
+        var line = elements.path(index).path("text");
+        assertThat(line.path("tag").asText()).isEqualTo("plain_text");
+        assertThat(line.path("content").asText()).isEqualTo("本单提交人　" + name);
+        assertThat(elements.findValuesAsText("content"))
+                .filteredOn(text -> text.startsWith("本单提交人　"))
+                .containsExactly("本单提交人　" + name);
+    }
+
     @Test
     void kuaishouCardShowsTheFrozenPairInTheSamePeriodAsEachPolicysOwnSubsidy() throws Exception {
         var prior = policyForCard(18, fixed("10.00"), null);
@@ -287,7 +306,6 @@ class PolicyCardCallbackTest {
         for (var policy : selected) {
             policy.putArray("sceneTypes").add("NATIONAL_SUB");
             ((ObjectNode) policy.at("/selections/0")).put("wholeConfigurationGoodsCount", 1);
-            ((ObjectNode) policy.at("/selections/0/subsidy")).put("maxSubsidyAmount", "100.00");
             ((ObjectNode) policy.at("/selections/0/products/0"))
                     .put("modelName", "Reno17 Pro")
                     .put("ram", "12GB")
@@ -313,13 +331,17 @@ class PolicyCardCallbackTest {
                                                 true,
                                                 "changes",
                                                 List.of(change))),
-                                "{}"));
+                                """
+                                {"submissionVersion":1,"applicantName":"本轮运营",
+                                 "form":{"perspective":"RETAIL","contentScene":false}}
+                                """));
         var cards = new PolicyProductCardBuilder(mapper, json, new PolicySnapshotCodec());
         JsonNode rendered = json.valueToTree(cards.build(TENANT, 19, 1, firstMember));
         assertThat(rendered.path("schema").asText()).isEqualTo("2.0");
         assertThat(rendered.at("/header/title/content").asText()).contains("政策叠加初审");
         assertThat(rendered.at("/header/subtitle/content").asText()).contains("ZC-000019", "第 1 轮");
         var elements = rendered.at("/body/elements");
+        assertThat(elements.findValuesAsText("content")).contains("是否为内容场：否");
         var group = element(elements, "column_set");
         assertThat(group.at("/columns/0/background_style").asText()).isEqualTo("blue-50");
         var visible = group.findValuesAsText("content");
@@ -332,8 +354,8 @@ class PolicyCardCallbackTest {
                         "2026-12-13 00:00:00");
         assertThat(String.join("\n", elements.findValuesAsText("content")))
                 .contains(
-                        "ZC-000018（原政策）\n国补 · 核销类型：销售维度 · 固定金额 10 元/台，上限 100 元",
-                        "ZC-000019（本次申请）\n国补 · 核销类型：激活维度 · 固定金额 20 元/台，上限 100 元");
+                        "ZC-000018（原政策）\n国补 · 核销类型：销售维度 · 固定金额 10 元/台",
+                        "ZC-000019（本次申请）\n国补 · 核销类型：激活维度 · 固定金额 20 元/台");
         var form = element(elements, "form");
         assertThat(form.path("name").asText()).isEqualTo("rejection");
         var formElements = form.path("elements");
@@ -360,6 +382,7 @@ class PolicyCardCallbackTest {
         }
         assertThat(rendered.findValuesAsText("type")).doesNotContain("open_url");
         assertThat(elements.get(elements.size() - 1)).isEqualTo(form);
+        assertPendingCardFooter(rendered, "本轮运营");
         assertThat(rendered.findValuesAsText("default_url")).isEmpty();
         assertThat(rendered.findValues("value"))
                 .allSatisfy(
@@ -385,7 +408,7 @@ class PolicyCardCallbackTest {
                         .put("subsidyMode", "RATIO")
                         .put("priceBase", "HAND_PRICE")
                         .put("ratio", "5.50")
-                        .put("maxSubsidyAmount", "49.25");
+                        .put("maxSubsidyAmount", "9.25");
         var current = policyForCard(id, ratio, 0).put("verifyType", "ACTIVATION");
         var omitted = policyForCard(73, fixed("99.87"), null);
         a.putArray("sceneTypes").add("NATIONAL_SUB");
@@ -404,7 +427,7 @@ class PolicyCardCallbackTest {
                 .containsOnlyOnce("ZC-000071（原政策）\n国补 · 核销类型：销售维度 · 固定金额 31.25 元/台")
                 .containsOnlyOnce(
                         current.path("policyCode").asText()
-                                + "（本次申请）\n地补 · 核销类型：激活维度 · 比例补贴 到手价 × 5.5%，上限 49.25 元，数量 0 台")
+                                + "（本次申请）\n地补 · 核销类型：激活维度 · 比例补贴 到手价 × 5.5%，每台补贴上限 9.25 元，数量 0 台")
                 .doesNotContain("ZC-000073", "99.87");
         if (threePolicies) {
             assertThat(body)
@@ -412,6 +435,24 @@ class PolicyCardCallbackTest {
         } else {
             assertThat(body).doesNotContain("ZC-000072", "42.75");
         }
+    }
+
+    @Test
+    void aSpecifiedSkuKeepsItsColorWhenBothOriginalPoliciesFiledASingleGoodsConfiguration()
+            throws Exception {
+        var first = policyForCard(71, fixed("200.00"), null);
+        var second = policyForCard(72, ratio("10", "LOCAL_ACTUAL", "100.00"), null);
+        var current = policyForCard(id, ratio("10", "HAND_PRICE", "100.00"), null);
+        for (var original : List.of(first, second)) {
+            ((ObjectNode) original.at("/selections/0")).put("wholeConfigurationGoodsCount", 1);
+        }
+        ((ObjectNode) current.at("/selections/0")).put("cardType", "SPECIFIED");
+        var selected = List.of(first, second, current);
+        String body =
+                showSegments(List.of(stackedSegment(List.of(first, second), selected, selected)));
+        assertThat(body)
+                .contains("手机配置　Reno 8GB+128GB 星夜黑", "数量未填写")
+                .doesNotContain("整组配置", "每件申报数量");
     }
 
     @Test
@@ -448,9 +489,9 @@ class PolicyCardCallbackTest {
             String scenario) throws Exception {
         String oldEnd = "2027-01-10T00:00:00";
         String newEnd = "2027-01-16T00:00:00+08:00";
-        var original = policyForCard(27, ratio("10", "POLICY_PRICE"), null);
+        var original = policyForCard(27, ratio("10", "POLICY_PRICE", "100.00"), null);
         original.put("submissionVersion", 2).put("auditLogId", "127");
-        var application = policyForCard(30, ratio("12", "HAND_PRICE"), null);
+        var application = policyForCard(30, ratio("12", "HAND_PRICE", "80.00"), null);
         application
                 .put("proposed", true)
                 .put("submissionVersion", 4)
@@ -527,6 +568,8 @@ class PolicyCardCallbackTest {
                         true);
         var snapshot =
                 Map.of(
+                        "applicantName",
+                        "第四轮提交人",
                         "submissionVersion",
                         4,
                         "consent",
@@ -551,6 +594,7 @@ class PolicyCardCallbackTest {
                                 json.writeValueAsString(snapshot)));
         var cards = new PolicyProductCardBuilder(mapper, json, new PolicySnapshotCodec());
         JsonNode card = json.valueToTree(cards.build(TENANT, 30, 4, firstMember));
+        assertPendingCardFooter(card, "第四轮提交人");
         var content = card.at("/body/elements").findValuesAsText("content");
         String body = String.join("\n", content);
         assertThat(body)
@@ -562,8 +606,10 @@ class PolicyCardCallbackTest {
             assertThat(periods).containsExactly("快手零售 · 2027-01-01 00:00:00 至 2027-01-13 00:00:00");
             assertThat(body)
                     .containsOnlyOnce("拟叠加执行 · ZC-000027 ＋ ZC-000030")
-                    .containsOnlyOnce("ZC-000027（原政策）\n国补 · 核销类型：销售维度 · 比例补贴 政策价 × 10%")
-                    .containsOnlyOnce("ZC-000030（本次申请）\n国补 · 核销类型：激活维度 · 比例补贴 到手价 × 12%")
+                    .containsOnlyOnce(
+                            "ZC-000027（原政策）\n国补 · 核销类型：销售维度 · 比例补贴 政策价 × 10%，每台补贴上限 100 元")
+                    .containsOnlyOnce(
+                            "ZC-000030（本次申请）\n国补 · 核销类型：激活维度 · 比例补贴 到手价 × 12%，每台补贴上限 80 元")
                     .doesNotContain("（延期）", "本轮随单延期");
         } else {
             assertThat(periods)
@@ -576,11 +622,12 @@ class PolicyCardCallbackTest {
         }
     }
 
-    private JsonNode ratio(String value, String base) {
+    private JsonNode ratio(String value, String base, String cap) {
         return json.createObjectNode()
                 .put("subsidyMode", "RATIO")
                 .put("priceBase", base)
-                .put("ratio", value);
+                .put("ratio", value)
+                .put("maxSubsidyAmount", cap);
     }
 
     @Test
@@ -707,12 +754,15 @@ class PolicyCardCallbackTest {
                 "UPDATE policy_audit_log SET snapshot_data=? WHERE policy_id=?",
                 json.writeValueAsString(
                         Map.of(
+                                "applicantName",
+                                "运🟩".repeat(32),
                                 "submissionVersion",
                                 1,
                                 "consent",
                                 Map.of("endAdjustments", reasons))),
                 id);
         var output = card(firstMember);
+        assertPendingCardFooter(output, "运🟩".repeat(32));
         String openId = "ou_" + "a".repeat(64);
         String uuid = "b".repeat(50);
         for (var value : output.findValues("value")) {
@@ -775,9 +825,18 @@ class PolicyCardCallbackTest {
         postCallback(reject).andExpect(jsonPath("$.toast.type").value("info"));
         postCallback(approve).andExpect(jsonPath("$.toast.type").value("error"));
         assertThat(count("policy_review_decision")).isOne();
-        assertThat(card(firstMember).toString())
+        jdbc.update(
+                "INSERT INTO policy_audit_log(brand_id,series_id,perspective,tenant_key,policy_id,version,snapshot_data) VALUES(80000,80000,'RETAIL',?,?,2,?)",
+                TENANT,
+                id,
+                "{\"submissionVersion\":2,\"applicantName\":\"重提小林\"}");
+        jdbc.update("UPDATE policy_apply SET current_version=2 WHERE id=?", id);
+        var completed = card(firstMember);
+        var elements = completed.at("/body/elements");
+        assertSubmitterLine(elements, elements.size() - 1, "首轮小林");
+        assertThat(completed.toString())
                 .contains("姓名" + first, "核对补贴")
-                .doesNotContain("form_action_type", "callback");
+                .doesNotContain("重提小林", "form_action_type", "callback");
         assertThat(card(secondMember).toString())
                 .contains("本卡已停止办理")
                 .doesNotContain("姓名" + first, "核对补贴", "form_action_type", "callback");

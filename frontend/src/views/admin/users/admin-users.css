@@ -1,6 +1,6 @@
 .admin-users {
-  --user-line: #e3ebf7;
-  --user-muted: #65748b;
+  --user-line: var(--erp-border);
+  --user-muted: var(--erp-muted);
   display: grid;
   min-width: 0;
   gap: 16px;
@@ -19,33 +19,32 @@
 .admin-user-metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 14px;
+  gap: 10px;
 }
 .admin-user-metric,
 .admin-user-surface {
   min-width: 0;
   background: #fff;
   border: 1px solid var(--user-line);
-  border-radius: 9px;
-  box-shadow: 0 3px 12px #1f53950a;
+  border-radius: var(--erp-panel-radius);
 }
 .admin-user-metric {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 20px;
+  padding: 14px 16px;
 }
 .admin-user-metric > div {
   display: grid;
-  gap: 10px;
+  gap: 5px;
 }
 .admin-user-metric > div > span {
   color: var(--user-muted);
   font-size: 13px;
 }
 .admin-user-metric strong {
-  font-size: 28px;
+  font-size: 25px;
   line-height: 1.2;
   font-variant-numeric: tabular-nums;
 }
@@ -59,10 +58,10 @@
   display: grid;
   place-items: center;
   flex: none;
-  width: 46px;
-  height: 46px;
-  border-radius: 12px;
-  color: #2777ee;
+  width: 32px;
+  height: 32px;
+  border-radius: 5px;
+  color: var(--erp-primary);
   background: #edf4ff;
 }
 .admin-user-metric[data-tone='cyan'] .admin-user-metric-icon {
@@ -105,9 +104,9 @@
   gap: 16px;
   margin-bottom: 18px;
   padding: 16px;
-  background: #f8fafd;
-  border: 1px solid #edf1f7;
-  border-radius: 8px;
+  background: var(--erp-subtle);
+  border: 1px solid var(--erp-border);
+  border-radius: var(--erp-panel-radius);
 }
 .admin-user-filter {
   display: grid;
@@ -133,7 +132,7 @@
 }
 .admin-users .admin-user-table {
   width: 100%;
-  --el-table-header-bg-color: #f0f4fa;
+  --el-table-header-bg-color: var(--erp-subtle);
   --el-table-header-text-color: #263852;
   --el-table-text-color: #253550;
   --el-table-border-color: #eaf0f7;
@@ -189,7 +188,7 @@
 }
 .admin-user-drawer,
 .admin-user-action-dialog {
-  --el-color-primary: #176ff2;
+  --el-color-primary: var(--erp-primary);
   --el-font-size-base: 13px;
   color: #253550;
 }
@@ -331,8 +330,8 @@
     padding: 16px 14px;
   }
   .admin-user-metric-icon {
-    width: 36px;
-    height: 36px;
+    width: 30px;
+    height: 30px;
   }
 }
 @media (max-width: 850px) {

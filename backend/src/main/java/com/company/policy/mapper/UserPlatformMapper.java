@@ -2,6 +2,7 @@ package com.company.policy.mapper;
 
 import com.company.policy.dto.ChannelPlatform;
 import com.company.policy.vo.UserPlatformOwner;
+import java.time.LocalDateTime;
 import java.util.List;
 import org.apache.ibatis.annotations.*;
 
@@ -25,8 +26,10 @@ public interface UserPlatformMapper {
         SELECT a.perspective,a.platform_code,a.user_id,u.name,a.member_kind,
         """
                     + RoleAccessMapper.CAN_SUBMIT
+                    + " AS can_submit,("
+                    + RoleAccessMapper.CAN_JOIN_PLATFORM
                     + """
-         AS can_submit FROM user_platform_assignment a
+        ) AS eligible FROM user_platform_assignment a
         JOIN user_info u ON u.id=a.user_id AND u.tenant_key=a.tenant_key AND u.is_deleted=0
         WHERE a.tenant_key=#{tenant} ORDER BY a.perspective,a.platform_code,a.user_id
         """)
@@ -35,6 +38,32 @@ public interface UserPlatformMapper {
     @Select(
             "SELECT perspective,platform_code FROM user_platform_assignment WHERE tenant_key=#{tenant} AND user_id=#{id} AND member_kind='SUBMITTER' ORDER BY perspective,platform_code")
     List<ChannelPlatform> assigned(String tenant, long id);
+
+    /** 提报使用当前班次，原单改期继续使用日常主办分工。 */
+    @Select(
+            """
+            SELECT a.perspective,a.platform_code
+            FROM user_platform_assignment a
+            LEFT JOIN platform_delegation d ON d.tenant_key=a.tenant_key
+              AND d.perspective=a.perspective AND d.platform_code=a.platform_code
+              AND d.open_slot=1 AND #{at} BETWEEN d.started_at AND d.end_at
+            WHERE a.tenant_key=#{tenant} AND a.user_id=#{id}
+              AND ((a.member_kind='SUBMITTER' AND d.id IS NULL)
+                OR (a.member_kind='BACKUP' AND d.backup_user_id=a.user_id))
+            ORDER BY a.perspective,a.platform_code
+            """)
+    List<ChannelPlatform> effectiveAssigned(String tenant, long id, LocalDateTime at);
+
+    @Select(
+            """
+            <script>
+            SELECT platform_code FROM platform_team WHERE tenant_key=#{tenant} AND perspective=#{perspective}
+              AND platform_code IN
+              <foreach collection='codes' item='code' open='(' separator=',' close=')'>#{code}</foreach>
+            ORDER BY platform_code FOR UPDATE
+            </script>
+            """)
+    List<String> lockSubmissionTeams(String tenant, String perspective, List<String> codes);
 
     @Select(
             "SELECT perspective,platform_code FROM user_platform_assignment WHERE tenant_key=#{tenant} AND user_id=#{id} ORDER BY perspective,platform_code")

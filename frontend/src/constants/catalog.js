@@ -15,6 +15,13 @@ export const GOODS_CLEAN_RESULTS = {
   PROCESSING: { label: '处理中', tone: 'neutral' },
 }
 
+export function cleaningResultLabel({ status, suggestedAction }) {
+  if (status === 'REVIEW_REQUIRED' && suggestedAction === 'CORRECT_SOURCE') {
+    return '待吉客云修正'
+  }
+  return GOODS_CLEAN_RESULTS[status]?.label ?? status
+}
+
 export const GOODS_CLEAN_JOB_LABELS = {
   RUNNING: '清洗中',
   COMPLETED: '清洗完成',
@@ -27,7 +34,7 @@ export const GOODS_SYNC_STATUS = {
   RUNNING: ['导入中', 'primary'],
   PAUSED: ['已暂停', 'warning'],
   SUCCEEDED: ['原文已导入', 'success'],
-  CANCELLED: ['已结束', 'info'],
+  CANCELLED: ['已取消', 'info'],
 }
 
 export const GOODS_SYNC_ERRORS = {
@@ -61,8 +68,8 @@ export const RAW_GOODS_FIELDS = [
   ['goodsNo', '货号', 120],
   ['skuName', 'SKU 名称', 134],
   ['cateName', '分类名称', 122],
-  ['goodsField4', '自定义字段 4', 112],
-  ['goodsField1', '自定义字段 1', 112],
+  ['goodsField4', '系列（字段 4）', 140],
+  ['goodsField1', '政策名（字段 1）', 180],
   ['goodsField5', '自定义字段 5', 112],
 ]
 

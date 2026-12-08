@@ -7,4 +7,5 @@ public record UserPlatformOwner(
         String userId,
         String name,
         String memberKind,
-        boolean canSubmit) {}
+        boolean canSubmit,
+        boolean eligible) {}

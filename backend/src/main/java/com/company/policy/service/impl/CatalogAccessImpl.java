@@ -50,7 +50,7 @@ public class CatalogAccessImpl implements CatalogAccess {
     public List<String> assignedBrandNames(UserInfo account) {
         String tenant = account.getTenantKey();
         if (roles.userRoles(tenant, account.getId(), false).contains("ADMIN")) return null;
-        return purchaseBrandNames(account);
+        return purchaseBrandNames(account, false);
     }
 
     public List<String> subsidyBrandNames(UserInfo reader) {
@@ -58,12 +58,12 @@ public class CatalogAccessImpl implements CatalogAccess {
         if (roleCodes.contains("ADMIN")) return null;
         if (roleCodes.contains("PURCHASE")
                 || hasPermission(reader, "policy.purchase.decide_assigned"))
-            return purchaseBrandNames(reader);
+            return purchaseBrandNames(reader, false);
         return null;
     }
 
-    private List<String> purchaseBrandNames(UserInfo account) {
-        var brands = roles.purchaseBrandNames(account.getTenantKey(), account.getId());
+    private List<String> purchaseBrandNames(UserInfo account, boolean forUpdate) {
+        var brands = roles.purchaseBrandNames(account.getTenantKey(), account.getId(), forUpdate);
         if (brands.size() > 1)
             throw new ApiException(
                     HttpStatus.CONFLICT,
@@ -78,6 +78,31 @@ public class CatalogAccessImpl implements CatalogAccess {
         if (!hasPermission(reader, "catalog.import"))
             throw new ApiException(HttpStatus.FORBIDDEN, "PERMISSION_DENIED", "当前账号没有商品中心查看权限。");
         return assignedBrandNames(reader);
+    }
+
+    @Override
+    public List<String> requireGoodsStatusBrands(
+            CurrentUserResponse session, String brandName, boolean forUpdate) {
+        var account = active(session, "CATALOG");
+        var brands = goodsStatusBrands(account, brandName, false);
+        if (!forUpdate) return brands;
+        // 账号启停、岗位变更共用该行锁。等待期间可能发生撤权，锁定后重读身份和权限。
+        roles.lockAdministration(account.getTenantKey());
+        return goodsStatusBrands(active(session, "CATALOG"), brandName, true);
+    }
+
+    private List<String> goodsStatusBrands(UserInfo account, String brandName, boolean forUpdate) {
+        if (hasPermission(account, "catalog.manage")) return null;
+        if (!hasPermission(account, "catalog.import")
+                || !roles.userRoles(account.getTenantKey(), account.getId(), false)
+                        .contains("PURCHASE"))
+            throw new ApiException(HttpStatus.FORBIDDEN, "PERMISSION_DENIED", "当前账号没有批量调整销售状态的权限。");
+        // 与审核分工的撤销或交接锁定同一条品牌分工记录，再由目录服务锁品牌和命中的商品。
+        var brands = purchaseBrandNames(account, forUpdate);
+        if (brands.isEmpty() || (brandName != null && !brands.contains(brandName)))
+            throw new ApiException(
+                    HttpStatus.FORBIDDEN, "CATALOG_BRAND_FORBIDDEN", "当前账号未负责该商品品牌。");
+        return brands;
     }
 
     public UserInfo requirePermission(CurrentUserResponse session, String permission) {

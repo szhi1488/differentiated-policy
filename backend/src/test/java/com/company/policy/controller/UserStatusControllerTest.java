@@ -15,6 +15,7 @@ import com.company.policy.vo.AuthSessionResponse;
 import com.company.policy.vo.CurrentUserResponse;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -58,6 +59,7 @@ class UserStatusControllerTest {
     void setup() {
         authorization.ensureDefaults(COMPANY);
         authorization.ensureDefaults("other-company");
+        jdbc.update("DELETE FROM policy_execution_closure");
         jdbc.update("DELETE FROM policy_time_change");
         jdbc.update("DELETE FROM policy_audit_log");
         jdbc.update("DELETE FROM policy_apply");
@@ -116,6 +118,10 @@ class UserStatusControllerTest {
                 .andExpect(jsonPath("$.disabledUsers").value(1))
                 .andExpect(jsonPath("$.enabledUsers").value(2));
         mvc.perform(get("/api/policies/mine").session(applicant)).andExpect(status().isForbidden());
+        for (String list : List.of("/api/policies/mine", "/api/policies/shared")) {
+            mvc.perform(get(list).session(applicant).param("status", "INVALID"))
+                    .andExpect(status().isForbidden());
+        }
         assertThatThrownBy(
                         () -> identities.saveVerifiedIdentity(COMPANY, "open-2", null, "申请人", null))
                 .isInstanceOfSatisfying(

@@ -10,16 +10,13 @@ export const displayValue = (value, empty = '未填写') =>
         ? '是'
         : '否'
       : String(value)
-export function selectedPolicyScenes({ sceneTypes }) {
-  return sceneTypes ?? []
-}
-
-export function policySceneLabel(policy, empty = '—') {
-  return (
-    selectedPolicyScenes(policy)
-      .map((code) => SCENE_LABELS[code] ?? code)
-      .join('、') || empty
-  )
+export function policySceneLabel({ sceneTypes }, empty = '—', separator = '、') {
+  if (!Array.isArray(sceneTypes)) {
+    return empty
+  }
+  return sceneTypes.length
+    ? sceneTypes.map((code) => SCENE_LABELS[code] ?? code).join(separator)
+    : '无'
 }
 
 export function stringId(value) {
@@ -31,12 +28,17 @@ export function stringId(value) {
   }
   return value
 }
-export function decimalText(value) {
+export function decimalText(value, name = '金额', integerDigits = 8) {
   if (value === null || value === undefined || value === '') {
     return null
   }
-  if (typeof value !== 'string' || !/^\d+(?:\.\d+)?$/.test(value)) {
-    throw new TypeError('金额及比例必须是十进制字符串')
+  if (
+    typeof value !== 'string' ||
+    value.length > integerDigits + 3 ||
+    !/^\d+(?:\.\d{1,2})?$/.test(value) ||
+    value.split('.')[0].replace(/^0+/, '').length > integerDigits
+  ) {
+    throw new TypeError(`${name}须为最多 ${integerDigits} 位整数、2 位小数的非负十进制字符串。`)
   }
   return value
 }

@@ -1,5 +1,6 @@
 package com.company.policy.service.impl;
 
+import com.company.policy.common.api.Pagination;
 import com.company.policy.common.config.JackyunProperties;
 import com.company.policy.common.exception.ApiException;
 import com.company.policy.common.exception.JackyunRateLimitException;
@@ -9,9 +10,12 @@ import com.company.policy.dto.JackyunGoodsQuery;
 import com.company.policy.dto.JackyunGoodsQuery.Phase;
 import com.company.policy.entity.CatalogOperationLog;
 import com.company.policy.entity.GoodsSyncJob;
+import com.company.policy.entity.SourceGoodsItem;
 import com.company.policy.entity.UserInfo;
 import com.company.policy.mapper.CatalogOperationLogMapper;
 import com.company.policy.mapper.GoodsSyncJobMapper;
+import com.company.policy.mapper.GoodsSyncStageMapper;
+import com.company.policy.mapper.GoodsSyncStageMapper.Row;
 import com.company.policy.mapper.SourceGoodsItemMapper;
 import com.company.policy.service.CatalogAccess;
 import com.company.policy.service.ExecutionNotices;
@@ -22,11 +26,14 @@ import com.company.policy.vo.GoodsSyncResponse;
 import com.company.policy.vo.GoodsSyncResponse.Overview;
 import com.company.policy.vo.GoodsSyncResponse.Source;
 import com.company.policy.vo.GoodsSyncResponse.SourceBrands;
-import com.company.policy.vo.GoodsSyncResponse.SourcePage;
 import com.company.policy.vo.JackyunGoodsPage;
 import com.company.policy.vo.JackyunGoodsPage.Goods;
+import com.company.policy.vo.PageResponse;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -41,22 +48,26 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Service
 public class GoodsSyncServiceImpl implements GoodsSyncService {
     private static final int PAGE_SIZE = 50;
+    private static final int PUBLISH_CHUNK_SIZE = 250;
     private static final int[] FIELD_LENGTHS = {512, 128, 256, 256, 1024, 1024, 1024, 1024};
 
     private final CatalogAccess access;
     private final ExecutionNotices executionNotices;
     private final GoodsSyncJobMapper jobs;
+    private final GoodsSyncStageMapper stage;
     private final SourceGoodsItemMapper sources;
     private final CatalogOperationLogMapper operationLogs;
     private final JackyunGoodsService jackyun;
     private final JackyunProperties config;
     private final ObjectMapper json;
     private final TransactionTemplate tx;
+    private final TransactionTemplate publishTx;
     private long lastWorkerWarning = System.nanoTime() - TimeUnit.MINUTES.toNanos(1);
 
     GoodsSyncServiceImpl(
             CatalogAccess access,
             GoodsSyncJobMapper jobs,
+            GoodsSyncStageMapper stage,
             SourceGoodsItemMapper sources,
             CatalogOperationLogMapper operationLogs,
             JackyunGoodsService jackyun,
@@ -67,6 +78,7 @@ public class GoodsSyncServiceImpl implements GoodsSyncService {
         this.executionNotices = executionNotices;
         this.access = access;
         this.jobs = jobs;
+        this.stage = stage;
         this.sources = sources;
         this.operationLogs = operationLogs;
         this.jackyun = jackyun;
@@ -74,6 +86,8 @@ public class GoodsSyncServiceImpl implements GoodsSyncService {
         this.json = json;
         this.tx = new TransactionTemplate(manager);
         this.tx.setTimeout(60);
+        this.publishTx = new TransactionTemplate(manager);
+        this.publishTx.setTimeout(1800);
     }
 
     @Override
@@ -181,14 +195,22 @@ public class GoodsSyncServiceImpl implements GoodsSyncService {
         UserInfo admin = access.requirePermission(session, "catalog.import");
         return tx.execute(
                 ignored -> {
-                    var job = jobs.find(config.getSourceKey(), id);
+                    // 与领取和页提交串行，重复取消可读取已经提交的终态。
+                    var job = jobs.lockForControl(config.getSourceKey(), id);
                     if (job == null
                             || !access.sourceBrandNames(admin, null).contains(job.getBrandName())) {
                         throw new ApiException(
                                 HttpStatus.NOT_FOUND, "CATALOG_JOB_NOT_FOUND", "未找到该导入任务。");
                     }
                     if (resume) requireReady();
-                    if (!"PAUSED".equals(job.getStatus()) || job.getRecordVersion() != version) {
+                    if (!resume
+                            && "CANCELLED".equals(job.getStatus())
+                            && (version == job.getRecordVersion()
+                                    || version == job.getRecordVersion() - 1)) {
+                        return GoodsSyncResponse.from(job);
+                    }
+                    if (job.getRecordVersion() != version
+                            || (resume && !"PAUSED".equals(job.getStatus()))) {
                         throw changed();
                     }
                     if (resume && !job.isReady()) {
@@ -200,6 +222,7 @@ public class GoodsSyncServiceImpl implements GoodsSyncService {
                     if (jobs.control(job, resume ? "QUEUED" : "CANCELLED") != 1) {
                         throw changed();
                     }
+                    if (!resume) stage.discard(job.getId());
                     checkUpdated(
                             operationLogs.insert(
                                     CatalogOperationLog.syncAction(
@@ -209,7 +232,7 @@ public class GoodsSyncServiceImpl implements GoodsSyncService {
     }
 
     @Override
-    public SourcePage sources(
+    public PageResponse<Source> sources(
             CurrentUserResponse session,
             String brand,
             String keyword,
@@ -220,13 +243,10 @@ public class GoodsSyncServiceImpl implements GoodsSyncService {
         if ((brand != null && !JackyunGoodsQuery.SUPPORTED_BRANDS.contains(brand))
                 || (keyword != null && keyword.length() > 128)
                 || (createdDate != null
-                        && (createdDate.getYear() < 1000 || createdDate.getYear() > 9999))
-                || page < 1
-                || size < 1
-                || size > 100) {
-            throw new ApiException(
-                    HttpStatus.BAD_REQUEST, "CATALOG_INVALID_FILTER", "品牌、关键词、建档日或分页参数无效。");
+                        && (createdDate.getYear() < 1000 || createdDate.getYear() > 9999))) {
+            throw invalidSourceFilter();
         }
+        long offset = Pagination.offset(page, size, GoodsSyncServiceImpl::invalidSourceFilter);
         String search = keyword == null || keyword.isBlank() ? null : keyword.strip();
         return tx.execute(
                 ignored -> {
@@ -239,14 +259,19 @@ public class GoodsSyncServiceImpl implements GoodsSyncService {
                                             search,
                                             createdDate,
                                             size,
-                                            (page - 1L) * size)
+                                            offset)
                                     .stream()
                                     .map(Source::from)
                                     .toList();
-                    return new SourcePage(
+                    return new PageResponse<>(
                             items,
                             sources.count(config.getSourceKey(), brands, search, createdDate));
                 });
+    }
+
+    private static ApiException invalidSourceFilter() {
+        return new ApiException(
+                HttpStatus.BAD_REQUEST, "CATALOG_INVALID_FILTER", "品牌、关键词、建档日或分页参数无效。");
     }
 
     private void requireReady() {
@@ -272,7 +297,6 @@ public class GoodsSyncServiceImpl implements GoodsSyncService {
             if (jobs.claim(job, token) != 1) {
                 return;
             }
-            job.setRecordVersion(job.getRecordVersion() + 1);
             importClaimedPage(job, token);
         } catch (RuntimeException error) {
             // 数据库不可用时保留已有断点；限频记录异常类型，避免输出 SQL、原文或凭证。
@@ -286,9 +310,10 @@ public class GoodsSyncServiceImpl implements GoodsSyncService {
 
     private void importClaimedPage(GoodsSyncJob job, String token) {
         if (job.getPageCount() >= config.getImportMaxPages()) {
-            pause(job, token, "CATALOG_PAGE_LIMIT", 0);
+            pause(job, token, "CATALOG_PAGE_LIMIT", 0, false);
             return;
         }
+        boolean publishing = false;
         try {
             // 上游调用不占数据库事务。提交前再核对版本和租约。
             var query =
@@ -301,9 +326,14 @@ public class GoodsSyncServiceImpl implements GoodsSyncService {
                             job.getSyncDate());
             var page = jackyun.queryPage(query);
             page.goods().forEach(GoodsSyncServiceImpl::validateFields);
-            tx.executeWithoutResult(ignored -> commitPage(job, token, page));
+            publishing = page.goods().isEmpty() && job.getSyncPhase() != Phase.GOODS_MODIFIED;
+            if (publishing) {
+                publishTx.executeWithoutResult(ignored -> publish(job, token, page));
+            } else {
+                tx.executeWithoutResult(ignored -> stagePage(job, token, page));
+            }
         } catch (LeaseLost ignored) {
-            // 另一执行者接手，旧响应不能修改商品、任务状态或游标。
+            // 任务已取消或租约失效，丢弃迟到的响应。
         } catch (ApiException error) {
             int cooldown =
                     error instanceof JackyunRateLimitException limit
@@ -313,45 +343,58 @@ public class GoodsSyncServiceImpl implements GoodsSyncService {
                     job,
                     token,
                     error.getCode(),
-                    Math.max(cooldown, config.getImportIntervalSeconds()));
+                    Math.max(cooldown, config.getImportIntervalSeconds()),
+                    publishing);
         } catch (RuntimeException error) {
             pause(
                     job,
                     token,
                     "CATALOG_PAGE_WRITE_FAILED",
-                    Math.max(60, config.getImportIntervalSeconds()));
+                    Math.max(60, config.getImportIntervalSeconds()),
+                    publishing);
             log.warn("商品导入任务 {} 页写入失败：{}", job.getId(), error.getClass().getSimpleName());
         }
     }
 
-    private void pause(GoodsSyncJob job, String token, String code, int cooldown) {
+    private void pause(
+            GoodsSyncJob job, String token, String code, int cooldown, boolean publishing) {
         tx.executeWithoutResult(
                 ignored -> {
-                    if (jobs.pause(job, token, code, cooldown) == 1)
+                    if (jobs.pause(job, token, code, cooldown, publishing) == 1)
                         executionNotices.paused(job, code);
                 });
     }
 
-    private void commitPage(GoodsSyncJob job, String token, JackyunGoodsPage page) {
+    private void lockOwned(GoodsSyncJob job, String token) {
         if (jobs.lockOwned(job, token) == null) {
             throw new LeaseLost();
         }
-        var skuIds = page.goods().stream().map(Goods::skuId).toList();
+    }
+
+    private void stagePage(GoodsSyncJob job, String token, JackyunGoodsPage page) {
+        lockOwned(job, token);
+        boolean nextPhase = page.goods().isEmpty();
         int count = 0;
-        for (Goods goods : page.goods()) {
-            if (saveContent(job, goods)) {
-                count++;
+        if (!nextPhase) {
+            var skuIds = page.goods().stream().map(Goods::skuId).distinct().toList();
+            sources.skuOwners(skuIds).forEach(owner -> checkOwner(job, owner));
+            count = skuIds.size() - stage.countKnown(job.getId(), skuIds);
+            var rows = new ArrayList<Row>(page.goods().size());
+            for (var goods : page.goods()) {
+                rows.add(
+                        new Row(
+                                job.getPageCount() + 1,
+                                rows.size(),
+                                goods.skuId(),
+                                payload(goods)));
             }
+            if (stage.insertPage(job.getId(), rows) != rows.size())
+                throw new IllegalStateException("导入暂存写入行数不符");
         }
-        if (job.getSyncMode() == Mode.CREATED && !skuIds.isEmpty()) {
-            sources.recordCreatedDates(job, skuIds);
-        }
-        boolean nextPhase = page.goods().isEmpty() && job.getSyncPhase() == Phase.GOODS_MODIFIED;
-        String nextStatus = page.goods().isEmpty() && !nextPhase ? "SUCCEEDED" : "RUNNING";
         if (jobs.advance(
                         job,
                         token,
-                        nextStatus,
+                        "RUNNING",
                         nextPhase ? "0" : page.nextLastMaxId(),
                         nextPhase ? Phase.SKU_MODIFIED : job.getSyncPhase(),
                         page.goods().size(),
@@ -362,21 +405,70 @@ public class GoodsSyncServiceImpl implements GoodsSyncService {
         }
     }
 
-    private boolean saveContent(GoodsSyncJob job, Goods goods) {
-        var existing = sources.lockSku(goods.skuId());
-        if (existing == null) {
-            checkUpdated(sources.insert(job, goods));
-            return true;
+    private void publish(GoodsSyncJob job, String token, JackyunGoodsPage lastPage) {
+        // 在有效租约内获得任务行锁后，领取和取消均须等到本次发布提交或回滚。
+        lockOwned(job, token);
+        int pageNo = 1;
+        int rowNo = -1;
+        long applied = 0;
+        while (true) {
+            var rows = stage.nextRows(job.getId(), pageNo, rowNo, PUBLISH_CHUNK_SIZE);
+            if (rows.isEmpty()) break;
+            for (var row : rows) {
+                saveContent(job, restore(row));
+            }
+            if (job.getSyncMode() == Mode.CREATED) {
+                sources.recordCreatedDates(job, rows.stream().map(Row::skuId).distinct().toList());
+            }
+            applied += rows.size();
+            var last = rows.get(rows.size() - 1);
+            pageNo = last.pageNo();
+            rowNo = last.rowNo();
         }
-        if (!job.getBrandName().equals(existing.getBrandName())) {
+        if (applied != job.getReadCount() || stage.discard(job.getId()) != applied) {
+            throw new IllegalStateException("导入暂存与分页断点行数不符");
+        }
+        if (jobs.advance(
+                        job,
+                        token,
+                        "SUCCEEDED",
+                        lastPage.nextLastMaxId(),
+                        job.getSyncPhase(),
+                        0,
+                        0,
+                        config.getImportIntervalSeconds())
+                != 1) throw new LeaseLost();
+    }
+
+    private Goods restore(Row row) {
+        try {
+            var fields = (ObjectNode) json.readTree(row.payload());
+            fields.put("skuId", row.skuId());
+            return json.treeToValue(fields, Goods.class);
+        } catch (JsonProcessingException error) {
+            throw new IllegalStateException("导入暂存原文无法读取", error);
+        }
+    }
+
+    private static void checkOwner(GoodsSyncJob job, SourceGoodsItem owner) {
+        if (!job.getBrandName().equals(owner.getBrandName())) {
             throw new ApiException(
                     HttpStatus.CONFLICT,
                     "CATALOG_SKU_BRAND_CONFLICT",
                     "同一 SKU 出现在不同品牌，请先核对吉客云品牌归属。");
         }
-        if (!job.getSourceKey().equals(existing.getSourceKey())) {
+        if (!job.getSourceKey().equals(owner.getSourceKey())) {
             throw conflict("CATALOG_SKU_SOURCE_CONFLICT", "该 SKU 已属于另一个吉客云账套，请核对服务端配置。");
         }
+    }
+
+    private void saveContent(GoodsSyncJob job, Goods goods) {
+        var existing = sources.lockSku(goods.skuId());
+        if (existing == null) {
+            checkUpdated(sources.insert(job, goods));
+            return;
+        }
+        checkOwner(job, existing);
         boolean firstInJob = !job.getId().equals(existing.getLastSeenJobId());
         var previous = existing.original();
         if (older(goods.gmtModified(), previous.gmtModified())
@@ -384,7 +476,7 @@ public class GoodsSyncServiceImpl implements GoodsSyncService {
             if (firstInJob) {
                 checkUpdated(sources.markSeen(job, existing.getId()));
             }
-            return firstInJob;
+            return;
         }
         var current =
                 new Goods(
@@ -405,7 +497,7 @@ public class GoodsSyncServiceImpl implements GoodsSyncService {
             if (firstInJob) {
                 checkUpdated(sources.markSeen(job, existing.getId()));
             }
-            return firstInJob;
+            return;
         }
         boolean changed =
                 !java.util.Arrays.equals(fields(previous), fields(current))
@@ -420,14 +512,13 @@ public class GoodsSyncServiceImpl implements GoodsSyncService {
                             CatalogOperationLog.sourceUpdate(
                                     existing.getId(),
                                     "SYNC-" + job.getId(),
-                                    auditSnapshot(previous),
-                                    auditSnapshot(current))));
+                                    payload(previous),
+                                    payload(current))));
         }
-        return firstInJob;
     }
 
-    private String auditSnapshot(Goods goods) {
-        var snapshot = json.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(goods);
+    private String payload(Goods goods) {
+        var snapshot = json.<ObjectNode>valueToTree(goods);
         snapshot.remove("skuId");
         return snapshot.toString();
     }
@@ -485,7 +576,7 @@ public class GoodsSyncServiceImpl implements GoodsSyncService {
     }
 
     private static ApiException changed() {
-        return conflict("CATALOG_JOB_CHANGED", "导入任务状态已变化，请刷新后核对。");
+        return conflict("CATALOG_JOB_CHANGED", "导入任务状态已变化，请核对最新进度后重新操作。");
     }
 
     private static ApiException conflict(String code, String message) {

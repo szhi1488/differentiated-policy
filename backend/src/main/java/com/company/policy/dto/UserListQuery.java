@@ -7,9 +7,8 @@ public record UserListQuery(
         String roleCode,
         String status,
         String name,
-        String department,
-        String permission) {
+        String department) {
     public UserListQuery(int page, int pageSize, String keyword, String roleCode, String status) {
-        this(page, pageSize, keyword, roleCode, status, null, null, null);
+        this(page, pageSize, keyword, roleCode, status, null, null);
     }
 }

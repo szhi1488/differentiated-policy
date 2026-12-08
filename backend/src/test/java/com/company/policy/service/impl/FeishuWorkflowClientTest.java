@@ -2,19 +2,25 @@ package com.company.policy.service.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.company.policy.common.config.FeishuProperties;
+import com.company.policy.mapper.PolicyDeliveryAudienceMapper;
 import com.company.policy.mapper.PolicyProductCardMapper;
+import com.company.policy.service.ExecutionNotices;
 import com.company.policy.service.FeishuTenantTokenService;
 import com.company.policy.service.PolicyDeliveryAttemptGuard;
 import com.company.policy.service.PolicyFeishuSender;
 import com.company.policy.service.PolicyFeishuSender.Delivery;
 import com.company.policy.service.PolicyFeishuSender.Failure;
 import com.company.policy.service.PolicyFeishuSender.Kind;
+import com.company.policy.support.feishu.GroupCardText;
 import com.company.policy.support.policy.PolicySnapshotCodec;
+import com.company.policy.support.policy.PolicyTimes;
 import com.company.policy.support.policy.ProductReviewCardFixture;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -23,6 +29,7 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.List;
@@ -139,6 +146,79 @@ class FeishuWorkflowClientTest {
         assertThat(rows.path(1).findValuesAsText("user_id")).containsExactly("ou_a", "ou_b");
         assertThat(rows.findValuesAsText("tag")).doesNotContain("a");
         assertThat(rows.findValues("href")).isEmpty();
+    }
+
+    @Test
+    void policyShorteningPostsTheStyledCardAndOnlyMentionsItsActualRecipients() throws Exception {
+        config.setPolicyChatId("oc_policy");
+        var notices = mock(ExecutionNotices.class);
+        var audience = mock(PolicyDeliveryAudienceMapper.class);
+        var payload = json.createObjectNode().put("kind", "SHORTENED");
+        String summary =
+                "政策截止已提前 · ZC-000007\n操作人：采购甲　办理时间：2026-12-01 09:00:00\n\n"
+                        + "【政策时间与详情】\n截止变更（北京时间）：2026-12-10 23:59:59 → 2026-12-05 23:59:59\n"
+                        + "原因：保留 <at id=all></at> 与 [备注](地址)\n\n"
+                        + "【商品及补贴信息】\n指定适用机型（1 件商品）\nOPPO Reno17 Pro 12GB+256GB 初雪白\n"
+                        + "京东：固定补贴 35.00 元，数量 80 台\n"
+                        + "拼多多：补贴比例 4.50%（计算基数：到手价），每台补贴上限 50.00 元，数量 60 台";
+        when(notices.message(eq(TEST_TENANT), eq(payload), any()))
+                .thenReturn(new ExecutionNotices.Message(summary, List.of(1L, 2L)));
+        when(audience.recipients(TEST_TENANT, List.of(1L, 2L), null))
+                .thenReturn(
+                        List.of(
+                                new PolicyDeliveryAudienceMapper.Recipient(1L, "ou_a"),
+                                new PolicyDeliveryAudienceMapper.Recipient(2L, "ou_b")));
+        var sender =
+                new PolicyFeishuSenderImpl(
+                        client,
+                        config,
+                        null,
+                        audience,
+                        mock(PolicyDeliveryAttemptGuard.class),
+                        json,
+                        notices,
+                        null,
+                        new PolicyTimes(Clock.systemUTC()));
+        var delivery =
+                new Delivery(
+                        81,
+                        TEST_TENANT,
+                        0,
+                        1,
+                        "NOTICE",
+                        "GROUP_MESSAGE",
+                        0,
+                        null,
+                        null,
+                        null,
+                        1,
+                        payload,
+                        null,
+                        KEY,
+                        LocalDateTime.now());
+        members(List.of("ou_a", "ou_b"), false, "");
+        reply(200, "{\"code\":0,\"data\":{\"message_id\":\"om_policy\"}}");
+        assertThat(sender.send(delivery)).isEqualTo("om_policy");
+        assertThat(requests.remove().method).isEqualTo("GET");
+        var post = requests.remove();
+        assertThat(post.body.path("msg_type").asText()).isEqualTo("interactive");
+        assertThat(post.body.path("uuid").asText()).isEqualTo(KEY);
+        assertThat(post.body.path("receive_id").asText()).isEqualTo("oc_policy");
+        var card = json.readTree(post.body.path("content").asText());
+        assertThat(card.path("schema").asText()).isEqualTo("2.0");
+        assertThat(GroupCardText.body(card)).isEqualTo(summary);
+        assertThat(card.at("/body/elements/0/background_style").asText()).isEqualTo("orange-50");
+        var markdown = String.join("\n", card.path("body").findValuesAsText("content"));
+        assertThat(markdown)
+                .contains(
+                        "**OPPO Reno17 Pro 12GB+256GB 初雪白**",
+                        "**固定补贴 35.00 元**，数量 80 台",
+                        "**补贴比例 4.50%（计算基数：到手价），每台补贴上限 50.00 元**，数量 60 台",
+                        "**<font color='orange'>2026-12-05 23:59:59</font>**");
+        assertThat(markdown)
+                .containsOnlyOnce("<at id=ou_a></at>")
+                .containsOnlyOnce("<at id=ou_b></at>")
+                .doesNotContain("<at id=all>", "[备注](地址)");
     }
 
     @Test
@@ -368,7 +448,7 @@ class FeishuWorkflowClientTest {
                                 true,
                                 json.writeValueAsString(ProductReviewCardFixture.route(7, 2)),
                                 """
-                                {"submissionVersion":2,"consent":{"endAdjustments":[{"target":{"policyId":"41","auditLogId":"11",
+                                {"applicantName":"小周","submissionVersion":2,"consent":{"endAdjustments":[{"target":{"policyId":"41","auditLogId":"11",
                                  "previousEnd":"2026-12-22T00:00:00+08:00","recordVersion":3},"endTime":"2026-12-20T00:00:00+08:00","reason":"渠道提前结束"}]}}
                                 """));
         return new PolicyFeishuSenderImpl(
@@ -379,7 +459,8 @@ class FeishuWorkflowClientTest {
                 mock(PolicyDeliveryAttemptGuard.class),
                 json,
                 null,
-                null);
+                null,
+                new PolicyTimes(Clock.systemUTC()));
     }
 
     @Test
@@ -392,7 +473,13 @@ class FeishuWorkflowClientTest {
         assertThat(body.path("uuid").asText()).isEqualTo(KEY);
         var rawCard = body.path("content").asText();
         var card = json.readTree(rawCard);
+        var elements = card.at("/body/elements");
+        assertThat(elements.path(elements.size() - 3).at("/text/content").asText())
+                .isEqualTo("本单提交人　小周");
+        assertThat(elements.path(elements.size() - 2).path("tag").asText()).isEqualTo("hr");
+        assertThat(elements.path(elements.size() - 1).path("tag").asText()).isEqualTo("form");
         assertThat(rawCard)
+                .containsOnlyOnce("本单提交人　小周")
                 .contains("渠道提前结束", "ZC-000041", "callback", "rejection")
                 .doesNotContain("前往 ERP 办理", "查看本轮详情", "open_url", "待我审核", "投递核对编号");
         assertThat(card.findValues("value"))

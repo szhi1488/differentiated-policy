@@ -9,6 +9,8 @@ import com.company.policy.vo.AuthSessionResponse;
 import com.company.policy.vo.FeishuAuthorizationResponse;
 import com.company.policy.vo.LoginChallengeResponse;
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
@@ -103,6 +105,7 @@ public class AuthController {
 
     @PostMapping("/logout")
     @Operation(summary = "退出当前应用会话", description = "幂等；不会退出飞书客户端或撤销飞书账号授权。")
+    @ApiResponse(responseCode = "204", description = "会话已退出", content = @Content)
     public ResponseEntity<Void> logout(HttpServletRequest request) {
         sessions.logout(request);
         return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();

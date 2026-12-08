@@ -22,6 +22,7 @@ import org.springframework.stereotype.Service;
 
 @Service
 public class CatalogCleaningResultWriterImpl implements CatalogCleaningResultWriter {
+    private static final int PENDING_LISTING = 2;
     private static final Pattern NON_WHITESPACE =
             Pattern.compile("\\S", Pattern.UNICODE_CHARACTER_CLASS);
     private final CatalogCleaningMapper mapper;
@@ -33,6 +34,19 @@ public class CatalogCleaningResultWriterImpl implements CatalogCleaningResultWri
         this.mapper = mapper;
         this.goods = goods;
         this.json = json;
+    }
+
+    @Override
+    public void checkReviewSeries(SourceGoodsItem source, Candidate candidate) {
+        var brand = goods.lockBrand(source.getBrandName());
+        if (brand != null)
+            checkSeries(goods.lockModel(brand.id(), candidate.modelName()), candidate);
+    }
+
+    private static void checkSeries(CatalogGoodsMapper.Model model, Candidate candidate) {
+        if (model != null && !candidate.seriesName().equals(model.seriesName())) {
+            throw new MappingConflict(SERIES_CONFLICT, "同一品牌的完整机型已归属其他系列，请核对吉客云商品字段 4 并重新导入。");
+        }
     }
 
     @Override
@@ -49,14 +63,10 @@ public class CatalogCleaningResultWriterImpl implements CatalogCleaningResultWri
                     "请填写有效的运行内存和机身存储，例如 16GB+512GB。");
         }
         String brandName = source.getBrandName();
-        String edition = Objects.requireNonNullElse(candidate.edition(), "");
         boolean protect = "AUTO".equals(origin) && source.getGoodsId() != null;
         var brand = goods.lockBrand(brandName);
-        var model =
-                brand == null ? null : goods.lockModel(brand.id(), candidate.modelName(), edition);
-        if (model != null && !candidate.seriesName().equals(model.seriesName())) {
-            throw new MappingConflict("CATALOG_SERIES_CONFLICT", "同一机型版本已归属其他系列，请核对系列。");
-        }
+        var model = brand == null ? null : goods.lockModel(brand.id(), candidate.modelName());
+        checkSeries(model, candidate);
         var color = goods.lockColor(candidate.colorName());
         var existing =
                 source.getGoodsId() == null ? null : goods.lockMappedGoods(source.getGoodsId());
@@ -75,7 +85,9 @@ public class CatalogCleaningResultWriterImpl implements CatalogCleaningResultWri
             if (existing.status() == null
                     || !name.equals(existing.goodsName())
                     || !Objects.equals(source.getGoodsField1(), existing.policyName())) {
-                checkWrite(goods.syncSourceNames(existing.id(), name, source.getGoodsField1()));
+                checkWrite(
+                        goods.syncSourceNames(
+                                existing.id(), name, source.getGoodsField1(), PENDING_LISTING));
             }
             return new Mapping("MAPPED", origin, brand.id(), existing.id());
         }
@@ -92,10 +104,8 @@ public class CatalogCleaningResultWriterImpl implements CatalogCleaningResultWri
                 checkWrite(goods.insertSeries(brandId, candidate.seriesName()));
                 series = goods.lockSeries(brandId, candidate.seriesName());
             }
-            checkWrite(
-                    goods.insertModel(
-                            new Spu(brandId, series.id(), candidate.modelName(), edition)));
-            model = goods.lockModel(brandId, candidate.modelName(), edition);
+            checkWrite(goods.insertModel(new Spu(brandId, series.id(), candidate.modelName())));
+            model = goods.lockModel(brandId, candidate.modelName());
         }
         if (color == null) {
             checkWrite(goods.insertColor(candidate.colorName()));
@@ -114,7 +124,7 @@ public class CatalogCleaningResultWriterImpl implements CatalogCleaningResultWri
                         memory.ram(),
                         memory.rom(),
                         color.id(),
-                        1);
+                        PENDING_LISTING);
         checkWrite(goods.insertGoods(entry));
         return new Mapping("MAPPED", origin, brandId, entry.getId());
     }

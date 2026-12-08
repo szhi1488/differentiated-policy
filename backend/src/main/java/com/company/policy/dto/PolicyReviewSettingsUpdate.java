@@ -1,6 +1,8 @@
 package com.company.policy.dto;
 
+import com.company.policy.common.api.TextOnly;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
+import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.PositiveOrZero;
@@ -10,12 +12,21 @@ public record PolicyReviewSettingsUpdate(
         @NotNull @PositiveOrZero @JsonDeserialize(using = PolicyDraftRequest.IntOnly.class)
                 Integer expectedVersion,
         @NotNull List<@NotNull @Valid Brand> brands) {
+    @Schema(name = "ReviewBrandAssignmentUpdate")
     public record Brand(
-            String brandId,
+            @JsonDeserialize(using = TextOnly.class) String brandId,
             String productMode,
-            String purchaseUserId,
-            String brandProductUserId,
+            @JsonDeserialize(using = TextOnly.class) String purchaseUserId,
+            @JsonDeserialize(using = TextOnly.class) String brandProductUserId,
             @NotNull List<@NotNull @Valid Series> series) {}
 
-    public record Series(String seriesId, String productUserId) {}
+    @Schema(name = "ReviewSeriesAssignmentUpdate")
+    public record Series(
+            @JsonDeserialize(using = TextOnly.class) String seriesId,
+            @JsonDeserialize(using = TextOnly.class) String productUserId) {}
+
+    public record LateRecipient(
+            @NotNull @PositiveOrZero @JsonDeserialize(using = PolicyDraftRequest.IntOnly.class)
+                    Integer expectedVersion,
+            @JsonDeserialize(using = TextOnly.class) String userId) {}
 }

@@ -56,6 +56,8 @@ export function useAdminPolicyHistory(policyId) {
       },
       snapshot: result.snapshot,
       audit: result.log,
+      timeHistory: result.timeHistory,
+      executionClosure: result.executionClosure,
     }
   })
 

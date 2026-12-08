@@ -17,6 +17,7 @@ import {
   history,
   midnightPolicyHistory,
   retailGroupHistory,
+  splitPeriodHistory,
 } from '../fixtures/subsidy-history'
 
 const AS_OF = '2026-11-16T12:00:00'
@@ -45,7 +46,7 @@ vi.mock('echarts/core', () => ({
         option = value
       }),
       getOption: () => option,
-      convertFromPixel: () => [Date.parse('2026-11-05T12:00:00Z'), 0],
+      convertFromPixel: vi.fn(() => [Date.parse('2026-11-05T12:00:00Z'), 0]),
       dispatchAction: vi.fn((action, config) => {
         if (action.type === 'dataZoom') {
           Object.assign(option.dataZoom[0], { start: action.start, end: action.end })
@@ -58,8 +59,8 @@ vi.mock('echarts/core', () => ({
         Object.assign(option.dataZoom[0], { start, end })
         handlers.datazoom({ start, end })
       },
-      clickPolicy(entry) {
-        handlers.click({ data: entry })
+      clickPolicy(entry, offsetX) {
+        handlers.click({ data: entry, event: { offsetX } })
       },
     }
     charts.push(chart)
@@ -146,7 +147,7 @@ it('移动任一图的指针后两图同一时点，不重新创建时间轴或�
   const before = charts.map((chart) => chart.setOption.mock.calls.length)
   await wrapper
     .findAll('.subsidy-timeline-layout')[1]
-    .trigger('pointermove', { clientX: 300, clientY: 80 })
+    .trigger('pointermove', { clientX: 300, clientY: charts[1].getOption().grid.top + 20 })
   expect(
     wrapper.findAllComponents(PolicySubsidyTimeline).map((item) => item.props('cursorAt')),
   ).toEqual(['2026-11-05T12:00:00', '2026-11-05T12:00:00'])
@@ -161,12 +162,16 @@ it('真实页面移动指针和更新时点补贴时保持图表数据稳定，�
   const data = wrapper.findAllComponents(PolicySubsidyTimeline).map((item) => item.props('rows'))
   await wrapper
     .find('.subsidy-timeline-layout')
-    .trigger('pointermove', { clientX: 300, clientY: 80 })
+    .trigger('pointermove', { clientX: 300, clientY: charts[0].getOption().grid.top + 20 })
   wrapper
     .findAllComponents(PolicySubsidyTimeline)[1]
     .vm.$emit('cursor-change', '2026-11-06T12:00:00')
   await nextTick()
-  expect(wrapper.get('.model-subsidy-detail-at time').text()).toBe('2026-11-06 12:00:00')
+  expect(adoptedPolicyCodes()).toEqual(['ZC-000002'])
+  expect(panel().text()).not.toContain('核对时点')
+  await move('2026-11-30T23:59:59')
+  expect(panel().text()).toContain('该时点没有匹配的已通过计划')
+  expect(panel().text()).not.toContain('核对时点')
   expect(charts.map((chart) => chart.setOption.mock.calls.length)).toEqual(before)
   wrapper.findAllComponents(PolicySubsidyTimeline).forEach((item, index) => {
     expect(item.props('rows')).toBe(data[index])
@@ -181,7 +186,7 @@ it('固定与比例补贴悬停只强调边框，点击后选中边框和底色�
     const series = charts[0].getOption().series[0]
     const rows = wrapper.findComponent(PolicySubsidyTimeline).props('rows')
     const index = series.data.findIndex(
-      ([row, , , part]) => rows[row].plan.subsidyMode === mode && rows[row].parts[part].used,
+      ([row, , , part]) => rows[row].plan.subsidyMode === mode && rows[row].displayParts[part].used,
     )
     const values = series.data[index]
     const group = series.renderItem(
@@ -221,13 +226,83 @@ async function openPage() {
   await flushPromises()
 }
 
+it.each([
+  [false, true, ['内容场']],
+  [true, true, ['预估政策', '内容场']],
+  [true, false, ['预估政策']],
+  [false, false, []],
+])('零售标记独立展示（预估 %s，内容场 %s）', async (estimated, contentScene, labels) => {
+  const sample = structuredClone(history)
+  const policy = sample.tracks[0].policies[1]
+  Object.assign(policy, { estimated, contentScene })
+  vi.mocked(fetch)
+    .mockResolvedValueOnce(Response.json(directory))
+    .mockResolvedValueOnce(Response.json(sample))
+  await openPage()
+
+  const [retail, billion] = wrapper.findAll('.model-subsidy-chart-card')
+  expect(retail.get('.model-subsidy-legend').text()).toContain('内容场')
+  expect(billion.text()).not.toContain('内容场')
+  const timeline = retail.getComponent(PolicySubsidyTimeline)
+  const index = timeline.props('rows').findIndex((row) => row.plan.policyCode === policy.policyCode)
+  const heading = timeline.findAll('.timeline-policy-id')[index]
+  expect(heading.findAll('span').map((tag) => tag.text())).toEqual(labels)
+
+  const {
+    series: [series],
+    tooltip,
+  } = charts[0].getOption()
+  const data = series.data.find(([row]) => row === index)
+  const group = series.renderItem(
+    { coordSys: { x: 0, y: 0, width: 200, height: 100 } },
+    { value: (i) => data[i], coord: ([at]) => [at === data[1] ? 0 : 200, 50] },
+  )
+  const badges = group.children.filter((child) => child.style?.backgroundColor)
+  expect(badges.map((badge) => badge.style.text)).toEqual(labels)
+  const hover = tooltip.formatter({ data })
+  expect(hover.includes('预估')).toBe(estimated)
+  expect(hover.includes('内容场')).toBe(contentScene)
+
+  await heading.get('button').trigger('click')
+  const detail = panel().get('.model-subsidy-source.inspected header').text()
+  expect(detail.includes('预估')).toBe(estimated)
+  expect(detail.includes('内容场')).toBe(contentScene)
+})
+
+it('零售空场景显示无，时间轴和悬停显示申报比例和上限，原单保留零元上限', async () => {
+  const result = structuredClone(history)
+  const row = result.tracks[0].policies[1]
+  row.sceneTypes = []
+  row.selections[0].subsidy.maxSubsidyAmount = '0.00'
+  vi.mocked(fetch)
+    .mockResolvedValueOnce(Response.json(directory))
+    .mockResolvedValueOnce(Response.json(result))
+  await openPage()
+  const timeline = wrapper.findComponent(PolicySubsidyTimeline)
+  const rows = timeline.props('rows')
+  const position = rows.findIndex((item) => item.plan.policyCode === row.policyCode)
+  const option = charts[0].getOption()
+  const caption = '政策价 × 2.5% · 上限 0 元'
+  expect(timeline.findAll('.timeline-policy-amount')[position].text()).toBe(caption)
+  expect(
+    option.tooltip.formatter({ data: option.series[0].data.find(([index]) => index === position) }),
+  ).toContain(caption)
+  timeline.vm.$emit('select-policy', rows[position], AS_OF)
+  await nextTick()
+  const detail = wrapper.get('.model-subsidy-source.inspected')
+  expect(detail.text()).toContain('无 · 销售维度')
+  expect(detail.text()).toContain('政策价 × 2.5% · 上限 0 元')
+})
+
 it('不足一个像素的单秒交界可点击，定位到该秒且悬停显示真实截止', async () => {
   const at = '2026-12-08T00:00:00'
   const after = '2026-12-08T00:00:01'
   const base = readTimelineHistory(retailGroupHistory()).rows[0]
+  const parts = [{ startAt: at, endAt: after, used: true, status: '计划采用' }]
   const row = {
     ...base,
-    parts: [{ startAt: at, endAt: after, used: true, status: '计划采用' }],
+    parts,
+    displayParts: parts,
   }
   wrapper = mount(PolicySubsidyTimeline, {
     props: {
@@ -250,7 +325,7 @@ it('不足一个像素的单秒交界可点击，定位到该秒且悬停显示�
   )
   expect(group.children.find((child) => child.type === 'circle')?.shape).toMatchObject({
     cx: 200,
-    cy: 64,
+    cy: group.children.find((child) => child.type === 'rect').shape.y,
     r: 5,
   })
   expect(option.tooltip.formatter({ data: entry })).toContain('本段计划结束 2026-12-08 00:00:00')
@@ -262,6 +337,8 @@ const select = (label) =>
 const button = (label) => wrapper.findAll('button').find((b) => b.text() === label)
 const timelines = () => wrapper.findAllComponents(PolicySubsidyTimeline)
 const panel = () => wrapper.get('.model-subsidy-detail-card')
+const firstPolicyGroupHeading = () =>
+  panel().get('.model-subsidy-source-heading:has(~ .model-subsidy-source)').text()
 const adoptedPolicyCodes = () =>
   panel()
     .findAll('.model-subsidy-source:not(.muted) header strong')
@@ -284,17 +361,30 @@ it('目录联动使用真实机型 ID 和容量，编辑条件后点查询才替
     dateTo: '2026-11-30',
   })
   expect(timelines()[0].props('label')).toContain('16GB + 1T')
+  const catalog = () => panel().get('[aria-label="整组配置商品"]').text()
+  expect(catalog()).toContain('浮光白')
   select('品牌').vm.$emit('update:modelValue', '一加手机')
   await nextTick()
-  expect(select('机型及版本').props('modelValue')).toBe('22')
+  expect(select('机型').props('modelValue')).toBe('22')
   expect(select('配置').props('modelValue')).toBe('12GB+256GB')
   expect(timelines()[0].props('label')).toContain('Find X8')
+  expect(catalog()).toContain('浮光白')
+  fetch.mockResolvedValueOnce(
+    Response.json({
+      ...history,
+      configurationGoodsCount: 1,
+      configurationGoods: [{ goodsId: '91', colorName: '极夜黑', goodsName: '极夜黑手机' }],
+      tracks: [],
+    }),
+  )
   await wrapper.get('form').trigger('submit')
   await flushPromises()
   expect(lastParams().get('spuId')).toBe('22')
   expect(timelines()).toHaveLength(0)
   expect(wrapper.text()).toContain('暂无已通过政策')
   expect(panel().find('.model-subsidy-source').exists()).toBe(false)
+  expect(catalog()).toContain('极夜黑')
+  expect(catalog()).not.toContain('浮光白')
   await button('重置').trigger('click')
   await flushPromises()
   expect(timelines()).toHaveLength(2)
@@ -307,7 +397,8 @@ it('切回机型补贴查询时按上次已应用的条件重新取数，重置�
     removeEventListener() {},
   }))
   const catalog = structuredClone(directory)
-  catalog.models.push({ seriesId: '12', id: '23', name: '一加 15' })
+  catalog.models.find(({ id }) => id === '22').name = '一加Ace5'
+  catalog.models.push({ seriesId: '12', id: '23', name: '一加Ace5 至尊版' })
   catalog.configurations.push(
     { spuId: '23', ram: '12GB', rom: '256GB' },
     { spuId: '23', ram: '16GB', rom: '1024GB' },
@@ -336,7 +427,13 @@ it('切回机型补贴查询时按上次已应用的条件重新取数，重置�
   await flushPromises()
   const defaults = requests[0]
   select('品牌').vm.$emit('update:modelValue', '一加手机')
-  select('机型及版本').vm.$emit('update:modelValue', '23')
+  await nextTick()
+  const models = select('机型').findAllComponents({ name: 'ElOption' })
+  expect(models.map((option) => [option.props('value'), option.props('label')])).toEqual([
+    ['22', '一加Ace5'],
+    ['23', '一加Ace5 至尊版'],
+  ])
+  select('机型').vm.$emit('update:modelValue', '23')
   select('配置').vm.$emit('update:modelValue', '16GB+1024GB')
   select('平台').vm.$emit('update:modelValue', 'PDD')
   const dates = ['2026-11-04', '2026-11-20']
@@ -358,7 +455,7 @@ it('切回机型补贴查询时按上次已应用的条件重新取数，重置�
     dateTo: dates[1],
   })
   expect(select('品牌').props('modelValue')).toBe('一加手机')
-  expect(select('机型及版本').props('modelValue')).toBe('23')
+  expect(select('机型').props('modelValue')).toBe('23')
   expect(select('配置').props('modelValue')).toBe('16GB+1024GB')
   expect(select('平台').props('modelValue')).toBe('PDD')
   expect(wrapper.getComponent({ name: 'ElDatePicker' }).props('modelValue')).toEqual(dates)
@@ -367,7 +464,7 @@ it('切回机型补贴查询时按上次已应用的条件重新取数，重置�
       .props('rows')
       .some((row) => row.plan.cardType === 'SPECIFIED'),
   ).toBe(true)
-  expect(timelines()[0].props('label')).toContain('一加 15')
+  expect(timelines()[0].props('label')).toContain('一加Ace5 至尊版')
 
   await navigate('admin-policies')
   catalog.configurations.pop()
@@ -392,8 +489,11 @@ it('默认两张时间轴展示整月，跨月政策保留原单日期', async (
   for (const chart of timelines()) {
     expect(chart.props('range')).toEqual(['2026-11-01T00:00:00', '2026-11-30T23:59:59'])
   }
-  expect(timelines()[0].text()).toContain('起 2026-10-15 00:00:00')
-  expect(timelines()[0].text()).toContain('止 2026-12-15 23:59:59')
+  expect(timelines()[0].find('.timeline-policy-row time').exists()).toBe(false)
+  const option = charts[0].getOption()
+  const tooltip = option.tooltip.formatter({ data: option.series[0].data[0] })
+  expect(tooltip).toContain('政策开始 2026-10-15 00:00:00')
+  expect(tooltip).toContain('当前截止 2026-12-15 23:59:59')
 })
 
 it.each([
@@ -427,7 +527,7 @@ it.each([
   expect(timelines()).toHaveLength(1)
   expect(timelines()[0].props('cursorAt')).toBe(AS_OF)
   expect(timelines()[0].props('zoom')).toEqual({ start: 0, end: 100 })
-  expect(panel().text()).toContain('百亿渠道')
+  expect(adoptedPolicyCodes()).toEqual(['ZC-000004'])
 })
 
 it('同平台整组只占一行，交叉段在原行标出部分采用，并可查看独立商品', async () => {
@@ -446,7 +546,7 @@ it('同平台整组只占一行，交叉段在原行标出部分采用，并可�
     await move(at, chart)
     const entry = charts[0].getOption().series[0].data.find(([index, , , partIndex]) => {
       const row = rows[index]
-      const part = row.parts[partIndex]
+      const part = row.displayParts[partIndex]
       return (
         row.plan.policyCode === code &&
         row.segment.label === label &&
@@ -460,8 +560,9 @@ it('同平台整组只占一行，交叉段在原行标出部分采用，并可�
     expect(panel().get('.model-subsidy-source.inspected').text()).toContain(code)
   }
   await clickPart('ZC-000023', '整组配置', '14T23:59:59')
-  expect(panel().get('.model-subsidy-source.inspected').text()).toMatch(/可可棕/)
-  expect(panel().get('.model-subsidy-source.inspected').text()).toMatch(/初雪白/)
+  expect(panel().get('.model-subsidy-source.inspected').text()).not.toMatch(
+    /原单申报|商品明细|可可棕|初雪白/,
+  )
   const upcoming = panel().findAll('.model-subsidy-upcoming li')
   expect(upcoming.map((item) => [item.get('span').text(), item.get('strong').text()])).toEqual(
     expect.arrayContaining([
@@ -474,7 +575,7 @@ it('同平台整组只占一行，交叉段在原行标出部分采用，并可�
   expect(chart.get('.timeline-policy-states').text()).toContain('该时点部分采用')
   const mixedEntry = charts[0]
     .getOption()
-    .series[0].data.find(([index, , , part]) => rows[index].parts[part].mixed)
+    .series[0].data.find(([index, , , part]) => rows[index].displayParts[part].mixed)
   const tooltip = charts[0].getOption().tooltip.formatter({ data: mixedEntry })
   expect(tooltip).toContain('采用商品 初雪白、奇遇喵')
   expect(tooltip).toContain('未采用商品 可可棕')
@@ -485,7 +586,7 @@ it('同平台整组只占一行，交叉段在原行标出部分采用，并可�
   expect(panel().get('.model-subsidy-source.inspected').text()).not.toContain('初雪白')
   await move('2026-11-18T00:00:00', chart)
   expect(panel().get('.model-subsidy-source:not(.muted)').text()).toContain('ZC-000023')
-  expect(panel().get('.model-subsidy-source:not(.muted)').text()).toMatch(/可可棕.*初雪白.*奇遇喵/)
+  expect(adoptedPolicyCodes()).toEqual(['ZC-000023'])
   await clickPart('ZC-000023', '整组配置', '18T00:00:00')
   expect(panel().text()).toContain('本段计划采用')
   expect(panel().find('.model-subsidy-source.muted').exists()).toBe(false)
@@ -516,7 +617,7 @@ it('采用名单按轨道及审核轮次，展示对照单、缺口、晚审切�
   await move('2026-11-09T00:00:00')
   expect(adoptedPolicyCodes()).toEqual(['ZC-000001', 'ZC-000002'])
   await move(AS_OF)
-  expect(panel().text()).toContain('截至查询时')
+  expect(firstPolicyGroupHeading()).toMatch(/该时点采用\s*2 单/)
   const periods = panel().findAll('.model-subsidy-upcoming li strong')
   expect(periods.map((item) => item.text())).toEqual(['ZC-000001', 'ZC-000001、ZC-000002'])
   await move('2026-11-16T12:00:01')
@@ -560,42 +661,40 @@ it('当前查询仅命中独立商品时，两渠道首次进入直接显示商�
     chart.vm.$emit('select-policy', row, AS_OF)
     await nextTick()
     expect(panel().find('.model-subsidy-detail-summary').exists()).toBe(false)
-    expect(panel().text()).not.toMatch(/单独适用|本段(?:申报)?商品|审核范围|整组配置|Find X8/)
-    expect(
-      panel()
-        .findAll('.model-subsidy-detail-fields dt')
-        .map((field) => field.text()),
-    ).toEqual(['本段实际开始', '本段实际结束'])
+    expect(panel().text()).not.toMatch(/单独适用|本段(?:申报)?商品|审核范围/)
+    expect(panel().text()).not.toMatch(/补贴明细|审核已通过|Find X8|本段实际开始|实际记录截至/)
     expect(panel().get('.model-subsidy-source.inspected header strong').text()).toBe('ZC-000005')
-    expect(panel().get('.model-subsidy-source.inspected').text()).toMatch(/原单指定商品\s*·\s*#52/)
-    expect(panel().text()).toMatch(/该平台数量\s*未填写/)
+    const card = panel().get('.model-subsidy-source.inspected').text()
+    expect(card).toMatch(/指定商品\s*名称未填写\s*·\s*(?:京东|拼多多)申报数量\s*未填写/)
+    expect(card).not.toContain('#52')
   }
 })
 
 it('百亿同一轮的多个分配只计一单，独立商品直接显示并保留采用名单及数量', async () => {
   await openPage()
   const chart = timelines()[1]
-  const first = chart.props('rows')[0]
+  const first = chart.props('rows').find((r) => r.plan.quantity === 0)
   chart.vm.$emit('select-policy', first, AS_OF)
   await nextTick()
-  expect(panel().get('.model-subsidy-source-heading').text()).toMatch(/采用\s*1 单/)
-  expect(panel().findAll('.model-subsidy-source:not(.muted)')).toHaveLength(2)
-  expect(panel().text()).toMatch(/该平台数量\s*0/)
-  expect(panel().get('.model-subsidy-source.muted').text()).toMatch(/该平台数量\s*未填写/)
+  expect(firstPolicyGroupHeading()).toMatch(/采用\s*1 单/)
+  expect(panel().findAll('.model-subsidy-source:not(.muted)')).toHaveLength(1)
+  expect(panel().text()).toMatch(/拼多多申报数量\s*0 台/)
+  expect(panel().get('.model-subsidy-source.muted').text()).toMatch(/拼多多申报数量\s*未填写/)
   expect(chart.props('rows')).toHaveLength(3)
   expect(new Set(chart.props('rows').map((r) => r.key)).size).toBe(3)
-  expect(chart.props('rows')[2].parts.map((p) => p.status ?? p.used)).toEqual([
-    true,
-    false,
-    '计划未采用',
-  ])
+  expect(
+    chart
+      .props('rows')
+      .find((r) => r.plan.policyCode === 'ZC-000005')
+      .parts.map((p) => p.status ?? p.used),
+  ).toEqual([true, false, '计划未采用'])
   expect(wrapper.text()).toContain('独立商品 · #52')
   await move('2026-11-07T23:59:59', chart)
-  expect(adoptedPolicyCodes()).toEqual(['ZC-000004', 'ZC-000004', 'ZC-000005'])
+  expect(adoptedPolicyCodes()).toEqual(['ZC-000004', 'ZC-000005'])
   expect(fetch).toHaveBeenCalledTimes(2)
 })
 
-it('百亿按原单展示整组和独立商品，配置级换单和叠加在相应时段显示', async () => {
+it('百亿按原单展示整组和独立商品，逐商品换单和叠加在相应时段显示', async () => {
   fetch
     .mockResolvedValueOnce(Response.json(directory))
     .mockResolvedValueOnce(Response.json(billionGroupHistory('SPECIFIED')))
@@ -611,47 +710,39 @@ it('百亿按原单展示整组和独立商品，配置级换单和叠加在相�
   expect(group).toBeDefined()
   chart.vm.$emit('select-policy', group, AS_OF)
   await nextTick()
-  expect(panel().get('.model-subsidy-upcoming p').text()).toMatch(/审核范围\s*·\s*整组配置/)
-  expect(
-    panel()
-      .findAll('.model-subsidy-upcoming li strong')
-      .map((item) => item.text()),
-  ).toEqual(['ZC-000024', 'ZC-000023、ZC-000024', 'ZC-000023'])
+  const schedule = panel().get('.model-subsidy-upcoming').text()
+  for (const label of ['可可棕', '初雪白、奇遇喵', '整组配置', 'ZC-000023、ZC-000024']) {
+    expect(schedule).toContain(label)
+  }
+  expect(panel().get('[aria-label="逐商品审核结果"]').text()).toContain('初雪白')
+  expect(panel().text()).toContain('该时点部分采用')
   expect(panel().findAll('.model-subsidy-source')).toHaveLength(2)
-  const single = panel().get('.model-subsidy-source:not(.muted)').text()
-  expect(single).toContain('ZC-000024')
-  expect(single).toContain('可可棕')
-  expect(single).toMatch(/该平台数量\s*0/)
-  const whole = panel().get('.model-subsidy-source.inspected.muted').text()
-  expect(whole).toContain('ZC-000023')
+  expect(panel().text()).toMatch(/拼多多申报数量\s*0 台/)
+  const decisions = panel().get('[aria-label="逐商品审核结果"]').text()
   for (const color of ['可可棕', '初雪白', '奇遇喵']) {
-    expect(whole).toContain(color)
+    expect(decisions).toContain(color)
+    expect(panel().get('.model-subsidy-source.inspected').text()).not.toContain(color)
   }
   await move('2026-11-17T00:00:00', chart)
-  expect(panel().get('.model-subsidy-source-heading').text()).toMatch(/本段计划采用\s*2 单/)
-  expect(adoptedPolicyCodes()).toEqual(['ZC-000023', 'ZC-000024'])
+  expect(panel().get('[aria-label="逐商品审核结果"]').text()).toContain('ZC-000023、ZC-000024')
   const specified = rows().find((row) => row.plan.cardType === 'SPECIFIED')
   expect(specified.segment.label).toBe('独立商品 · 可可棕')
   chart.vm.$emit('select-policy', specified, '2026-11-17T23:59:59')
   await nextTick()
   expect(panel().get('.model-subsidy-source.inspected').text()).toContain('ZC-000024')
   await move('2026-11-18T00:00:00', chart)
-  expect(panel().get('.model-subsidy-source').text()).toMatch(/ZC-000023.*可可棕.*初雪白.*奇遇喵/)
+  expect(adoptedPolicyCodes()).toEqual(['ZC-000023'])
   expect(panel().findAll('.model-subsidy-source')).toHaveLength(1)
   expect(fetch).toHaveBeenCalledTimes(2)
 })
 
-it('百亿同单两张不同金额的补贴卡按颜色展示，配置审核保留两项', async () => {
+it('百亿同单两张不同金额的补贴卡按颜色展示，按当前商品核对金额', async () => {
   const sample = billionGroupHistory()
   const [track] = sample.tracks
   const allocations = track.policies[0].selections
   const [first] = allocations
   first.subsidy = { ...first.subsidy, fixedAmount: '50.00' }
-  allocations.push({
-    ...first,
-    products: first.products.splice(1),
-    subsidy: { ...first.subsidy, fixedAmount: '80.00' },
-  })
+  sample.tracks[1].policies[0].selections[0].subsidy.fixedAmount = '80.00'
   fetch.mockResolvedValueOnce(Response.json(directory)).mockResolvedValueOnce(Response.json(sample))
   await openPage()
   const chart = timelines()[0]
@@ -666,11 +757,10 @@ it('百亿同单两张不同金额的补贴卡按颜色展示，配置审核保�
       .findAll('.model-subsidy-source:not(.muted)')
       .map((p) => p.get('header span').text())
       .sort(),
-  ).toEqual(['固定 50 元', '固定 80 元'])
+  ).toEqual(['固定 80 元'])
   await move('2026-11-15T00:00:00', chart)
-  const old = panel().findAll('.model-subsidy-source.muted')
-  expect(old.map((p) => p.get('header span').text()).sort()).toEqual(['固定 50 元', '固定 80 元'])
-  expect(old.every((p) => p.get('strong').text() === 'ZC-000023')).toBe(true)
+  expect(panel().findAll('.model-subsidy-source.muted')).toHaveLength(0)
+  expect(panel().get('.model-subsidy-source.inspected').text()).toMatch(/ZC-000023.*固定 80 元/)
 })
 
 it('保留整段未采用政策及旧单超过原截止的已知采用段，查询一天仍显示完整原单', async () => {
@@ -685,8 +775,7 @@ it('保留整段未采用政策及旧单超过原截止的已知采用段，查�
   expect(old.endAt).toBe('2026-11-16T12:00:01')
   const unused = rows.find((r) => r.plan.auditLogId === '105')
   expect(unused.parts.map(({ startAt, endAt, used }) => [startAt, endAt, used])).toEqual([
-    ['2026-11-01T00:00:00', '2026-11-08T00:00:00', false],
-    ['2026-11-08T00:00:00', '2026-11-16T12:00:01', false],
+    ['2026-11-01T00:00:00', '2026-11-16T12:00:01', false],
   ])
   await openPage()
   wrapper
@@ -699,7 +788,7 @@ it('保留整段未采用政策及旧单超过原截止的已知采用段，查�
 })
 it('十二月的已通过百亿政策定位到计划首日，展示原单金额但不生成实际采用记录', async () => {
   await openPage()
-  const plan = structuredClone(history.tracks[1].policies[0])
+  const plan = structuredClone(history.tracks[2].policies[0])
   Object.assign(plan, {
     policyCode: 'ZC-000008',
     policyFrom: '2026-12-02T00:00:00+08:00',
@@ -707,14 +796,15 @@ it('十二月的已通过百亿政策定位到计划首日，展示原单金额�
     effectiveThrough: '2026-12-05T23:59:59+08:00',
   })
   plan.selections = [plan.selections[0]]
-  Object.assign(plan.selections[0].subsidy, { fixedAmount: '100.00', maxSubsidyAmount: '200.00' })
+  plan.selections[0].subsidy.fixedAmount = '100.00'
   fetch.mockResolvedValueOnce(
     Response.json({
       asOf: history.asOf,
       configurationGoodsCount: 1,
+      configurationGoods: [history.configurationGoods[0]],
       tracks: [
         {
-          ...history.tracks[1],
+          ...history.tracks[2],
           policies: [plan],
           segments: [],
           plannedSegments: [
@@ -755,7 +845,6 @@ it('十二月的已通过百亿政策定位到计划首日，展示原单金额�
     'ZC-000008',
     '待生效',
     '固定 100 元',
-    '补贴上限：200 元',
   ])
   expect(panel().text()).not.toContain('该时点采用')
   expect(panel().text()).not.toContain('未采用')
@@ -776,11 +865,153 @@ async function queryDecember(sample) {
   return timelines()[0]
 }
 
+it('同一条件重复查询，两张图的固定分界保持一致，同秒的真实换单仍标为换段', async () => {
+  await openPage()
+  const markers = () =>
+    timelines().map((chart) =>
+      chart
+        .findAll('.timeline-boundary-label')
+        .map((label) => [
+          label.get('time').attributes('datetime'),
+          label.get('.timeline-boundary-kind').text(),
+        ]),
+    )
+  const first = markers()
+  const change = '2026-11-16T12:00:01+08:00'
+  expect(first[0]).toContainEqual([change, '换段'])
+  expect(first[1]).toEqual([
+    ['2026-11-01T00:00:00+08:00', '开始'],
+    ['2026-11-08T00:00:00+08:00', '换段'],
+    ['2026-11-29T23:59:59+08:00', '截止'],
+  ])
+
+  const sample = structuredClone(history)
+  sample.asOf = '2026-11-16T15:55:06+08:00'
+  const [retail] = sample.tracks
+  retail.segments.at(-1).endAt = change
+  retail.segments.push({ ...retail.plannedSegments[0], endAt: null })
+  for (const track of sample.tracks) {
+    track.plannedSegments[0].startAt = '2026-11-16T15:55:07+08:00'
+  }
+  vi.mocked(Date.now).mockReturnValue(Date.parse(sample.asOf))
+  fetch.mockResolvedValueOnce(Response.json(sample))
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+  expect(timelines()[0].props('currentAt')).toBe('2026-11-16T15:55:06')
+  expect(markers()).toEqual(first)
+  expect(timelines().map((chart) => chart.findAll('.timeline-boundary-line').length)).toEqual(
+    first.map((labels) => labels.length),
+  )
+})
+
+it('每个真实分界用一条固定竖线贯穿所有政策，换单和截止精确到秒，缩放和指针独立', async () => {
+  const chart = await queryDecember(splitPeriodHistory())
+  const labels = () => chart.findAll('.timeline-boundary-label')
+  const times = () => labels().map((button) => button.get('time').attributes('datetime'))
+  const lines = () => chart.findAll('.timeline-boundary-line')
+  expect(chart.get('.timeline-policy-column-title').text()).not.toContain('有效期')
+  expect(chart.findAll('.timeline-policy-row time')).toHaveLength(0)
+  expect(chart.find('.timeline-periods').exists()).toBe(false)
+  expect(times()).toEqual([
+    '2026-12-06T00:00:00+08:00',
+    '2026-12-10T00:00:01+08:00',
+    '2026-12-12T00:00:01+08:00',
+    '2026-12-14T00:00:00+08:00',
+  ])
+  expect(labels().map((label) => label.get('.timeline-boundary-kind').text())).toEqual([
+    '开始',
+    '换段',
+    '换段',
+    '截止',
+  ])
+  expect(labels()[1].attributes('title')).toContain('上一段截至 2026-12-10 00:00:00')
+  const option = charts.at(-1).getOption()
+  const height = Number.parseFloat(chart.get('.subsidy-timeline-layout').element.style.height)
+  const positions = lines().map((line) => Number(line.attributes('x1')))
+  expect(lines()).toHaveLength(4)
+  for (const line of lines()) {
+    expect(line.attributes('x1')).toBe(line.attributes('x2'))
+    expect(Number(line.attributes('y1'))).toBe(option.grid.top)
+    expect(Number(line.attributes('y2'))).toBe(height - option.grid.bottom)
+  }
+  expect(positions).toEqual([...new Set(positions)].sort((a, b) => a - b))
+  const calls = fetch.mock.calls.length
+  const row = chart.props('rows').find((row) => row.plan.policyCode === 'ZC-000004')
+  chart.vm.$emit('select-policy', row, '2026-12-08T12:30:00')
+  await nextTick()
+  await labels()[1].trigger('click')
+  expect(chart.props('cursorAt')).toBe('2026-12-10T00:00:01')
+  expect(labels()[1].attributes('aria-pressed')).toBe('true')
+  expect(panel().get('.model-subsidy-source.inspected').text()).toContain('ZC-000004')
+  expect(panel().text()).not.toContain('ZC-000007')
+  expect(adoptedPolicyCodes()).toEqual(['ZC-000004', 'ZC-000006'])
+  await move('2026-12-11T03:04:05', chart)
+  expect(lines().map((line) => Number(line.attributes('x1')))).toEqual(positions)
+  expect(positions).not.toContain(
+    Number(chart.get('.subsidy-timeline-pointer line').attributes('x1')),
+  )
+  chart.vm.$emit('zoom-change', { start: 25, end: 40 })
+  await nextTick()
+  expect(times()).toEqual(['2026-12-10T00:00:01+08:00', '2026-12-12T00:00:01+08:00'])
+  expect(Number(lines()[0].attributes('x1'))).not.toBe(positions[1])
+  expect(fetch).toHaveBeenCalledTimes(calls)
+})
+
+it('零售和百亿同时有政策时，点哪张图的分界就查看该图该秒的商品', async () => {
+  const sample = midnightPolicyHistory('RETAIL')
+  const [billion] = midnightPolicyHistory('BILLION').tracks
+  const policy = billion.policies[0]
+  policy.policyCode = 'ZC-000014'
+  policy.auditLogId = '1014'
+  billion.plannedSegments[0].adoptedAuditLogIds = ['1014']
+  sample.tracks.push(billion)
+  await queryDecember(sample)
+  const [retailChart, billionChart] = timelines()
+  for (const [chart, code] of [
+    [billionChart, 'ZC-000014'],
+    [retailChart, 'ZC-000013'],
+  ]) {
+    await chart.get('.timeline-boundary-label').trigger('click')
+    expect(chart.props('cursorAt')).toBe('2026-12-07T00:00:00')
+    expect(adoptedPolicyCodes()).toEqual([code])
+  }
+})
+
+it('另一个标签页改了京东金额，已打开的补贴明细跟随原平台及商品显示新金额', async () => {
+  const sample = midnightPolicyHistory('RETAIL')
+  const jd = structuredClone(sample.tracks[0])
+  jd.platformCode = 'JD'
+  const selection = jd.policies[0].selections[0]
+  selection.subsidy.fixedAmount = '200'
+  sample.tracks.push(jd)
+  const chart = await queryDecember(sample)
+  const row = chart.props('rows').find((item) => item.segment.platformCode === 'JD')
+  const at = '2026-12-07T10:00:00'
+  chart.vm.$emit('select-policy', row, at)
+  await nextTick()
+  const inspected = () => panel().get('.model-subsidy-source.inspected')
+  expect(inspected().text()).toContain('固定 200 元')
+
+  selection.subsidy.fixedAmount = '220.50'
+  fetch.mockResolvedValueOnce(Response.json(sample))
+  window.dispatchEvent(
+    new StorageEvent('storage', { key: 'policy-subsidy-updated', newValue: '1' }),
+  )
+  await flushPromises()
+  expect(inspected().text()).toContain('固定 220.5 元')
+  expect(chart.props('cursorAt')).toBe(at)
+})
+
 it('切回窗口按已应用条件读取连续改期，保留核对时点、缩放、选中政策和正在编辑的筛选', async () => {
   const sample = midnightPolicyHistory('RETAIL')
   const [track] = sample.tracks
   const [policy] = track.policies
-  policy.selections[0].subsidy = { subsidyMode: 'RATIO', ratio: '12.00', priceBase: 'HAND_PRICE' }
+  policy.selections[0].subsidy = {
+    subsidyMode: 'RATIO',
+    ratio: '12.00',
+    priceBase: 'HAND_PRICE',
+    maxSubsidyAmount: '180.00',
+  }
   const chart = await queryDecember(sample)
   const at = '2026-12-07T10:00:00'
   chart.vm.$emit('select-policy', chart.props('rows')[0], at)
@@ -817,16 +1048,18 @@ it('切回窗口按已应用条件读取连续改期，保留核对时点、缩�
     expect(Object.fromEntries(lastParams())).toEqual(applied)
     expect(chart.props('zoom')).toEqual({ start: 5, end: 50 })
     expect(chart.props('cursorAt')).toBe(at)
-    expect(chart.get('.timeline-policy-row').text()).toContain('止 ' + through.replace('T', ' '))
+    expect(chart.find('.timeline-policy-row time').exists()).toBe(false)
+    const cutoff = chart.find('.timeline-boundary-label time[datetime="' + through + '+08:00"]')
+    expect(cutoff.exists()).toBe(through < '2026-12-16T12:00:00')
     const selected = panel().get('.model-subsidy-source.inspected header')
     expect(selected.findAll('strong,small,span').map((field) => field.text())).toEqual([
       policy.policyCode,
       '待生效',
-      '比例 12%',
-      '计算基数：到手价',
+      '到手价 × 12% · 上限 180 元',
     ])
-    expect(panel().get('.model-subsidy-detail-fields').text()).toContain(
-      '本段计划结束' + through.replace('T', ' '),
+    const option = charts.at(-1).getOption()
+    expect(option.tooltip.formatter({ data: option.series[0].data[0] })).toContain(
+      '本段计划结束 ' + through.replace('T', ' '),
     )
     expect(picker.props('modelValue')).toEqual(draftDates)
     expect(select('平台').props('modelValue')).toBe('JD')
@@ -834,17 +1067,15 @@ it('切回窗口按已应用条件读取连续改期，保留核对时点、缩�
 })
 
 it.each(['RETAIL', 'BILLION'])(
-  '%s 时间轴与悬停显示最新有效期，明细仅展示阶段起止，截止秒仍可核对',
+  '%s 时间轴与悬停显示最新有效期，截止秒仍可查看对应政策',
   async (channel) => {
     const chart = await queryDecember(midnightPolicyHistory(channel))
     const from = '2026-12-07 00:00:00'
     const through = '2026-12-08 00:00:00'
+    expect(chart.find('.timeline-policy-row time').exists()).toBe(false)
     expect(
-      chart
-        .get('.timeline-policy-row')
-        .findAll('time')
-        .map((time) => time.text()),
-    ).toEqual(['起 ' + from, '止 ' + through])
+      chart.findAll('.timeline-boundary-label time').map((time) => time.attributes('datetime')),
+    ).toEqual([from, through].map((at) => at.replace(' ', 'T') + '+08:00'))
     const option = charts.at(-1).getOption()
     const tooltip = option.tooltip.formatter({ data: option.series[0].data[0] })
     for (const text of [
@@ -862,8 +1093,7 @@ it.each(['RETAIL', 'BILLION'])(
       const source = panel().get('.model-subsidy-source')
       expect(source.text()).toContain('ZC-000013')
       expect(source.text()).not.toMatch(/原单申报时间|审核通过|获批调整后截止|2026-\d{2}-\d{2}/)
-      expect(panel().text()).toContain('本段计划开始' + from)
-      expect(panel().text()).toContain('本段计划结束' + through)
+      expect(panel().text()).not.toMatch(/本段计划开始|本段计划结束/)
     }
     await move('2026-12-08T00:00:01', chart)
     expect(panel().find('.model-subsidy-source').exists()).toBe(false)
@@ -884,13 +1114,12 @@ it.each([
   const chart = await queryDecember(sample)
   await move('2026-12-07T12:00:00', chart)
   expect(panel().get('.model-subsidy-source header small').text()).toBe(status)
-  expect(panel().get('.model-subsidy-detail-fields').text()).toContain(
-    '本段实际结束2026-12-07 19:39:07',
-  )
+  const cutoff = chart.get('.timeline-boundary-label time[datetime="2026-12-07T19:39:07+08:00"]')
+  expect(cutoff.text()).toContain('截止')
 })
 
 it.each(['RETAIL', 'BILLION'])(
-  '%s 原单获批缩短后显示最新截止，实际段与计划段分别核对',
+  '%s 原单获批缩短后连续画到最新截止，悬停交代查询时刻，点击同一条两侧可分别核对实际与计划',
   async (channel) => {
     const sample = midnightPolicyHistory(channel)
     sample.asOf = '2026-12-07T08:00:00+08:00'
@@ -905,17 +1134,45 @@ it.each(['RETAIL', 'BILLION'])(
     plan.endAt = '2026-12-07T08:00:02+08:00'
     const chart = await queryDecember(sample)
     expect(chart.props('rows')[0].endAt).toBe('2026-12-07T08:00:02')
-    expect(chart.get('.timeline-policy-row').text()).toContain('止 2026-12-07 08:00:01')
-    expect(chart.get('.timeline-policy-row').text()).not.toContain('12:30:45')
-    const option = charts.at(-1).getOption()
-    const tips = option.series[0].data.map((data) => option.tooltip.formatter({ data }))
-    expect(tips[0]).toContain('本段实际结束 2026-12-07 08:00:00（截至查询时）')
-    expect(tips[1]).toContain('本段计划结束 2026-12-07 08:00:01')
-    expect(tips.every((text) => text.includes('当前截止 2026-12-07 08:00:01'))).toBe(true)
-    await move('2026-12-07T08:00:00', chart)
-    expect(panel().text()).toContain('本段实际结束2026-12-07 08:00:00（截至查询时）')
-    await move('2026-12-07T08:00:01', chart)
-    expect(panel().text()).toContain('本段计划开始2026-12-07 08:00:01')
+    expect(chart.find('.timeline-policy-row time').exists()).toBe(false)
+    const markers = chart.findAll('.timeline-boundary-label')
+    expect(markers.map((label) => label.get('time').attributes('datetime'))).toEqual([
+      '2026-12-07T07:59:59+08:00',
+      '2026-12-07T08:00:01+08:00',
+    ])
+    expect(markers[1].get('.timeline-boundary-kind').text()).toBe('截止')
+    expect(markers[1].attributes('title')).toContain('截止 2026-12-07 08:00:01')
+    const drawing = charts.at(-1)
+    const option = drawing.getOption()
+    expect(option.series[0].data).toHaveLength(1)
+    const [entry] = option.series[0].data
+    const tooltip = option.tooltip.formatter({ data: entry })
+    for (const text of [
+      '当前截止 2026-12-07 08:00:01',
+      '本段开始 2026-12-07 07:59:59',
+      '本段结束 2026-12-07 08:00:01',
+      '实际记录截至 2026-12-07 08:00:00',
+      '之后为计划',
+    ]) {
+      expect(tooltip).toContain(text)
+    }
+    let outline
+    for (const [time, heading] of [
+      ['08:00:00', '该时点采用'],
+      ['08:00:01', '本段计划采用'],
+    ]) {
+      const at = '2026-12-07T' + time
+      drawing.convertFromPixel.mockReturnValue([Date.parse(at + 'Z'), 0])
+      drawing.clickPolicy(entry, 320)
+      await nextTick()
+      expect(chart.props('cursorAt')).toBe(at)
+      expect(firstPolicyGroupHeading()).toContain(heading)
+      const selected = chart.get('.subsidy-timeline-selection').attributes()
+      if (outline) {
+        expect([selected.x, selected.width]).toEqual(outline)
+      }
+      outline = [selected.x, selected.width]
+    }
     expect(panel().get('.model-subsidy-source').text()).not.toMatch(
       /原单申报时间|审核通过|获批调整后截止|12:30:45/,
     )
@@ -1049,7 +1306,7 @@ it('查询错误清除旧明细，重试沿用原请求并显示后端结果', a
   await button('重试').trigger('click')
   await flushPromises()
   expect(lastParams().get('platformCode')).toBe('PDD')
-  expect(panel().text()).toContain('百亿渠道')
+  expect(adoptedPolicyCodes()).toEqual(['ZC-000004'])
 })
 it('同页连续查询取消旧请求，即使旧请求最后返回也不会覆盖新结果', async () => {
   await openPage()

@@ -157,23 +157,33 @@ class FeishuCardConnectionTest {
             var ping = sent.poll(4, TimeUnit.SECONDS);
             assertThat(ping.getService()).isEqualTo(42);
             assertThat(FeishuCardFrames.header(ping, "type")).isEqualTo("ping");
+            listener.onClose(first, 1001, "");
+            listener = listeners.poll(4, TimeUnit.SECONDS);
+            assertThat(listener).isNotNull();
+            assertThat(sent.poll(4, TimeUnit.SECONDS)).isNotNull();
             var bytes = frame("card", 1, 0, EVENT).toByteArray();
-            listener.onBinary(first, ByteBuffer.wrap(bytes, 0, 20), false);
-            listener.onBinary(first, ByteBuffer.wrap(bytes, 20, bytes.length - 20), true);
+            listener.onBinary(second, ByteBuffer.wrap(bytes, 0, 20), false);
+            listener.onBinary(second, ByteBuffer.wrap(bytes, 20, bytes.length - 20), true);
             assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
             var next =
                     frame("card", 1, 0, EVENT.replace("\"round\":1", "\"round\":2")).toBuilder()
                             .setSeqID(18)
                             .build();
-            listener.onBinary(first, ByteBuffer.wrap(next.toByteArray()), true);
+            listener.onBinary(second, ByteBuffer.wrap(next.toByteArray()), true);
             assertThat(sent.poll(2, TimeUnit.SECONDS).getSeqID()).isEqualTo(18);
+
+            var stopped = new CountDownLatch(1);
+            client.stop(stopped::countDown);
+            assertThat(stopped.getCount()).as("关服须等已受理的审核回执").isOne();
+            listener.onBinary(second, ByteBuffer.wrap(next.toByteArray()), true);
+            var rejected = sent.poll(2, TimeUnit.SECONDS);
+            assertThat(json.readTree(rejected.getPayload().newInput()).path("code").asInt())
+                    .isEqualTo(500);
             release.countDown();
             var ack = sent.poll(4, TimeUnit.SECONDS);
             assertThat(json.readTree(ack.getPayload().newInput()).path("code").asInt())
                     .isEqualTo(200);
-            listener.onClose(first, 1001, "");
-            assertThat(listeners.poll(4, TimeUnit.SECONDS)).isNotNull();
-            assertThat(sent.poll(4, TimeUnit.SECONDS)).isNotNull();
+            assertThat(stopped.await(2, TimeUnit.SECONDS)).isTrue();
             verify(http, times(2)).send(any(HttpRequest.class), any());
             verify(callbacks, times(2)).handleLongConnection(any());
         } finally {

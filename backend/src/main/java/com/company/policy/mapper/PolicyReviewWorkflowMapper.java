@@ -69,6 +69,30 @@ public interface PolicyReviewWorkflowMapper {
             """)
     List<Member> members(String tenant, long id, int version);
 
+    @Update(
+            """
+            UPDATE policy_review_delivery SET delivery_status='CANCELLED', next_attempt_at=NULL,
+              last_error='申请人已撤回本轮政策' WHERE tenant_key=#{tenant} AND policy_id=#{id}
+              AND version=#{version} AND event_key='SUBMITTED' AND action_type IN ('SEND_CARD','CREATE_TASK')
+              AND delivery_status IN ('PENDING','RETRY')
+            """)
+    void cancelUnsentInvitations(String tenant, long id, int version);
+
+    // 已领取或回执未知的投递也登记关闭。投递器等待原请求的回执，按原消息或 GUID 收口。
+    @Insert(
+            """
+            INSERT INTO policy_review_delivery
+              (tenant_key,policy_id,version,event_key,action_type,recipient_key,payload_json,created_at,last_error)
+            SELECT tenant_key,policy_id,version,'WITHDRAWN',
+              CASE action_type WHEN 'SEND_CARD' THEN 'UPDATE_CARD' ELSE 'CLOSE_TASK' END,
+              recipient_key,#{payload},#{at},CASE WHEN delivery_status<>'SENT' THEN '等待本轮原邀请的飞书回执' END
+              FROM policy_review_delivery
+            WHERE tenant_key=#{tenant} AND policy_id=#{id} AND version=#{version} AND event_key='SUBMITTED'
+              AND action_type IN ('SEND_CARD','CREATE_TASK') AND delivery_status IN ('SENT','SENDING','UNKNOWN')
+            """)
+    void registerWithdrawnClosures(
+            String tenant, long id, int version, String payload, LocalDateTime at);
+
     @Select(
             """
             SELECT id FROM policy_review_member

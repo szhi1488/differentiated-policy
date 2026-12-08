@@ -54,6 +54,7 @@ class PolicyReviewRoundTest {
                         "policy_review_decision",
                         "policy_review_member",
                         "policy_review_round",
+                        "policy_execution_closure",
                         "policy_time_change",
                         "policy_round_platform",
                         "policy_audit_log",
@@ -158,7 +159,7 @@ class PolicyReviewRoundTest {
                 """,
                 """
                 {"requiresProductReview":false,"summary":"本单由采购直审。","changes":[{
-                  "perspective":"RETAIL","kind":"UNCHANGED","scope":{"platformCode":"JD","goodsId":"8001"},
+                  "perspective":"RETAIL","kind":"UNCHANGED","scope":{"perspective":"RETAIL","platformCode":"JD","goodsId":"8001"},
                   "from":"2026-12-01T00:00:00","through":"2026-12-01T23:59:59",
                   "before":[{"policyId":"17"}],"after":[{"policyId":"17"}],"added":[],"removed":[],"retained":[{"policyId":"17"}]}]}
                 """);
@@ -211,8 +212,9 @@ class PolicyReviewRoundTest {
         mvc.perform(get("/api/policy-reviews/my-product-decisions").session(session(2)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.total").value(1))
-                .andExpect(jsonPath("$.items[0].submissionVersion").value(1))
-                .andExpect(jsonPath("$.items[0].decision").value("APPROVE"));
+                .andExpect(jsonPath("$.items[0].policyCode").value("ZC-000101"))
+                .andExpect(jsonPath("$.items[0].decisions[0].submissionVersion").value(1))
+                .andExpect(jsonPath("$.items[0].decisions[0].decision").value("APPROVE"));
         mvc.perform(get("/api/policy-reviews/my-product-decisions").session(session(3)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.total").value(0));
@@ -247,11 +249,7 @@ class PolicyReviewRoundTest {
         return json.readTree(upload.getContentAsString()).path("id").asText();
     }
 
-    @Test
-    void changeEvidenceBelongsToTheOriginalPolicyAndItsApprovedRound() throws Exception {
-        var bytes = "%PDF-1.7 time change".getBytes(StandardCharsets.UTF_8);
-        String fileId = uploadEvidence(bytes);
-        String unrelated = uploadEvidence(bytes);
+    private void approveAndExtendWithEvidence(String fileId) throws Exception {
         String previous = "2099-12-30 00:00:00", end = "2099-12-31 00:00:00";
         jdbc.update(
                 "UPDATE policy_apply SET status='APPROVED',end_time=?,record_version=3 WHERE id=101",
@@ -285,6 +283,14 @@ class PolicyReviewRoundTest {
                         java.util.List.of(
                                 java.util.Map.of(
                                         "type", "FILE", "id", fileId, "originalName", "证明.pdf"))));
+    }
+
+    @Test
+    void changeEvidenceBelongsToTheOriginalPolicyAndItsApprovedRound() throws Exception {
+        var bytes = "%PDF-1.7 time change".getBytes(StandardCharsets.UTF_8);
+        String fileId = uploadEvidence(bytes);
+        String unrelated = uploadEvidence(bytes);
+        approveAndExtendWithEvidence(fileId);
         for (int reader : new int[] {1, 4}) {
             detail(reader, 1)
                     .andExpect(status().isOk())
@@ -301,6 +307,99 @@ class PolicyReviewRoundTest {
             file(reader, 1, fileId).andExpect(status().isNotFound());
         }
         changeFile(5, 1, 200, fileId).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void sameNumberedTimeChangeAndClosureHaveSeparateHistoriesAndEvidence() throws Exception {
+        var adjusted = "%PDF-1.7 extension".getBytes(StandardCharsets.UTF_8);
+        var cancelled = "%PDF-1.7 cancellation".getBytes(StandardCharsets.UTF_8);
+        String adjustmentFile = uploadEvidence(adjusted);
+        String closureFile = uploadEvidence(cancelled);
+        approveAndExtendWithEvidence(adjustmentFile);
+        jdbc.update(
+                """
+                UPDATE policy_apply SET start_time='2099-12-10 00:00:00',end_time='2099-12-09 23:59:59',
+                    record_version=4 WHERE id=101
+                """);
+        jdbc.update(
+                """
+                INSERT INTO policy_execution_closure(id,policy_id,tenant_key,policy_version,audit_log_id,
+                    after_record_version,direction,previous_end,requested_end,actual_end,effective_at,changed_at,
+                    reason,actor_id,actor_name,attachment_json,consent_json,request_key,request_hash)
+                SELECT 200,policy_id,tenant_key,version,id,4,'CANCEL','2099-12-31 00:00:00',
+                    '2099-12-09 23:59:59','2099-12-09 23:59:59','2099-12-10 00:00:00','2100-01-02 09:19:00',
+                    '活动取消',4,'采购',?,'{}','closure-1','hash' FROM policy_audit_log WHERE policy_id=101 AND version=1
+                """,
+                json.writeValueAsString(
+                        java.util.List.of(
+                                java.util.Map.of(
+                                        "type",
+                                        "FILE",
+                                        "id",
+                                        closureFile,
+                                        "originalName",
+                                        "证明.pdf"))));
+        for (int reader : new int[] {1, 4, 6}) {
+            closureFile(reader, 1, closureFile)
+                    .andExpect(status().isOk())
+                    .andExpect(content().bytes(cancelled));
+            changeFile(reader, 1, 200, adjustmentFile)
+                    .andExpect(status().isOk())
+                    .andExpect(content().bytes(adjusted));
+            closureFile(reader, 1, adjustmentFile).andExpect(status().isNotFound());
+            changeFile(reader, 1, 200, closureFile).andExpect(status().isNotFound());
+            detail(reader, 1)
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("APPROVED"))
+                    .andExpect(jsonPath("$.timeHistory.changes.length()").value(1))
+                    .andExpect(jsonPath("$.timeHistory.changes[0].direction").value("EXTEND"))
+                    .andExpect(
+                            jsonPath("$.timeHistory.currentEnd").value("2099-12-09T23:59:59+08:00"))
+                    .andExpect(jsonPath("$.executionClosure.id").value("200"))
+                    .andExpect(jsonPath("$.executionClosure.action").value("CANCEL"))
+                    .andExpect(
+                            jsonPath("$.executionClosure.handledAt")
+                                    .value("2100-01-02T09:19:00+08:00"))
+                    .andExpect(
+                            jsonPath("$.executionClosure.effectiveAt")
+                                    .value("2099-12-10T00:00:00+08:00"))
+                    .andExpect(
+                            jsonPath("$.executionClosure.attachmentInfo[0].id").value(closureFile));
+        }
+        long auditId =
+                jdbc.queryForObject(
+                        "SELECT id FROM policy_audit_log WHERE policy_id=101 AND version=1",
+                        Long.class);
+        for (String path :
+                new String[] {
+                    "/api/policies/101/audit-logs/{log}", "/api/admin/policies/101/audit-logs/{log}"
+                }) {
+            mvc.perform(get(path, auditId).session(session(path.startsWith("/api/admin/") ? 6 : 1)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.log.auditStatus").value("APPROVED"))
+                    .andExpect(jsonPath("$.timeHistory.changes[0].direction").value("EXTEND"))
+                    .andExpect(jsonPath("$.executionClosure.action").value("CANCEL"));
+        }
+        closureFile(1, 2, closureFile).andExpect(status().isNotFound());
+        closureFile(5, 1, closureFile).andExpect(status().isNotFound());
+        jdbc.update("UPDATE policy_apply SET is_deleted=1 WHERE id=101");
+        closureFile(1, 1, closureFile).andExpect(status().isNotFound());
+        mvc.perform(
+                        delete("/api/attachments/{id}", closureFile)
+                                .header("Origin", "http://localhost:5173")
+                                .header("X-Policy-Request", "1")
+                                .session(session(1)))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("ATTACHMENT_REFERENCED"));
+    }
+
+    private ResultActions closureFile(int reader, int version, String fileId) throws Exception {
+        return mvc.perform(
+                get(
+                                "/api/policy-reviews/101/execution-closures/200/attachments/{fileId}/content",
+                                fileId)
+                        .param("submissionVersion", Integer.toString(version))
+                        .session(session(reader)));
     }
 
     private ResultActions changeFile(int reader, int version, long changeId, String fileId)

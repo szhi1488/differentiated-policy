@@ -1,12 +1,9 @@
 package com.company.policy.service.impl;
 
-import static com.company.policy.service.impl.PolicyApplyServiceImpl.auditSummary;
-import static com.company.policy.service.impl.PolicyApplyServiceImpl.formatTime;
-import static com.company.policy.service.impl.PolicyApplyServiceImpl.now;
-import static com.company.policy.service.impl.PolicyApplyServiceImpl.offset;
-import static com.company.policy.service.impl.PolicyApplyServiceImpl.policyNumber;
-import static com.company.policy.service.impl.PolicyApplyServiceImpl.validateFilter;
 import static com.company.policy.support.policy.PolicyFormValidation.invalid;
+import static com.company.policy.support.policy.PolicyQueryValidation.offset;
+import static com.company.policy.support.policy.PolicyQueryValidation.validateFilter;
+import static com.company.policy.support.policy.PolicyTimes.formatTime;
 
 import com.company.policy.common.exception.ApiException;
 import com.company.policy.dto.ChannelPlatform;
@@ -25,16 +22,25 @@ import com.company.policy.mapper.PolicyReviewRoundMapper;
 import com.company.policy.mapper.PolicyReviewSettingsMapper;
 import com.company.policy.mapper.PolicyReviewWorkflowMapper;
 import com.company.policy.mapper.PolicyReviewWorkflowMapper.Member;
+import com.company.policy.mapper.RoleAccessMapper;
 import com.company.policy.mapper.UserManagementMapper;
 import com.company.policy.service.CatalogAccess;
 import com.company.policy.service.ExecutionNotices;
 import com.company.policy.service.PolicyCoverageService;
+import com.company.policy.service.PolicyExecutionAccess;
 import com.company.policy.service.PolicyReviewNotifications;
 import com.company.policy.service.PolicyReviewService;
+import com.company.policy.support.policy.PolicyApplicabilityEvaluator;
+import com.company.policy.support.policy.PolicyBatchExtensions;
+import com.company.policy.support.policy.PolicyBatchExtensions.Planned;
 import com.company.policy.support.policy.PolicyConfirmation;
+import com.company.policy.support.policy.PolicyEndTimes;
+import com.company.policy.support.policy.PolicyExecutionState;
 import com.company.policy.support.policy.PolicyFormValidation;
+import com.company.policy.support.policy.PolicyNumber;
 import com.company.policy.support.policy.PolicyScenes;
 import com.company.policy.support.policy.PolicySnapshotCodec;
+import com.company.policy.support.policy.PolicyTimes;
 import com.company.policy.vo.CurrentUserResponse;
 import com.company.policy.vo.PolicyApplicability;
 import com.company.policy.vo.PolicyResponse;
@@ -52,6 +58,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.LocalDateTime;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -65,10 +72,13 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
 class PolicyReviewServiceImpl implements PolicyReviewService {
-    private static final Set<String> STATUSES = Set.of("PENDING", "APPROVED", "REJECTED");
+    private static final Set<String> STATUSES =
+            Set.of("PENDING", "APPROVED", "REJECTED", "WITHDRAWN");
     private static final Set<String> CHANNELS = Set.of("RETAIL", "BILLION");
     private final PolicyCoverageService coverage;
     private final ExecutionNotices executionNotices;
+    private final PolicyExecutionAccess executionAccess;
+    private final FinancePolicyDetails finance;
     private final CatalogAccess access;
     private final PolicyReviewMapper reviews;
     private final PolicyPurchaseReviewMapper purchase;
@@ -80,9 +90,10 @@ class PolicyReviewServiceImpl implements PolicyReviewService {
     private final PolicyApplyMapper policies;
     private final ObjectMapper json;
     private final PolicySnapshotCodec snapshots;
-    private final PolicyTimeHistory history;
+    private final PolicyExecutionHistory history;
     private final PolicyReviewProgressReader progress;
-    private final com.company.policy.support.policy.PolicyBatchExtensions extensions;
+    private final PolicyBatchExtensions extensions;
+    private final PolicyTimes policyTimes;
 
     PolicyReviewServiceImpl(
             PolicyCoverageService coverage,
@@ -97,10 +108,16 @@ class PolicyReviewServiceImpl implements PolicyReviewService {
             PolicyApplyMapper policies,
             ObjectMapper json,
             PolicySnapshotCodec snapshots,
-            com.company.policy.support.policy.PolicyBatchExtensions extensions,
+            PolicyBatchExtensions extensions,
             ExecutionNotices executionNotices,
-            PolicyTimeHistory history,
-            PolicyReviewProgressReader progress) {
+            PolicyExecutionHistory history,
+            PolicyReviewProgressReader progress,
+            PolicyExecutionAccess executionAccess,
+            PolicyTimes policyTimes,
+            FinancePolicyDetails finance) {
+        this.finance = finance;
+        this.policyTimes = policyTimes;
+        this.executionAccess = executionAccess;
         this.progress = progress;
         this.history = history;
         this.executionNotices = executionNotices;
@@ -136,8 +153,21 @@ class PolicyReviewServiceImpl implements PolicyReviewService {
         return entry;
     }
 
-    private PolicyApply latestVisible(UserInfo user, long id, Long buyer) {
-        var entry = reviews.latestVisible(id, user.getTenantKey(), buyer);
+    private PolicyReviewMapper.Visibility visibility(
+            UserInfo user, PolicyExecutionAccess.Brands managed) {
+        boolean company = access.hasPermission(user, "policy.read.company_submitted");
+        Long buyer =
+                access.hasPermission(user, "policy.purchase.decide_assigned") ? user.getId() : null;
+        if (!company
+                && buyer == null
+                && !access.hasPermission(user, RoleAccessMapper.MANAGE_APPROVED_POLICIES))
+            throw new ApiException(
+                    HttpStatus.FORBIDDEN, "POLICY_ADMIN_REQUIRED", "当前账号无采购审核或政策管理权限。");
+        return new PolicyReviewMapper.Visibility(company, buyer, managed.ids());
+    }
+
+    private PolicyApply latestVisible(UserInfo user, long id, PolicyReviewMapper.Visibility scope) {
+        var entry = reviews.latestVisible(id, user.getTenantKey(), scope);
         if (entry == null)
             throw new ApiException(HttpStatus.NOT_FOUND, "POLICY_NOT_FOUND", "未找到可查看的政策轮次。");
         return entry;
@@ -146,14 +176,16 @@ class PolicyReviewServiceImpl implements PolicyReviewService {
     @Override
     public Page list(CurrentUserResponse session, PolicyReviewQuery query) {
         var admin = access.requireActive(session);
-        var buyer = buyerScope(admin);
+        var managed = executionAccess.brands(admin);
+        var scope = visibility(admin, managed);
         long start = offset(query.page(), query.pageSize());
         validateFilter(query.status(), STATUSES, "审核状态");
         validateFilter(query.reviewStage(), Set.of("PRODUCT_REVIEW", "PURCHASE_REVIEW"), "审核阶段");
         validateFilter(query.perspective(), CHANNELS, "渠道");
         validateFilter(query.platformCode(), PolicyFormValidation.RETAIL, "平台");
         validateFilter(query.verifyType(), PolicyFormValidation.VERIFY_TYPES, "核销类型");
-        validateFilter(query.sceneType(), PolicyFormValidation.SCENES, "涉及场景");
+        if (!"NONE".equals(query.sceneType()))
+            validateFilter(query.sceneType(), PolicyFormValidation.SCENES, "涉及场景");
         if (query.submittedFrom() != null
                 && query.submittedBefore() != null
                 && !query.submittedFrom().isBefore(query.submittedBefore())) {
@@ -174,7 +206,7 @@ class PolicyReviewServiceImpl implements PolicyReviewService {
                         query.submittedBefore(),
                         like(query.keyword()));
         var counts =
-                reviews.counts(admin.getTenantKey(), filters, buyer).stream()
+                reviews.counts(admin.getTenantKey(), filters, scope).stream()
                         .collect(
                                 Collectors.toMap(
                                         PolicyReviewMapper.StatusCount::status,
@@ -186,7 +218,7 @@ class PolicyReviewServiceImpl implements PolicyReviewService {
         var entries =
                 start >= total
                         ? List.<PolicyApply>of()
-                        : reviews.list(admin.getTenantKey(), filters, start, buyer);
+                        : reviews.list(admin.getTenantKey(), filters, start, scope);
         var ids =
                 entries.stream()
                         .filter(entry -> "PENDING".equals(entry.getStatus()))
@@ -198,6 +230,7 @@ class PolicyReviewServiceImpl implements PolicyReviewService {
                         : purchase.permissions(admin.getTenantKey(), admin.getId(), ids).stream()
                                 .map(Permission::policyId)
                                 .collect(Collectors.toSet());
+        var asOf = policyTimes.now();
         var items =
                 entries.stream()
                         .map(
@@ -206,7 +239,9 @@ class PolicyReviewServiceImpl implements PolicyReviewService {
                                                 entry,
                                                 entry.getCreatedAt(),
                                                 allowed.contains(entry.getId()),
-                                                buyer == null))
+                                                scope.company(),
+                                                managed,
+                                                asOf))
                         .toList();
         return new Page(items, total, query.page(), query.pageSize(), counts);
     }
@@ -214,24 +249,44 @@ class PolicyReviewServiceImpl implements PolicyReviewService {
     @Override
     public Detail detail(CurrentUserResponse session, long id) {
         var admin = access.requireActive(session);
-        var buyer = buyerScope(admin);
-        var entry = latestVisible(admin, id, buyer);
+        var managed = executionAccess.brands(admin);
+        var scope = visibility(admin, managed);
+        var entry = latestVisible(admin, id, scope);
         var log = current(entry);
-        var snapshot = snapshot(log);
+        var signed = snapshot(log);
+        boolean approved = "APPROVED".equals(log.getAuditStatus());
+        var snapshot =
+                approved
+                        ? history.executionSnapshot(
+                                entry.getTenantKey(), id, log.getVersion(), signed)
+                        : signed;
+        var execution =
+                history.read(
+                        entry.getTenantKey(),
+                        id,
+                        log.getVersion(),
+                        log.getAuditStatus(),
+                        signed.form());
         return new Detail(
                 summary(
                         entry,
                         log.getCreatedAt(),
                         "PENDING".equals(entry.getStatus()) && permission(entry, admin) != null,
-                        buyer == null),
+                        scope.company(),
+                        managed,
+                        policyTimes.now()),
                 snapshot,
-                auditSummary(log),
-                "APPROVED".equals(entry.getStatus())
-                        ? history.read(
+                AuditSummary.from(log),
+                execution.timeHistory(),
+                execution.executionClosure(),
+                approved && managed.all(),
+                approved
+                        ? history.amendmentPeriod(
                                 entry.getTenantKey(),
                                 id,
                                 log.getVersion(),
-                                snapshot.form().endTime())
+                                snapshot,
+                                entry.getEndTime())
                         : null);
     }
 
@@ -248,11 +303,12 @@ class PolicyReviewServiceImpl implements PolicyReviewService {
         boolean approve = approving(request);
         String status = approve ? "APPROVED" : "REJECTED";
         String remark = remark(request, false);
+        var log = approve ? current(entry) : null;
+        var snapshot = approve ? snapshot(log) : null;
+        if (approve) executionAccess.lockAssignments(admin);
         lockUsers(entry, admin);
         if (approve)
             workflow.lockPlatformTeams(entry.getTenantKey(), id, entry.getCurrentVersion());
-        var log = approve ? current(entry) : null;
-        var snapshot = approve ? snapshot(log) : null;
         if (approve) {
             coverage.lockScope(
                     entry,
@@ -265,7 +321,8 @@ class PolicyReviewServiceImpl implements PolicyReviewService {
             throw versionConflict();
         purchase.lockStage(tenant, id, round);
         var allowed = requirePermission(entry, admin);
-        var time = now();
+        var time = policyTimes.now();
+        List<Planned> changes = List.of();
         if (approve) {
             var preview = preview(entry, log, snapshot, time);
             if (preview.requiresResubmission()) {
@@ -276,15 +333,17 @@ class PolicyReviewServiceImpl implements PolicyReviewService {
                         HttpStatus.CONFLICT,
                         expired ? "POLICY_NO_EFFECTIVE_PERIOD" : "POLICY_RECONFIRM_REQUIRED",
                         expired
-                                ? "该轮已无可生效时段，请驳回，由原申请人调整日期后重提。"
+                                ? "请驳回，由原申请人按原申报时段补提。如有已过期的随单延期，请修改或移除。"
                                 : "当前组合与申请人确认范围不同，请查看覆盖预览并驳回，由原申请人重新确认后提交。");
             }
+            changes = extensions.planApproval(entry, snapshot, admin, time, true);
+            var checked = withClosureImpacts(preview, entry, log, snapshot, admin, time, changes);
+            requireClosureToken(checked, request.closureConfirmationToken());
+            if (!changes.isEmpty())
+                time = finishAccompanying(entry, log, snapshot, admin, time, changes, checked);
         }
         var result = updatePolicy(entry, admin, status, remark, time, null);
-        if (approve)
-            extensions
-                    .approve(entry, snapshot, admin, time)
-                    .forEach(executionNotices::timeAdjusted);
+        if (approve) extensions.persist(changes).forEach(executionNotices::timeAdjusted);
         decide(
                 entry,
                 admin,
@@ -294,8 +353,53 @@ class PolicyReviewServiceImpl implements PolicyReviewService {
                 remark,
                 "FINISHED",
                 time);
-        if (approve) executionNotices.approved(entry, snapshot, time);
+        if (approve) {
+            finance.freezeNames(tenant, id, round, snapshot);
+            var affected = new LinkedHashSet<Long>();
+            affected.add(id);
+            changes.forEach(change -> affected.add(change.change().getPolicyId()));
+            finance.refresh(tenant, affected, time);
+            executionNotices.approved(entry, snapshot, time);
+        }
         return result;
+    }
+
+    private static void requireClosureToken(OverridePreview checked, String token) {
+        if (!java.util.Objects.equals(checked.closureConfirmationToken(), token))
+            throw PolicyBatchExtensions.reviewConfirmation();
+    }
+
+    private LocalDateTime finishAccompanying(
+            PolicyApply entry,
+            PolicyAuditLog log,
+            Snapshot snapshot,
+            UserInfo actor,
+            LocalDateTime started,
+            List<Planned> changes,
+            OverridePreview checked) {
+        var finish = policyTimes.now();
+        if (finish.equals(started)) return started;
+        var token = checked.closureConfirmationToken();
+        boolean mixed =
+                token != null
+                        && changes.stream()
+                                .anyMatch(p -> "EXTEND".equals(p.change().getDirection()));
+        var observed = finish;
+        if (mixed) {
+            // 同秒签署的延期决定可能改变排序。按实际办理秒复核整批影响。
+            PolicyBatchExtensions.finishAt(changes, finish);
+            var later = withClosureImpacts(checked, entry, log, snapshot, actor, finish, changes);
+            requireClosureToken(later, token);
+            finish = policyTimes.now();
+        }
+        if (observed.isBefore(started)
+                || finish.isBefore(observed)
+                || PolicyApplicabilityEvaluator.pastReviewDeadline(
+                        snapshot, log.getCreatedAt(), finish))
+            throw new ApiException(
+                    HttpStatus.CONFLICT, "POLICY_NO_EFFECTIVE_PERIOD", "本轮办理时段已变化，请重新核对。");
+        PolicyBatchExtensions.finishAt(changes, finish);
+        return finish;
     }
 
     @Override
@@ -339,7 +443,7 @@ class PolicyReviewServiceImpl implements PolicyReviewService {
                     HttpStatus.FORBIDDEN, "POLICY_REVIEW_FORBIDDEN", "当前用户无权办理本轮产品运营初审。");
         if (approve) requireEligibleBuyer(entry, actor.getId(), buyers, accounts);
         var next = approve ? "PURCHASE_REVIEW" : null;
-        var time = now();
+        var time = policyTimes.now();
         var signer = accounts.get(actor.getId());
         var result =
                 updatePolicy(entry, signer, approve ? "PENDING" : "REJECTED", reason, time, next);
@@ -478,7 +582,55 @@ class PolicyReviewServiceImpl implements PolicyReviewService {
             requirePermission(entry, user);
         checkPending(entry, recordVersion, submissionVersion);
         var log = current(entry);
-        return preview(entry, log, snapshot(log), now());
+        var snapshot = snapshot(log);
+        var time = policyTimes.now();
+        var result = preview(entry, log, snapshot, time);
+        if (snapshot.consent() == null
+                || snapshot.consent().endAdjustments().stream()
+                        .allMatch(PolicyEndTimes::isExtension)) return result;
+        try {
+            var changes = extensions.planApproval(entry, snapshot, user, time, false);
+            return result.requiresResubmission()
+                    ? result
+                    : withClosureImpacts(result, entry, log, snapshot, user, time, changes);
+        } catch (ApiException conflict) {
+            if (result.requiresResubmission()
+                    && "POLICY_ADJUSTMENT_CHANGED".equals(conflict.getCode())) return result;
+            throw conflict;
+        }
+    }
+
+    private OverridePreview withClosureImpacts(
+            OverridePreview preview,
+            PolicyApply entry,
+            PolicyAuditLog log,
+            Snapshot snapshot,
+            UserInfo user,
+            LocalDateTime time,
+            List<Planned> changes) {
+        var closures = coverage.approvalClosures(entry, snapshot, log, changes, time);
+        if (closures.isEmpty()) return preview;
+        var token =
+                PolicyConfirmation.fingerprint(
+                        json,
+                        List.of(
+                                "review-closures",
+                                user.getTenantKey(),
+                                user.getId(),
+                                user.getAuthVersion(),
+                                entry.getId(),
+                                entry.getRecordVersion(),
+                                entry.getCurrentVersion(),
+                                log.getId(),
+                                snapshot.consent().endAdjustments(),
+                                closures));
+        return new OverridePreview(
+                preview.applicability(),
+                preview.consent(),
+                preview.requiresResubmission(),
+                preview.nextAction(),
+                closures,
+                token);
     }
 
     private OverridePreview preview(
@@ -553,16 +705,16 @@ class PolicyReviewServiceImpl implements PolicyReviewService {
     public PolicyResponse.Page<AuditSummary> auditLogs(
             CurrentUserResponse session, long id, int page, int pageSize) {
         var user = access.requireActive(session);
-        var buyer = buyerScope(user);
-        var entry = latestVisible(user, id, buyer);
+        var scope = visibility(user, executionAccess.brands(user));
+        var entry = latestVisible(user, id, scope);
         var tenant = entry.getTenantKey();
         long start = offset(page, pageSize);
-        long total = reviews.countVisibleAudits(id, tenant, buyer);
+        long total = reviews.countVisibleAudits(id, tenant, scope);
         var items =
                 start >= total
                         ? List.<AuditSummary>of()
-                        : reviews.visibleAudits(id, tenant, buyer, pageSize, start).stream()
-                                .map(PolicyApplyServiceImpl::auditSummary)
+                        : reviews.visibleAudits(id, tenant, scope, pageSize, start).stream()
+                                .map(AuditSummary::from)
                                 .toList();
         return new PolicyResponse.Page<>(items, total, page, pageSize);
     }
@@ -570,19 +722,26 @@ class PolicyReviewServiceImpl implements PolicyReviewService {
     @Override
     public AuditDetail auditDetail(CurrentUserResponse session, long id, long logId) {
         var user = access.requireActive(session);
-        var buyer = buyerScope(user);
-        var entry = latestVisible(user, id, buyer);
+        var scope = visibility(user, executionAccess.brands(user));
+        var entry = latestVisible(user, id, scope);
         var log = policies.findAuditLog(id, entry.getTenantKey(), logId);
-        if (log == null
-                || (buyer != null
-                        && !rounds.purchaseVisible(
-                                user.getTenantKey(), user.getId(), id, log.getVersion()))) {
+        if (log == null || !reviews.canReadAudit(id, user.getTenantKey(), logId, scope)) {
             throw new ApiException(HttpStatus.NOT_FOUND, "POLICY_AUDIT_NOT_FOUND", "未找到该轮提交记录。");
         }
+        var snapshot = snapshot(log);
+        var execution =
+                history.read(
+                        entry.getTenantKey(),
+                        id,
+                        log.getVersion(),
+                        log.getAuditStatus(),
+                        snapshot.form());
         return new AuditDetail(
-                auditSummary(log),
-                snapshot(log),
-                progress.read(entry.getTenantKey(), id, log.getVersion()));
+                AuditSummary.from(log),
+                snapshot,
+                progress.read(entry.getTenantKey(), id, log.getVersion()),
+                execution.timeHistory(),
+                execution.executionClosure());
     }
 
     private PolicyApply find(UserInfo admin, long id) {
@@ -601,11 +760,19 @@ class PolicyReviewServiceImpl implements PolicyReviewService {
             PolicyApply entry,
             LocalDateTime submittedAt,
             boolean reviewable,
-            boolean companyReader) {
+            boolean companyReader,
+            PolicyExecutionAccess.Brands managed,
+            LocalDateTime asOf) {
         var scenes = PolicyScenes.read(json, entry.getSceneTypes());
+        String executionStatus = PolicyExecutionState.periodStatus(entry, asOf);
+        String action =
+                executionStatus != null && managed.includes(entry.getBrandId())
+                        ? PolicyExecutionState.action(
+                                executionStatus, entry.getExecutionDirection())
+                        : null;
         return new Summary(
                 entry.getId().toString(),
-                policyNumber(entry.getId()),
+                PolicyNumber.format(entry.getId()),
                 entry.getApplicantName(),
                 entry.getChannelType(),
                 decode(entry.getPlatforms(), new TypeReference<List<String>>() {}),
@@ -613,14 +780,16 @@ class PolicyReviewServiceImpl implements PolicyReviewService {
                 scenes,
                 formatTime(submittedAt),
                 entry.getStatus(),
-                companyReader || "PENDING".equals(entry.getStatus())
+                companyReader || action != null || "PENDING".equals(entry.getStatus())
                         ? entry.getRecordVersion()
                         : null,
                 entry.getCurrentVersion(),
                 reviewable,
                 entry.getReviewStage(),
                 entry.getProductReviewerName(),
-                formatTime(entry.getProductReviewedAt()));
+                formatTime(entry.getProductReviewedAt()),
+                executionStatus,
+                action);
     }
 
     private Snapshot snapshot(PolicyAuditLog log) {

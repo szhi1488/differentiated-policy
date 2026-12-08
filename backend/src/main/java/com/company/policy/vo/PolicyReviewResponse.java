@@ -3,12 +3,15 @@ package com.company.policy.vo;
 import com.company.policy.entity.PolicyConsent;
 import com.company.policy.vo.PolicyResponse.AuditSummary;
 import com.company.policy.vo.PolicyResponse.Snapshot;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import io.swagger.v3.oas.annotations.media.Schema;
 import java.util.List;
 import java.util.Map;
 
 public final class PolicyReviewResponse {
     private PolicyReviewResponse() {}
 
+    @Schema(name = "PolicyReviewSummary")
     public record Summary(
             String id,
             String policyCode,
@@ -24,16 +27,29 @@ public final class PolicyReviewResponse {
             boolean reviewable,
             String reviewStage,
             String productReviewerName,
-            String productReviewedAt) {}
+            String productReviewedAt,
+            String executionStatus,
+            String executionAction) {}
 
+    @Schema(name = "PolicyReviewPage", description = "审核台账的当前页和状态计数")
     public record Page(
-            List<Summary> items, long total, int page, int pageSize, Map<String, Long> counts) {}
+            List<Summary> items,
+            @Schema(description = "当前状态页签和筛选范围内的记录总数") long total,
+            int page,
+            int pageSize,
+            @Schema(description = "在可见范围及其他筛选条件下按状态统计，有记录的状态才返回") Map<String, Long> counts) {}
 
+    @Schema(name = "PolicyReviewDetail")
     public record Detail(
             Summary policy,
             Snapshot snapshot,
             AuditSummary audit,
-            PolicyResponse.TimeHistory timeHistory) {}
+            PolicyResponse.TimeHistory timeHistory,
+            PolicyResponse.ExecutionClosureRecord executionClosure,
+            boolean canAmend,
+            AmendmentPeriod amendmentPeriod) {}
+
+    public record AmendmentPeriod(String startTime, String endTime) {}
 
     public record Review(
             String id,
@@ -56,9 +72,27 @@ public final class PolicyReviewResponse {
 
     public record Effective(String at, List<Applied> policies) {}
 
+    public record ExecutionClosure(
+            String policyId,
+            String policyCode,
+            String reason,
+            String action,
+            String effectiveAt,
+            List<PolicyClosurePreview.Impact> impacts) {}
+
     public record OverridePreview(
             PolicyApplicability applicability,
             PolicyConsent consent,
             boolean requiresResubmission,
-            String nextAction) {}
+            String nextAction,
+            @JsonInclude(JsonInclude.Include.NON_EMPTY) List<ExecutionClosure> executionClosures,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String closureConfirmationToken) {
+        public OverridePreview(
+                PolicyApplicability applicability,
+                PolicyConsent consent,
+                boolean requiresResubmission,
+                String nextAction) {
+            this(applicability, consent, requiresResubmission, nextAction, List.of(), null);
+        }
+    }
 }

@@ -1,11 +1,15 @@
 package com.company.policy.support.policy;
 
+import static com.company.policy.support.policy.PolicyTimes.formatTime;
+
 import com.company.policy.dto.PolicyDraftRequest;
 import com.company.policy.dto.PolicyDraftRequest.SubsidyPlan;
 import com.company.policy.entity.PolicyConsent;
+import com.company.policy.entity.PolicyConsent.ComparedRound;
 import com.company.policy.entity.PolicyConsent.Decision;
 import com.company.policy.entity.PolicyConsent.EndAdjustment;
 import com.company.policy.entity.PolicyConsent.Target;
+import com.company.policy.entity.PolicyLateSubmission;
 import com.company.policy.vo.ApplicantCatalogResponse;
 import com.company.policy.vo.ApplicantCatalogResponse.Configuration;
 import com.company.policy.vo.PolicyApplicability;
@@ -32,15 +36,16 @@ import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /** 提交、审核和实际生效查询共用的分段及政策选择规则。 */
 public final class PolicyApplicabilityEvaluator {
     record Window(LocalDateTime from, LocalDateTime through) {
-        static Window of(Snapshot snapshot, LocalDateTime approvedAt) {
-            var start = PolicyFormValidation.time(snapshot.form().startTime());
+        static Window of(Snapshot snapshot) {
             return new Window(
-                    start.isAfter(approvedAt) ? start : approvedAt, originalThrough(snapshot));
+                    PolicyFormValidation.time(snapshot.form().startTime()),
+                    originalThrough(snapshot));
         }
 
         boolean expired() {
@@ -58,23 +63,34 @@ public final class PolicyApplicabilityEvaluator {
         return PolicyFormValidation.time(snapshot.form().endTime());
     }
 
+    /** 补提轮按实际提交秒识别，可在原截止后签署。随单延期仍须在各自新截止前办结。 */
+    public static boolean pastReviewDeadline(
+            Snapshot proposal, LocalDateTime submittedAt, LocalDateTime asOf) {
+        return asOf.isAfter(originalThrough(proposal))
+                && (proposal.sourcePolicyCode() != null
+                        || !PolicyLateSubmission.requiredAt(
+                                submittedAt,
+                                PolicyFormValidation.time(proposal.form().startTime())));
+    }
+
     record Round(
             Policy policy,
             Window window,
             Window original,
-            LocalDateTime visibleFrom,
             Boolean estimated,
+            Boolean contentScene,
             LocalDateTime submittedAt,
             long auditOrder,
             PolicyEffectivePeriods.Change timeChange,
             List<Decision> decisions,
+            Set<ComparedRound> comparedRounds,
             Set<String> goodsIds) {
         String id() {
             return policy.policyId();
         }
 
-        Window visibleWindow() {
-            return new Window(visibleFrom, window.through());
+        ComparedRound reference() {
+            return new ComparedRound(id(), policy.submissionVersion(), policy.auditLogId());
         }
     }
 
@@ -89,6 +105,8 @@ public final class PolicyApplicabilityEvaluator {
     static final Comparator<Round> NEWEST =
             Comparator.comparing(Round::submittedAt)
                     .thenComparingLong(Round::auditOrder)
+                    .thenComparingLong(
+                            r -> r.timeChange() == null ? 0 : r.timeChange().amendmentOrder())
                     .thenComparing(Round::id)
                     .reversed();
 
@@ -98,6 +116,7 @@ public final class PolicyApplicabilityEvaluator {
     private final boolean retail;
     private final LocalDateTime asOf;
     private final Window requested;
+    private final boolean noEffectivePeriod;
     // 每个范围第一项是本次试算轮次，同一历史轮次在这里也只追加一次。
     private final Map<Scope, List<Round>> rounds = new LinkedHashMap<>();
 
@@ -120,16 +139,19 @@ public final class PolicyApplicabilityEvaluator {
         var draft = proposals.get(0);
         this.retail = "RETAIL".equals(draft.form().perspective());
         proposedCuts = draft.consent() == null ? List.of() : draft.consent().endAdjustments();
-        var first = Window.of(draft, asOf);
+        var first = Window.of(draft);
         var start = first.from;
         var end = first.through;
+        boolean unavailable = false;
         for (var item : proposals) {
-            var window = Window.of(item, asOf);
+            var window = Window.of(item);
             if (window.from.isBefore(start)) start = window.from;
             if (window.through.isAfter(end)) end = window.through;
+            if (window.expired() || pastReviewDeadline(item, submittedAt, asOf)) unavailable = true;
             if (!window.expired()) addSelections(item, null, submittedAt, null, window, auditOrder);
         }
         this.requested = new Window(start, end);
+        this.noEffectivePeriod = unavailable;
     }
 
     /** 时点查询从空范围起算，仅纳入实际获批的轮次。 */
@@ -138,21 +160,81 @@ public final class PolicyApplicabilityEvaluator {
     }
 
     public PolicyApplicabilityEvaluator(String channel, List<Scope> scopes, LocalDateTime at) {
-        this.asOf = at;
+        this(channel, scopes, at, at);
+    }
+
+    private PolicyApplicabilityEvaluator(
+            String channel, List<Scope> scopes, LocalDateTime from, LocalDateTime through) {
+        this.asOf = from;
         this.retail = "RETAIL".equals(channel);
-        this.requested = new Window(at, at);
+        this.requested = new Window(from, through);
+        this.noEffectivePeriod = requested.expired();
         scopes.forEach(scope -> rounds.put(scope, new ArrayList<>()));
+    }
+
+    /** 整单的实际平台及商品从获批卡片展开，之后只纳入已批准历史。 */
+    public static PolicyApplicabilityEvaluator forClosure(
+            Snapshot source, LocalDateTime from, LocalDateTime through) {
+        var order = Comparator.comparing(Scope::platformCode).thenComparing(Scope::goodsId);
+        var scopes = submittedSelections(source).keySet().stream().sorted(order).toList();
+        return new PolicyApplicabilityEvaluator(source.form().perspective(), scopes, from, through);
+    }
+
+    public PolicyClosureProjection closure(String policyId) {
+        return closure(policyId, null);
+    }
+
+    public PolicyClosureProjection closure(String policyId, PolicyApplicabilityEvaluator after) {
+        return PolicyClosureProjection.replay(this, after, rounds, requested, policyId);
+    }
+
+    /** 复制整单范围中不受本批改期的历史；被改期轮次由其完整流水（含本批）重新生成。 */
+    public PolicyApplicabilityEvaluator beforeApproval(String channel, Set<String> adjustedIds) {
+        var next =
+                new PolicyApplicabilityEvaluator(
+                        channel, scopes(), requested.from(), requested.through());
+        next.filedEnds.putAll(filedEnds);
+        rounds.forEach(
+                (scope, saved) ->
+                        saved.stream()
+                                .filter(r -> !adjustedIds.contains(r.id()))
+                                .forEach(next.rounds.get(scope)::add));
+        return next;
+    }
+
+    /** 显式缩短后，旧选单仍可能在它最后一张已选原单的申报截止后才退出。 */
+    LocalDateTime decisionExpires(Decision decision) {
+        if (decision.selectedPolicyIds().isEmpty()) return null;
+        LocalDateTime last = null;
+        for (var id : decision.selectedPolicyIds()) {
+            var end = filedEnds.get(id);
+            if (end == null) return null;
+            if (last == null || end.isAfter(last)) last = end;
+        }
+        return last.plusSeconds(1);
+    }
+
+    /** 查询日未命中的被选单仍可决定冻结名单何时让位，只补充选择所依赖的原截止。 */
+    public void completeFiledEnds(Function<List<Long>, Map<String, LocalDateTime>> lookup) {
+        var ids =
+                rounds.values().stream()
+                        .flatMap(List::stream)
+                        .flatMap(round -> round.decisions().stream())
+                        .flatMap(decision -> decision.selectedPolicyIds().stream())
+                        .filter(id -> !filedEnds.containsKey(id))
+                        .distinct()
+                        .map(PolicyFormValidation::id)
+                        .toList();
+        if (!ids.isEmpty()) filedEnds.putAll(lookup.apply(ids));
     }
 
     public void includeTimeChange(long auditId, PolicyEffectivePeriods.Change change) {
         timeChanges.computeIfAbsent(auditId, ignored -> new ArrayList<>()).add(change);
     }
 
-    private List<PolicyEffectivePeriods.Period> periods(
-            Snapshot snapshot, Long auditId, Window window) {
+    private List<PolicyEffectivePeriods.Period> periods(Long auditId, Window window) {
         var changes = timeChanges.getOrDefault(auditId, List.of());
-        return PolicyEffectivePeriods.resolve(
-                window, PolicyFormValidation.time(snapshot.form().startTime()), changes);
+        return PolicyEffectivePeriods.resolve(window, changes);
     }
 
     List<Round> roundsFor(Scope scope) {
@@ -166,7 +248,7 @@ public final class PolicyApplicabilityEvaluator {
                 auditId,
                 submittedAt,
                 approvedAt,
-                approvedWindow(snapshot, auditId, approvedAt),
+                approvedWindow(snapshot, auditId),
                 auditId);
     }
 
@@ -199,11 +281,18 @@ public final class PolicyApplicabilityEvaluator {
         return applicable.isEmpty() ? null : applicable.get(0).selectedPolicyIds();
     }
 
-    private record RoundDecision(Round round, Decision decision) {}
+    private record RoundDecision(Round round, Decision decision) {
+        boolean checked(Round candidate) {
+            // 百亿的候选名单会剔除上一份选择已排除的单。该时段有选择且核对过同一获批轮次即可回放。
+            return decision.eligiblePolicyIds().contains(candidate.id())
+                    || (decision.action() == Action.STACK_OR_CHOOSE
+                            && round.comparedRounds().contains(candidate.reference()));
+        }
+    }
 
     private List<Decision> orderedDecisions(
             SortedSet<Round> active, LocalDateTime at, Action action) {
-        var point = time(at);
+        var point = formatTime(at);
         // 遍历顺序已按提交秒倒序。同秒中，改期流水与审批日志的自增 ID 不能跨表比较。
         var byTime = new LinkedHashMap<LocalDateTime, List<RoundDecision>>();
         for (var round : active) {
@@ -230,7 +319,7 @@ public final class PolicyApplicabilityEvaluator {
                 while (it.hasNext()) {
                     var ordinary = it.next();
                     var id = ordinary.round().id();
-                    if (!change.comparedPolicyIds().contains(id)
+                    if (!change.comparedRounds().contains(ordinary.round().reference())
                             && !item.decision().eligiblePolicyIds().contains(id)) {
                         ordered.add(ordinary.decision());
                         it.remove();
@@ -239,6 +328,20 @@ public final class PolicyApplicabilityEvaluator {
                 ordered.add(item.decision());
             }
             for (var item : regular) ordered.add(item.decision());
+        }
+        // 回放原单获批或延期办理之前的交叉段，须有已签署的选择核对过该候选。
+        if (active.size() > 1 && active.stream().noneMatch(r -> r.policy().proposed())) {
+            for (var round : active) {
+                var signedAt =
+                        round.timeChange() == null
+                                ? round.policy().approvedAt()
+                                : formatTime(round.timeChange().changedAt());
+                if (point.compareTo(signedAt) < 0
+                        && byTime.values().stream()
+                                .flatMap(List::stream)
+                                .noneMatch(item -> item.checked(round)))
+                    throw PolicyWorkflowReplay.uncertain();
+            }
         }
         return ordered;
     }
@@ -255,15 +358,20 @@ public final class PolicyApplicabilityEvaluator {
         return requested.through.toLocalDate().toString();
     }
 
-    private Window approvedWindow(Snapshot snapshot, long auditId, LocalDateTime approvedAt) {
-        var window = Window.of(snapshot, approvedAt);
+    private Window approvedWindow(Snapshot snapshot, long auditId) {
+        var window = Window.of(snapshot);
         var latestFiledEnd =
                 timeChanges.getOrDefault(auditId, List.of()).stream()
-                        .filter(PolicyEffectivePeriods.Change::extension)
+                        .filter(c -> c.extension() || "AMEND".equals(c.direction()))
                         .map(PolicyEffectivePeriods.Change::actualEnd)
                         .reduce(window.through(), (a, b) -> a.isAfter(b) ? a : b);
-        filedEnds.put(snapshot.id(), latestFiledEnd);
+        includeFiledEnd(snapshot.id(), latestFiledEnd);
         return window;
+    }
+
+    public void includeFiledEnd(String id, LocalDateTime end) {
+        if (end != null)
+            filedEnds.merge(id, end, (left, right) -> left.isAfter(right) ? left : right);
     }
 
     // 旧选单决定可能覆盖到日末。只在已选单全部过了原填截止后退出该决定，显式缩短仍按原审核决定回放。
@@ -277,8 +385,8 @@ public final class PolicyApplicabilityEvaluator {
             long auditId,
             LocalDateTime submittedAt,
             LocalDateTime approvedAt) {
-        var window = approvedWindow(historical, auditId, approvedAt);
-        if (periods(historical, auditId, window).stream()
+        var window = approvedWindow(historical, auditId);
+        if (periods(auditId, window).stream()
                 .anyMatch(p -> !requested.intersect(p.window()).expired())) {
             addSelections(historical, auditId, submittedAt, approvedAt, window, auditId);
         }
@@ -290,9 +398,9 @@ public final class PolicyApplicabilityEvaluator {
             long auditId,
             LocalDateTime submittedAt,
             LocalDateTime approvedAt) {
-        var window = approvedWindow(historical, auditId, approvedAt);
+        var window = approvedWindow(historical, auditId);
         boolean overlaps =
-                periods(historical, auditId, window).stream()
+                periods(auditId, window).stream()
                         .anyMatch(p -> !requested.intersect(p.window()).expired());
         if (overlaps
                 && !addSelections(historical, auditId, submittedAt, approvedAt, window, auditId))
@@ -315,7 +423,7 @@ public final class PolicyApplicabilityEvaluator {
         for (var card : snapshot.form().goodsForm().cards()) {
             var plans = new HashMap<String, SubsidyPlan>();
             card.subsidyPlans().forEach(plan -> plans.put(plan.key(), plan));
-            // 零售按单件裁剪后仍需保留提交时整组的件数，供时间轴判断本段能否合并。
+            // 按单件判定，另保留本轮提交时的整组件数供时间轴和审核卡归组。
             var wholeCounts = new HashMap<Configuration, Integer>();
             if (snapshot.wholeConfigurationSelection() && "COMMON".equals(card.cardType())) {
                 for (var target : card.targets()) {
@@ -326,20 +434,18 @@ public final class PolicyApplicabilityEvaluator {
                 }
             }
             for (var assignment : card.platformAssignments()) {
-                var byScope = new LinkedHashMap<Scope, List<Product>>();
                 for (var target : card.targets()) {
-                    var scope = scope(assignment.platformCode(), target);
-                    if (proposed || rounds.containsKey(scope)) {
-                        byScope.computeIfAbsent(scope, ignored -> new ArrayList<>())
-                                .add(product(target, catalog.get(target.goodsId())));
-                    }
-                }
-                for (var group : byScope.entrySet()) {
-                    var product = group.getValue().get(0);
+                    var scope =
+                            Scope.forGoods(
+                                    snapshot.form().perspective(),
+                                    assignment.platformCode(),
+                                    Long.parseLong(target.goodsId()));
+                    if (!proposed && !rounds.containsKey(scope)) continue;
+                    var product = product(target, catalog.get(target.goodsId()));
                     var row =
                             new Selection(
                                     card.cardType(),
-                                    group.getValue(),
+                                    List.of(product),
                                     plans.get(assignment.planKey()),
                                     assignment.quantity(),
                                     wholeCounts.get(
@@ -347,9 +453,7 @@ public final class PolicyApplicabilityEvaluator {
                                                     product.spuId(),
                                                     product.ram(),
                                                     product.rom())));
-                    selections
-                            .computeIfAbsent(group.getKey(), ignored -> new ArrayList<>())
-                            .add(row);
+                    selections.computeIfAbsent(scope, ignored -> new ArrayList<>()).add(row);
                 }
             }
         }
@@ -367,20 +471,24 @@ public final class PolicyApplicabilityEvaluator {
                 }
             }
         }
-        var original =
-                new Window(
-                        PolicyFormValidation.time(snapshot.form().startTime()),
-                        originalThrough(snapshot));
+        var comparedRounds =
+                !proposed && snapshot.consent().comparedRounds() != null
+                        ? Set.copyOf(snapshot.consent().comparedRounds())
+                        : Set.<ComparedRound>of();
         // 整单的普通卡和指定卡共享一份商品集合，各审核范围只引用它。
         var goodsIds =
                 snapshot.form().goodsForm().cards().stream()
                         .flatMap(card -> card.targets().stream())
                         .map(PolicyDraftRequest.Target::goodsId)
                         .collect(Collectors.toUnmodifiableSet());
-        var periods = periods(snapshot, auditId, window);
+        var periods = periods(auditId, window);
         var changes = timeChanges.getOrDefault(auditId, List.of());
         var currentEnd =
                 changes.isEmpty() ? window.through() : changes.get(changes.size() - 1).actualEnd();
+        var termination =
+                changes.stream().filter(c -> "TERMINATE".equals(c.direction())).findFirst();
+        if (termination.isPresent() && termination.get().actualEnd().isBefore(currentEnd))
+            currentEnd = termination.get().actualEnd();
         for (var group : selections.entrySet()) {
             var policy =
                     new Policy(
@@ -389,10 +497,10 @@ public final class PolicyApplicabilityEvaluator {
                             snapshot.submissionVersion(),
                             auditOrder == Long.MAX_VALUE ? null : Long.toString(auditOrder),
                             proposed,
-                            time(submittedAt),
-                            time(approvedAt),
-                            time(window.from),
-                            time(currentEnd),
+                            formatTime(submittedAt),
+                            formatTime(approvedAt),
+                            formatTime(window.from),
+                            formatTime(currentEnd),
                             snapshot.form().verifyType(),
                             snapshot.form().sceneTypes(),
                             group.getValue());
@@ -409,13 +517,14 @@ public final class PolicyApplicabilityEvaluator {
                         new Round(
                                 policy,
                                 period.window(),
-                                original,
-                                period.visibleFrom(),
+                                window,
                                 snapshot.form().estimated(),
+                                snapshot.form().contentScene(),
                                 change == null ? submittedAt : change.changedAt(),
-                                change == null ? auditOrder : change.id(),
+                                change == null ? auditOrder : change.extensionOrder(),
                                 change,
                                 decisions,
+                                change == null ? comparedRounds : change.comparedRounds(),
                                 goodsIds));
             }
         }
@@ -450,13 +559,6 @@ public final class PolicyApplicabilityEvaluator {
         return id.startsWith("extension:") ? id.substring(id.lastIndexOf(':') + 1) : id;
     }
 
-    private Scope scope(String platform, PolicyDraftRequest.Target target) {
-        return retail
-                ? new Scope(platform, Long.valueOf(target.goodsId()), null, null, null)
-                : new Scope(
-                        platform, null, Long.valueOf(target.spuId()), target.ram(), target.rom());
-    }
-
     private static Product product(
             PolicyDraftRequest.Target target, ApplicantCatalogResponse good) {
         if (good != null
@@ -471,13 +573,23 @@ public final class PolicyApplicabilityEvaluator {
                 good == null ? null : good.colorName(),
                 target.spuId(),
                 good == null ? null : good.modelName(),
-                good == null ? null : good.edition(),
                 target.ram(),
                 target.rom());
     }
 
     public PolicyApplicability result() {
         return result(Map.of());
+    }
+
+    /** 按同样的商品和平台分组读取上一轮本单的商品与补贴，即使原申报时段已开始。 */
+    static Map<Scope, List<Selection>> submittedSelections(Snapshot snapshot) {
+        var original =
+                new PolicyApplicabilityEvaluator(
+                        snapshot, PolicyFormValidation.time(snapshot.form().startTime()));
+        var selections = new HashMap<Scope, List<Selection>>();
+        original.rounds.forEach(
+                (scope, members) -> selections.put(scope, members.get(0).policy().selections()));
+        return selections;
     }
 
     /** 将已批准的实际、未来安排与本轮已确认的逐段选择对齐，供整单审核分流使用。 */
@@ -544,14 +656,14 @@ public final class PolicyApplicabilityEvaluator {
             }
         }
         var status =
-                requested.expired()
+                noEffectivePeriod
                         ? Status.NO_EFFECTIVE_PERIOD
                         : matches.isEmpty() ? Status.DIRECT : Status.NEEDS_CONFIRMATION;
         return new PolicyApplicability(
                 "SNAPSHOT_DATES",
-                time(asOf),
-                time(requested.from),
-                time(requested.through),
+                formatTime(asOf),
+                formatTime(requested.from),
+                formatTime(requested.through),
                 status,
                 status == Status.DIRECT,
                 matches,
@@ -593,22 +705,13 @@ public final class PolicyApplicabilityEvaluator {
                     && active.size() > 1
                     && active.stream().anyMatch(r -> r.policy.proposed())) {
                 var end = boundary.minusSeconds(1);
-                var next =
-                        retail
-                                ? retailOptions(previous, end, active)
-                                : new Segment(
-                                        time(previous),
-                                        time(end),
-                                        Action.STACK_OR_CHOOSE,
-                                        List.of(),
-                                        billionCandidates(previous, active),
-                                        false);
+                var next = options(previous, end, active);
                 var approved = new TreeSet<>(NEWEST);
                 active.stream().filter(r -> !r.policy().proposed()).forEach(approved::add);
                 var adopted = adoptedIds(approved, previous);
                 var last = segments.isEmpty() ? null : segments.get(segments.size() - 1);
                 boolean adjacent =
-                        last != null && time(previous.minusSeconds(1)).equals(last.through());
+                        last != null && formatTime(previous.minusSeconds(1)).equals(last.through());
                 if (adjacent
                         && adopted.equals(previousAdopted)
                         && Set.copyOf(last.eligiblePolicyIds())
@@ -674,7 +777,15 @@ public final class PolicyApplicabilityEvaluator {
                 .collect(Collectors.toSet());
     }
 
-    private Segment retailOptions(LocalDateTime start, LocalDateTime end, SortedSet<Round> active) {
+    Segment options(LocalDateTime start, LocalDateTime end, SortedSet<Round> active) {
+        if (!retail)
+            return new Segment(
+                    formatTime(start),
+                    formatTime(end),
+                    Action.STACK_OR_CHOOSE,
+                    List.of(),
+                    billionCandidates(start, active),
+                    false);
         var candidates = new LinkedHashMap<SceneGroup, List<String>>();
         for (var round : active) {
             var scenes =
@@ -694,8 +805,8 @@ public final class PolicyApplicabilityEvaluator {
                                                 e.getValue()))
                         .toList();
         return new Segment(
-                time(start),
-                time(end),
+                formatTime(start),
+                formatTime(end),
                 Action.SELECT_RETAIL_POLICIES,
                 groups,
                 active.stream().map(Round::id).toList(),
@@ -712,9 +823,5 @@ public final class PolicyApplicabilityEvaluator {
             }
         }
         return active.stream().filter(r -> !excluded.contains(r.id())).map(Round::id).toList();
-    }
-
-    static String time(LocalDateTime value) {
-        return value == null ? null : value.format(PolicyFormValidation.TIME);
     }
 }

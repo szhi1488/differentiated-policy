@@ -61,9 +61,8 @@ public interface SourceGoodsItemMapper {
                     + BRAND_SCOPE
                     + """
         <if test="keyword != null">
-          AND (LOCATE(#{keyword}, goods_name) > 0 OR LOCATE(#{keyword}, goods_no) > 0
-               OR LOCATE(#{keyword}, sku_name) > 0 OR LOCATE(#{keyword}, cate_full_name) > 0
-               OR sku_id = #{keyword})
+          AND (LOCATE(LOWER(#{keyword}), LOWER(item.goods_name)) > 0
+               OR LOCATE(LOWER(#{keyword}), LOWER(item.goods_no)) > 0)
         </if>
         """
                     + DATE_FILTER;
@@ -75,6 +74,15 @@ public interface SourceGoodsItemMapper {
         FOR UPDATE
         """)
     SourceGoodsItem lockSku(String skuId);
+
+    @Select(
+            """
+        <script>
+        SELECT DISTINCT brand_name, source_key FROM source_goods_item WHERE sku_id IN
+          <foreach collection="skuIds" item="sku" open="(" separator="," close=")">#{sku}</foreach>
+        </script>
+        """)
+    List<SourceGoodsItem> skuOwners(List<String> skuIds);
 
     @Insert(
             """

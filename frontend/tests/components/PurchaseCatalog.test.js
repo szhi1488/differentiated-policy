@@ -15,14 +15,23 @@ afterEach(() => {
 })
 const button = (label) => wrapper.findAll('button').find((item) => item.text() === label)
 
-function catalogApi(brands, importBrands = brands) {
+function catalogApi(brands, importBrands = brands, goods = []) {
   const fetch = vi.fn(async (path, options) => {
     const { pathname } = new URL(path, 'http://localhost')
     if (pathname === '/api/admin/catalog/source-brands') {
       return Response.json({ brandNames: importBrands })
     }
     if (pathname === '/api/admin/catalog/goods/summary') {
-      return Response.json({ total: 0, active: 0, stopped: 0, brandNames: brands, series: [] })
+      return Response.json({
+        total: goods.length,
+        active: 0,
+        stopped: 0,
+        brandNames: brands,
+        series: [],
+      })
+    }
+    if (pathname === '/api/admin/catalog/goods') {
+      return Response.json({ items: goods, total: goods.length })
     }
     if (pathname === '/api/admin/goods-sync/jobs') {
       return Response.json(
@@ -40,7 +49,58 @@ function catalogApi(brands, importBrands = brands) {
   return fetch
 }
 
-it('采购商品中心只读，商品为空时仍显示负责品牌，可直接进入吉客云导入', async () => {
+it('管理员在空目录可以看到采购导入的指引，标题栏只展示可用操作', async () => {
+  catalogApi(['OPPO手机'])
+  authSession.setLogin({ user: roleSession('ADMIN') })
+  wrapper = mount(CatalogCenterPage)
+  await flushPromises()
+  const heading = wrapper.get('.catalog-center-heading')
+  expect(heading.findAll('button').map((item) => item.text())).not.toContain('批量导入')
+  expect(button('导入商品')).toBeUndefined()
+  expect(wrapper.text()).toContain('负责品牌的采购')
+})
+
+it('按货号或 SKU 查到单件商品时标出匹配的编号，继续输入不改变已提交的搜索结果', async () => {
+  const brands = ['一加手机']
+  const product = {
+    id: '17',
+    sourceSkuId: '2622065662893713408',
+    productNo: 'T6XS6256B',
+    goodsName: '一加Turbo 6Xs 白里挑一 6+256',
+    ram: '6GB',
+    rom: '256GB',
+    updatedAt: '2026-12-04 10:21:33',
+  }
+  catalogApi(brands, brands, [product])
+  authSession.setLogin({ user: roleSession('PURCHASE') })
+  wrapper = mount(CatalogCenterPage)
+  await flushPromises()
+  const keyword = wrapper.get('[aria-label="商品关键词"]')
+  const form = wrapper.get('form[role="search"]')
+  const result = wrapper.get('.catalog-center-results')
+  expect(result.find('mark').exists()).toBe(false)
+
+  await keyword.setValue(product.productNo.toLowerCase())
+  await form.trigger('submit')
+  await flushPromises()
+  expect(result.get('mark').text()).toBe(product.productNo)
+  expect(result.get('[role="status"]').text()).toContain(product.productNo.toLowerCase())
+  const pagination = result.getComponent({ name: 'ElPagination' })
+  expect(pagination.props('layout')).toBe('prev, pager, next, sizes')
+  expect(pagination.props('pageSizes')).toEqual([10, 20, 30])
+  const columns = result.findAll('thead th').map((column) => column.text())
+  expect(columns).toContain('商品信息')
+  expect(columns).toContain('品牌')
+  expect(columns).toContain('系列')
+
+  await keyword.setValue(product.sourceSkuId)
+  expect(result.get('mark').text()).toBe(product.productNo)
+  await form.trigger('submit')
+  await flushPromises()
+  expect(result.get('mark').text()).toBe(product.sourceSkuId)
+})
+
+it('采购商品为空时仍显示负责品牌，可直接进入吉客云导入', async () => {
   const brands = ['一加手机']
   const fetch = catalogApi(brands)
   const push = vi.fn()
@@ -83,8 +143,10 @@ it('尚未分工时提示管理员配置，自定义标准品牌可查看但仅�
 
 it('清洗预览锁定本人的品牌，重置结果筛选仍显示该品牌', async () => {
   const fetch = catalogApi(['一加手机'])
+  authSession.setLogin({ user: roleSession('PURCHASE') })
   wrapper = mount(CatalogCleaningPage)
   await flushPromises()
+  expect(wrapper.get('.cleaning-page-heading').findAll('button')).toHaveLength(0)
   await button('重置').trigger('click')
   await flushPromises()
   const results = fetch.mock.calls.filter(([path]) => path.includes('/cleaning/results?'))

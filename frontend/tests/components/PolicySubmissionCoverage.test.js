@@ -18,33 +18,46 @@ async function render(applicability) {
   await flushPromises()
 }
 
-it('分别展示每段的新旧补贴、场景及胜出单号，只发送明确选择', async () => {
-  await render(matchedPreview(true))
+it('百亿分段勾选任意候选，只提交所选单号', async () => {
+  const result = matchedPreview(true)
+  const { scope, policies, segments } = result.scopes[0]
+  policies.push({ ...policies[1], policyId: '120', policyCode: 'ZC-000120' })
+  segments[1].eligiblePolicyIds.push('120')
+  await render(result)
   const [a, b] = wrapper.findAll('.scope-segment')
   expect(a.text()).toContain('2026-11-01 09:30:00')
   expect(a.text()).toContain('指定适用机型 · 浮光白 · 数量 0')
-  expect(a.text()).toContain('Find X8 墨黑')
+  expect(a.text()).toContain('Find X8 浮光白')
   expect(a.text()).toContain('比例补贴 · 4.50% · 零售价')
   expect(a.text()).not.toContain('ZC-000119')
   expect(b.text()).not.toContain('ZC-000118')
-  await a.get('input[value="118"]').setValue()
+  expect(wrapper.findAll('input:checked')).toHaveLength(0)
+  await a.get('input[value="118"]').setValue(true)
   expect(button('确认整单并提交').element.disabled).toBe(true)
-  await b.get('input[value="STACK"]').setValue()
+  await b.get('input[value="321"]').setValue(true)
+  await b.get('input[value="119"]').setValue(true)
+  await b.get('input[value="321"]').setValue(false)
+  await b.get('input[value="119"]').setValue(false)
+  expect(button('确认整单并提交').element.disabled).toBe(true)
+  await b.get('input[value="119"]').setValue(true)
+  await b.get('input[value="120"]').setValue(true)
+  expect(b.text()).toContain('本段叠加执行 ZC-000119、ZC-000120')
   await button('确认整单并提交').trigger('click')
   expect(wrapper.emitted('confirm')).toBeUndefined()
   await button('确认提交').trigger('click')
   const decisions = wrapper.emitted('confirm')[0][0]
   expect(decisions).toEqual([
     {
-      scope: matchedPreview(true).scopes[0].scope,
+      scope,
       through: '2026-11-07T23:59:59+08:00',
-      choice: 'CHOOSE_ONE',
-      policyId: '118',
+      choice: 'SELECT',
+      selectedPolicyIds: ['118'],
     },
     {
-      scope: matchedPreview(true).scopes[0].scope,
+      scope,
       through: '2026-11-22T23:59:59+08:00',
-      choice: 'STACK',
+      choice: 'SELECT',
+      selectedPolicyIds: ['119', '120'],
     },
   ])
 })
@@ -84,13 +97,14 @@ it('直接分页展示各平台全部判定结果，翻页保留各段选择', a
   expect(button('确认整单并提交').element.disabled).toBe(true)
 })
 
-it('完整场景组合内换选，跨组可叠加部分旧单并跳过本次申请', async () => {
+it('无场景组内换选，跨组可叠加部分旧单并跳过本次申请', async () => {
   const result = matchedPreview()
   const { policies, segments } = result.scopes[0]
   const first = segments[0]
   const extra = (id) => ({ ...policies[1], policyId: id, policyCode: 'ZC-000' + id })
   policies.push(extra('120'), extra('121'))
   first.groups[1].policyIds.push('120')
+  first.groups[1].sceneTypes = []
   first.groups.push({ sceneTypes: ['SELF_SUB'], verifyType: 'SALES', policyIds: ['121'] })
   first.eligiblePolicyIds.push('120', '121')
   await render(result)
@@ -98,6 +112,7 @@ it('完整场景组合内换选，跨组可叠加部分旧单并跳过本次申�
   const select = (range, id, checked = true) =>
     range.get('input[value="' + id + '"]').setValue(checked)
   expect(a.get('.segment-heading .el-tag').text()).toBe('跨组可叠加')
+  expect(a.findAll('legend').map((legend) => legend.text())).toContain('无 · 销售维度')
   expect(b.get('.segment-heading .el-tag').text()).toBe('同组选一')
   await select(a, '321')
   await select(a, '118')
@@ -118,44 +133,59 @@ it('完整场景组合内换选，跨组可叠加部分旧单并跳过本次申�
   ])
 })
 
-it('同配置相同结果只确认一次，提交每个原始商品和时段的决定', async () => {
-  const result = matchedPreview()
-  const black = retailColorScope('8002', '墨黑')
-  black.segments[0].groups.reverse()
-  black.segments[0].eligiblePolicyIds.reverse()
-  black.policies[0].selections[0].subsidy.fixedAmount = '150'
-  result.scopes.push(black)
-  await render(result)
-  expect(wrapper.findAll('.scope-card')).toHaveLength(1)
-  expect(wrapper.findAll('.scope-segment')).toHaveLength(2)
-  const list = wrapper.get('.scope-heading details')
-  expect(list.element.open).toBe(false)
-  expect(list.get('summary').text()).toContain('浮光白、墨黑')
-  expect(list.findAll('li')).toHaveLength(2)
-  expect(wrapper.find('.segment-policy .scope-products').exists()).toBe(false)
-  await wrapper.get('.scope-segment input[value="118"]').setValue(true)
-  expect(button('确认整单并提交').element.disabled).toBe(true)
-  expect(wrapper.get('.scope-footer').text()).toContain('1 / 2')
-  await wrapper.findAll('.scope-segment')[1].get('input[value="119"]').setValue(true)
-  await button('确认整单并提交').trigger('click')
-  await button('确认提交').trigger('click')
-  expect(wrapper.emitted('confirm')[0][0]).toEqual(
-    result.scopes.flatMap((item) =>
-      item.segments.map(({ through }, i) => ({
-        scope: item.scope,
-        through,
-        choice: 'SELECT',
-        selectedPolicyIds: [i ? '119' : '118'],
-      })),
-    ),
-  )
-})
+it.each(['SELECT_RETAIL_POLICIES', 'STACK_OR_CHOOSE'])(
+  '%s 同配置相同结果只确认一次，提交每个原始商品和时段的决定',
+  async (action) => {
+    const result = matchedPreview()
+    const black = retailColorScope('8002', '墨黑')
+    black.segments[0].groups.reverse()
+    black.segments[0].eligiblePolicyIds.reverse()
+    black.policies[0].selections[0].subsidy.fixedAmount = '150'
+    result.scopes.push(black)
+    if (action === 'STACK_OR_CHOOSE') {
+      for (const item of result.scopes) {
+        item.scope.perspective = 'BILLION'
+        item.scope.platformCode = 'PDD'
+        for (const segment of item.segments) {
+          Object.assign(segment, { action, groups: [] })
+        }
+      }
+    }
+    await render(result)
+    expect(wrapper.findAll('.scope-card')).toHaveLength(1)
+    expect(wrapper.findAll('.scope-segment')).toHaveLength(2)
+    const list = wrapper.get('.scope-heading details')
+    expect(list.element.open).toBe(false)
+    expect(list.get('summary').text()).toContain('浮光白、墨黑')
+    expect(list.findAll('li')).toHaveLength(2)
+    expect(wrapper.find('.segment-policy .scope-products').exists()).toBe(false)
+    await wrapper.get('.scope-segment input[value="118"]').setValue(true)
+    expect(button('确认整单并提交').element.disabled).toBe(true)
+    expect(wrapper.get('.scope-footer').text()).toContain('1 / 2')
+    await wrapper.findAll('.scope-segment')[1].get('input[value="119"]').setValue(true)
+    await button('确认整单并提交').trigger('click')
+    await button('确认提交').trigger('click')
+    expect(wrapper.emitted('confirm')[0][0]).toEqual(
+      result.scopes.flatMap((item) =>
+        item.segments.map(({ through }, i) => ({
+          scope: item.scope,
+          through,
+          choice: 'SELECT',
+          selectedPolicyIds: [i ? '119' : '118'],
+        })),
+      ),
+    )
+  },
+)
 
-it('同一配置内按时段和差异展示具体颜色，同色不同商品可以展开核对', async () => {
+it.each([
+  [{ ratio: '5.00' }, '5.00%'],
+  [{ maxSubsidyAmount: '0.00' }, '每台补贴上限 0.00 元'],
+])('同配置按时段与补贴差异 %j 区分颜色，同色不同商品可以展开核对', async (difference, label) => {
   const result = matchedPreview()
   const black = retailColorScope('8002', '墨黑', '120')
   const secondWhite = retailColorScope('8003', '浮光白')
-  secondWhite.policies[1].selections[0].subsidy.ratio = '5.00'
+  Object.assign(secondWhite.policies[1].selections[0].subsidy, difference)
   black.segments[1].from = '2026-11-13T00:00:00+08:00'
   result.scopes.push(black, secondWhite)
   await render(result)
@@ -164,8 +194,8 @@ it('同一配置内按时段和差异展示具体颜色，同色不同商品可�
   expect(segments).toHaveLength(5)
   const blackRange = segments.find((s) => s.text().includes('ZC-000120'))
   expect(blackRange.get('summary').text()).toContain('本段适用颜色 · 墨黑')
-  const higherRate = segments.find((s) => s.text().includes('5.00%'))
-  expect(higherRate.get('.scope-products li').text()).toContain('8003')
+  const changed = segments.find((s) => s.text().includes(label))
+  expect(changed.get('.scope-products li').text()).toContain('8003')
   expect(
     segments
       .find((s) => s.text().includes('2026-11-13'))
@@ -330,6 +360,8 @@ it('跨搜索勾选多张旧单一次添加，同批分别缩短和延长，按�
   expect(editor.findAll('.end-rows .end-card')).toHaveLength(0)
   await button('添加所选政策').trigger('click')
   expect(editor.findAll('.end-rows .end-card')).toHaveLength(2)
+  expect(card('519').text()).toContain('原截止 2027-01-31 23:59:59')
+  expect(card('519').text()).not.toMatch(/缩短范围|延期接续首秒|新截止最早可选/)
   await search.setValue('')
   expect(findOption('518').exists()).toBe(false)
   expect(findOption('519').exists()).toBe(false)

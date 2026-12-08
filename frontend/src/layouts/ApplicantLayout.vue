@@ -1,28 +1,40 @@
 <script setup>
-import { computed, provide, ref } from 'vue'
+import { computed, provide, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppIcon from '../components/AppIcon.vue'
-import PolicyBanner from './components/PolicyBanner.vue'
 import WorkspaceTopbar from './components/WorkspaceTopbar.vue'
 import { APPLICANT_NAV_GROUPS, visibleGroups, homePage } from '../constants/navigation'
 import { useWorkspaceSidebar } from './use-workspace-sidebar'
 import { authSession } from '../composables/useAuthSession'
 import './workspace-navigation.css'
-import './applicant-layout.css'
 
 import { useWorkspacePolicyForm } from '../composables/useWorkspacePolicyForm'
 import { roleLabels } from '../constants/users'
+const emit = defineEmits(['logout'])
 const route = useRoute()
 const router = useRouter()
 const policyMenuOpen = ref(true)
-const { collapsed, expanded, toggle } = useWorkspaceSidebar(520)
+const { collapsed, menuOpen, expanded, sidebar, toggle } = useWorkspaceSidebar(600)
 const applicationRoute = useWorkspacePolicyForm()
 provide('modelSubsidyLastQuery', ref(null))
 const navGroups = computed(() => visibleGroups(authSession.user.value, APPLICANT_NAV_GROUPS))
+function navigate(name) {
+  menuOpen.value = false
+  router.push(name === 'apply' ? applicationRoute.value : { name })
+}
+watch(
+  () => route.fullPath,
+  () => (menuOpen.value = false),
+)
 </script>
 <template>
   <div class="workspace" :class="{ 'is-sidebar-collapsed': collapsed }">
-    <aside id="applicant-sidebar" class="sidebar workspace-sidebar">
+    <aside
+      ref="sidebar"
+      id="applicant-sidebar"
+      class="sidebar workspace-sidebar"
+      :class="{ 'is-open': menuOpen }"
+    >
       <router-link
         class="workspace-brand"
         :to="
@@ -31,13 +43,9 @@ const navGroups = computed(() => visibleGroups(authSession.user.value, APPLICANT
             : { name: homePage(authSession.user.value) }
         "
         aria-label="电商运营平台首页"
+        @click="menuOpen = false"
       >
-        <span class="logo-grid">
-          <i></i>
-          <i></i>
-          <i></i>
-          <i></i>
-        </span>
+        <AppIcon name="workspace-brand" :size="23" />
         <strong>电商运营平台</strong>
       </router-link>
       <nav class="workspace-sidebar-nav" aria-label="运营导航">
@@ -63,14 +71,20 @@ const navGroups = computed(() => visibleGroups(authSession.user.value, APPLICANT
             class="nav-item workspace-nav-item"
             :class="{ 'is-active': (route.meta.menu || route.name) === link.name }"
             :aria-current="(route.meta.menu || route.name) === link.name ? 'page' : undefined"
-            @click="router.push(link.name === 'apply' ? applicationRoute : { name: link.name })"
+            @click="navigate(link.name)"
           >
             {{ link.label }}
           </button>
         </div>
       </nav>
     </aside>
-    <div class="applicant-body">
+    <button
+      v-if="menuOpen"
+      class="workspace-menu-mask"
+      aria-label="关闭导航"
+      @click="menuOpen = false"
+    ></button>
+    <div class="applicant-body" :inert="menuOpen">
       <WorkspaceTopbar
         :user="authSession.user.value"
         :groups="navGroups"
@@ -78,11 +92,11 @@ const navGroups = computed(() => visibleGroups(authSession.user.value, APPLICANT
         sidebar-id="applicant-sidebar"
         :menu-expanded="expanded"
         @toggle-menu="toggle"
-        @navigate="(name) => router.push(name === 'apply' ? applicationRoute : { name })"
+        @navigate="navigate"
+        @logout="emit('logout')"
       />
       <div class="workspace-content-background">
         <main class="workspace-main">
-          <PolicyBanner v-if="route.name === 'apply' || route.name === 'submissions'" />
           <router-view />
         </main>
       </div>

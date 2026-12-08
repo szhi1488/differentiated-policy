@@ -21,25 +21,29 @@ const roleAction = computed(() => props.kind === 'role')
 const title = computed(() =>
   roleAction.value ? '调整用户角色' : props.targetStatus === 'DISABLED' ? '停用账号' : '启用账号',
 )
-const canConfirm = computed(
-  () =>
-    user.value &&
-    !writing.value &&
-    (roleAction.value
-      ? roleSelection.value && !sameRoles(roleSelection.value, user.value.roleCodes)
-      : props.targetStatus !== user.value.status),
-)
+const canConfirm = computed(() => {
+  if (!user.value || writing.value) {
+    return false
+  }
+  if (!roleAction.value) {
+    return props.targetStatus !== user.value.status
+  }
+  return (
+    props.roles.some((role) => role.enabled && role.roleCode === roleSelection.value) &&
+    !hasOnlyRole(user.value.roleCodes, roleSelection.value)
+  )
+})
 
-function sameRoles(a, b) {
-  return JSON.stringify([...(a ?? [])].sort()) === JSON.stringify([...(b ?? [])].sort())
+function hasOnlyRole(roles, selected) {
+  return roles?.length === 1 && roles[0] === selected
 }
 function load() {
   return run((signal) => readUser(props.id, signal))
 }
-// 复核旧值时保留管理员最初选择的目标，避免把停用意图反转为启用。
+// 重新读取账号时保留管理员已选择的角色。
 watch(user, (latest) => {
-  if (latest && !roleSelection.value) {
-    roleSelection.value = [...latest.roleCodes]
+  if (roleAction.value && latest && roleSelection.value === null) {
+    roleSelection.value = latest.roleCodes.length === 1 ? latest.roleCodes[0] : ''
   }
 })
 void load()
@@ -48,11 +52,12 @@ async function confirm() {
   if (!canConfirm.value) {
     return
   }
+  const selectedRole = roleSelection.value
   writing.value = true
   writeError.value = ''
   try {
     const updated = roleAction.value
-      ? await updateUserRoles(user.value, roleSelection.value, controller.signal)
+      ? await updateUserRoles(user.value, [selectedRole], controller.signal)
       : await updateUserStatus(user.value, props.targetStatus, controller.signal)
     if (controller.signal.aborted) {
       return
@@ -60,7 +65,7 @@ async function confirm() {
     if (
       updated?.id !== props.id ||
       (roleAction.value
-        ? !sameRoles(updated.roleCodes, roleSelection.value)
+        ? !hasOnlyRole(updated.roleCodes, selectedRole)
         : updated.status !== props.targetStatus)
     ) {
       throw new Error('服务端未返回预期的账号状态。')
@@ -127,10 +132,9 @@ async function confirm() {
       <template v-if="roleAction">
         <el-select
           v-model="roleSelection"
-          multiple
           aria-label="选择系统角色"
           :disabled="writing"
-          placeholder="选择该账号担任的岗位"
+          placeholder="请选择一个角色"
         >
           <el-option
             v-for="role in roles"

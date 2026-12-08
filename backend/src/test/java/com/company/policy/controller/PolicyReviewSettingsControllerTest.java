@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
+import com.company.policy.RbacFixture;
 import com.company.policy.ReviewAccounts;
 import com.company.policy.common.exception.ApiException;
 import com.company.policy.dto.PolicyReviewSettingsUpdate;
@@ -184,6 +185,64 @@ class PolicyReviewSettingsControllerTest {
 
     private PolicyReviewSettingsUpdate update(int version, String buyer, String product) {
         return update(version, buyer, product, "4");
+    }
+
+    @Test
+    void companyLateRecipientRequiresAnEnabledAdministratorWithFeishuIdentity() throws Exception {
+        ReviewAccounts.grant(jdbc, 5, COMPANY, "ADMIN");
+        ReviewAccounts.grant(jdbc, 6, "other-company", "ADMIN");
+        ReviewAccounts.create(jdbc, roles, 9, COMPANY, "open-9", "管理员乙", "ADMIN");
+        ReviewAccounts.create(jdbc, roles, 10, COMPANY, "   ", "未绑定飞书", "ADMIN");
+        var options =
+                read(get(SETTINGS + "/candidates").session(admin).param("reviewGroup", "ADMIN"));
+        assertThat(options.path("items").findValuesAsText("id"))
+                .containsExactlyInAnyOrder("1", "9");
+        assertThat(options.path("total").asInt()).isEqualTo(2);
+        mvc.perform(saveRecipient(admin, 0, "9").content("{\"expectedVersion\":0,\"userId\":9}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        var chosen = read(saveRecipient(admin, 0, "9"));
+        assertThat(chosen.at("/lateRecipient/id").asText()).isEqualTo("9");
+        assertThat(chosen.at("/lateRecipient/name").asText()).isEqualTo("管理员乙");
+        mvc.perform(saveRecipient(admin, 0, null)).andExpect(status().isConflict());
+        var brands = read(save(admin, update(1, "7", "3")));
+        assertThat(brands.at("/lateRecipient/id").asText()).isEqualTo("9");
+        for (String invalid : List.of("2", "3", "5", "6", "7", "8", "10"))
+            mvc.perform(saveRecipient(admin, 2, invalid))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("POLICY_REVIEW_SETTINGS_INVALID"));
+        var operator =
+                session(
+                        new CurrentUserResponse(
+                                "2",
+                                "open-2",
+                                COMPANY,
+                                "运营",
+                                List.of("OPERATIONS"),
+                                List.of(),
+                                null));
+        mvc.perform(saveRecipient(operator, 2, null)).andExpect(status().isForbidden());
+        var unchanged = read(get(SETTINGS).session(admin));
+        assertThat(unchanged.path("version").asInt()).isEqualTo(2);
+        assertThat(unchanged.at("/lateRecipient/id").asText()).isEqualTo("9");
+        RbacFixture.setRole(jdbc, 9, "OPERATIONS");
+        assertThat(read(get(SETTINGS).session(admin)).path("lateRecipient").isNull()).isTrue();
+        var cleared = read(saveRecipient(admin, 2, null));
+        assertThat(cleared.path("lateRecipient").isNull()).isTrue();
+        assertThat(cleared.path("version").intValue()).isEqualTo(3);
+        assertThat(cleared.at("/brands/0/purchaseReviewer/id").asText()).isEqualTo("7");
+    }
+
+    private MockHttpServletRequestBuilder saveRecipient(
+            MockHttpSession actor, int version, String id) throws Exception {
+        return put(SETTINGS + "/late-recipient")
+                .session(actor)
+                .contentType(MediaType.APPLICATION_JSON)
+                .header("Origin", "http://localhost:5173")
+                .header("X-Policy-Request", "1")
+                .content(
+                        json.writeValueAsBytes(
+                                new PolicyReviewSettingsUpdate.LateRecipient(version, id)));
     }
 
     private PolicyReviewSettingsUpdate update(

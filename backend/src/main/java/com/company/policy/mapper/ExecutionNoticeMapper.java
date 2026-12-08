@@ -33,8 +33,16 @@ public interface ExecutionNoticeMapper {
             """
         SELECT p.id,p.current_version AS version,a.id AS audit_id,p.applicant_id,p.channel_type AS channel,
           p.start_time,p.end_time,a.audit_time AS approved_at,
-          (SELECT c.direction FROM policy_time_change c WHERE c.policy_id=p.id AND c.tenant_key=p.tenant_key
-            AND c.after_record_version=p.record_version) AS last_change
+          COALESCE(
+        """
+                    + PolicyExecutionMapper.ROUND_TERMINAL_DIRECTION
+                    + """
+          ,(SELECT c.direction FROM policy_time_change c
+            WHERE c.policy_id=a.policy_id AND c.tenant_key=a.tenant_key AND c.policy_version=a.version
+              AND NOT EXISTS (SELECT 1 FROM policy_amendment m
+                WHERE m.policy_id=c.policy_id AND m.policy_version=c.policy_version AND m.tenant_key=c.tenant_key
+                  AND m.period_start IS NOT NULL AND m.after_record_version>c.after_record_version)
+            ORDER BY c.after_record_version DESC LIMIT 1)) AS last_change
         FROM policy_apply p JOIN policy_audit_log a ON a.policy_id=p.id AND a.tenant_key=p.tenant_key
           AND a.version=p.current_version AND a.audit_status='APPROVED'
         WHERE p.tenant_key=#{tenant} AND p.is_deleted=0 AND p.status='APPROVED'
@@ -44,8 +52,72 @@ public interface ExecutionNoticeMapper {
     @Select(APPROVED + " AND p.id=#{id}")
     Policy approved(String tenant, long id);
 
-    @Select(APPROVED + " AND p.id>#{after} AND p.end_time>=#{at} ORDER BY p.id LIMIT 200")
+    @Select(
+            """
+            SELECT EXISTS(SELECT 1 FROM policy_audit_log
+              WHERE tenant_key=#{tenant} AND policy_id=#{id} AND version=#{version} AND audit_status='WITHDRAWN')
+            """)
+    boolean withdrawn(String tenant, long id, int version);
+
+    @Select(
+            APPROVED
+                    + """
+                      AND p.id>#{after} AND p.end_time>=#{at}
+                      AND NOT EXISTS (SELECT 1 FROM policy_execution_closure t
+                        WHERE t.tenant_key=p.tenant_key AND t.policy_id=p.id AND t.policy_version=p.current_version)
+                      ORDER BY p.id LIMIT 200
+                      """)
     List<Policy> activePage(String tenant, long after, LocalDateTime at);
+
+    @Update(
+            """
+            UPDATE policy_review_delivery SET delivery_status='CANCELLED',next_attempt_at=NULL,last_error='政策已撤销或终止'
+            WHERE tenant_key=#{tenant} AND delivery_status IN ('PENDING','RETRY')
+              AND (notice_key LIKE CONCAT('P/',#{policyId},'/',#{version},'/%')
+                OR notice_key LIKE CONCAT('P/',#{policyId},'/EXPIRY_REMINDER/%'))
+            """)
+    void cancelSchedules(String tenant, long policyId, int version);
+
+    // 已领取但尚未通过飞书写前检查的任务可安全换期。回执和不确定投递始终保留。
+    String CAN_REPLAN =
+            """
+            (delivery_status IN ('PENDING','RETRY') OR (delivery_status IN ('SENDING','UNKNOWN')
+              AND JSON_UNQUOTE(JSON_EXTRACT(payload_json,'$.requiresWriteGuard'))='true'
+              AND JSON_EXTRACT(payload_json,'$.requestFingerprint') IS NULL))
+            """;
+    String WITHOUT_RECEIPT =
+            " AND receipt_id IS NULL AND delivered_at IS NULL AND JSON_EXTRACT(payload_json,'$.lateReceipt') IS NULL ";
+
+    @Update(
+            """
+            UPDATE policy_review_delivery SET delivery_status='CANCELLED',next_attempt_at=NULL,
+              lease_owner=NULL,lease_until=NULL,last_error='政策实际截止已变更'
+            WHERE tenant_key=#{tenant} AND (notice_key LIKE CONCAT('P/',#{policyId},'/',#{version},'/%')
+              OR notice_key LIKE CONCAT('P/',#{policyId},'/EXPIRY_REMINDER/%')) AND
+            """
+                    + CAN_REPLAN
+                    + WITHOUT_RECEIPT)
+    void cancelPastSchedules(String tenant, long policyId, int version);
+
+    @Update(
+            """
+            UPDATE policy_review_delivery SET delivery_status=CASE WHEN #{future} THEN 'PENDING' ELSE 'CANCELLED' END,
+              next_attempt_at=#{due,jdbcType=TIMESTAMP},payload_json=#{payload},attempts=0,
+              lease_owner=NULL,lease_until=NULL,last_error=CASE WHEN #{future} THEN NULL ELSE '政策执行开始已变更' END
+            WHERE tenant_key=#{tenant} AND notice_key=#{key} AND
+              (COALESCE(JSON_UNQUOTE(JSON_EXTRACT(payload_json,'$.start')),'')<>#{start}
+                OR (#{future} AND delivery_status='CANCELLED')) AND (delivery_status='CANCELLED' OR
+            """
+                    + CAN_REPLAN
+                    + ")"
+                    + WITHOUT_RECEIPT)
+    void amendStart(
+            String tenant,
+            String key,
+            String start,
+            String payload,
+            LocalDateTime due,
+            boolean future);
 
     String DETAIL_SCOPE =
             """
@@ -55,14 +127,10 @@ public interface ExecutionNoticeMapper {
 
     @Select(
             """
-        SELECT DISTINCT d.platform_code,
-          CASE WHEN p.channel_type='RETAIL' THEN d.goods_id END AS goods_id,
-          CASE WHEN p.channel_type='BILLION' THEN d.spu_id END AS spu_id,
-          CASE WHEN p.channel_type='BILLION' THEN d.ram END AS ram,
-          CASE WHEN p.channel_type='BILLION' THEN d.rom END AS rom
+        SELECT DISTINCT p.channel_type AS perspective, d.platform_code, d.goods_id, NULL AS spu_id, NULL AS ram, NULL AS rom
         """
                     + DETAIL_SCOPE
-                    + " ORDER BY platform_code,goods_id,spu_id,ram,rom")
+                    + " ORDER BY d.platform_code,d.goods_id")
     List<com.company.policy.vo.PolicyApplicability.Scope> scopes(String tenant, long id);
 
     @Select("SELECT DISTINCT d.platform_code " + DETAIL_SCOPE + " ORDER BY d.platform_code")

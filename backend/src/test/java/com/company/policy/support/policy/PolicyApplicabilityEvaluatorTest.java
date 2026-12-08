@@ -12,6 +12,7 @@ import com.company.policy.dto.PolicyDraftRequest.SubsidyPlan;
 import com.company.policy.dto.PolicyDraftRequest.Target;
 import com.company.policy.entity.PolicyConsent;
 import com.company.policy.entity.PolicyConsent.Decision;
+import com.company.policy.entity.PolicyLateSubmission;
 import com.company.policy.vo.ApplicantCatalogResponse;
 import com.company.policy.vo.PolicyApplicability.Action;
 import com.company.policy.vo.PolicyApplicability.AdjustmentOption;
@@ -29,6 +30,7 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -40,6 +42,7 @@ class PolicyApplicabilityEvaluatorTest {
     private static final Target BLACK = new Target("81", "12GB", "256GB", "8001");
     private static final Target WHITE = new Target("81", "12GB", "256GB", "8002");
     private static final Target OTHER_CONFIG = new Target("81", "12GB", "512GB", "8003");
+    private static final Target ULTIMATE = new Target("82", "12GB", "256GB", "8201");
     private static final Card PDD = card("COMMON", "PDD", null, BLACK);
 
     @Test
@@ -99,6 +102,38 @@ class PolicyApplicabilityEvaluatorTest {
         assertThat(segment.eligiblePolicyIds()).containsExactly("112", "111");
         assertThat(scope.policies().get(1).selections().get(0).subsidy().fixedAmount())
                 .isEqualTo("100.00");
+    }
+
+    @Test
+    void emptyScenesCanStackOnlyAcrossDistinctSceneOrVerificationGroups() {
+        var draft = policy("44", 10, 15, "SALES", List.of(), PDD);
+        var trial = new PolicyApplicabilityEvaluator(draft, AS_OF);
+        add(trial, policy("41", 10, 15, "SALES", List.of(), PDD));
+        add(trial, policy("42", 10, 15, "SALES", NATIONAL, PDD));
+        add(trial, policy("43", 10, 15, "ACTIVATION", List.of(), PDD));
+        var preview = trial.result();
+        var scope = preview.scopes().get(0);
+        var segment = scope.segments().get(0);
+        assertThat(segment.groups())
+                .containsExactlyInAnyOrder(
+                        new Group(List.of(), "SALES", List.of("44", "41")),
+                        new Group(NATIONAL, "SALES", List.of("42")),
+                        new Group(List.of(), "ACTIVATION", List.of("43")));
+        var duplicate =
+                new PolicyDraftRequest.Choice(
+                        scope.scope(), segment.through(), "SELECT", null, List.of("41", "44"));
+        assertThatThrownBy(() -> PolicyConfirmation.confirm(preview, List.of(duplicate)))
+                .isInstanceOf(ApiException.class);
+        var distinct =
+                new PolicyDraftRequest.Choice(
+                        scope.scope(),
+                        segment.through(),
+                        "SELECT",
+                        null,
+                        List.of("44", "42", "43"));
+        var consent = PolicyConfirmation.confirm(preview, List.of(distinct));
+        assertThat(consent.decisions().get(0).selectedPolicyIds())
+                .containsExactlyInAnyOrder("44", "42", "43");
     }
 
     @Test
@@ -167,14 +202,14 @@ class PolicyApplicabilityEvaluatorTest {
     }
 
     @Test
-    void mixedCommonAndSpecifiedBillionColorsShareOneConfigurationDecision() {
+    void mixedCommonAndSpecifiedBillionCardsOnlyMatchTheFiledWhiteGoods() {
         var draft = policy("207", 10, 15, null, null, card("SPECIFIED", "PDD", 0, WHITE));
         var trial = new PolicyApplicabilityEvaluator(draft, AS_OF);
         add(trial, policy("206", 1, 20, null, null, PDD, card("SPECIFIED", "PDD", 3, WHITE)));
         add(trial, policy("210", 1, 20, null, null, card("COMMON", "PDD", null, OTHER_CONFIG)));
         var match = trial.result().scopes().get(0);
-        assertThat(match.scope().goodsId()).isNull();
-        assertThat(match.scope().spuId()).isEqualTo(81L);
+        assertThat(match.scope().goodsId()).isEqualTo(8002L);
+        assertThat(match.scope()).isEqualTo(Scope.forGoods("BILLION", "PDD", 8002L));
         assertThat(match.segments())
                 .singleElement()
                 .satisfies(
@@ -183,23 +218,47 @@ class PolicyApplicabilityEvaluatorTest {
                             assertThat(segment.eligiblePolicyIds()).containsExactly("207", "206");
                         });
         var rows = match.policies().get(1).selections();
-        assertThat(rows).hasSize(2);
-        assertThat(rows.get(0).products().get(0).colorName()).isEqualTo("黑色");
-        assertThat(rows.get(1).cardType()).isEqualTo("SPECIFIED");
-        assertThat(rows.get(1).products().get(0).colorName()).isEqualTo("白色");
-        assertThat(rows.get(1).quantity()).isEqualTo(3);
+        assertThat(rows).hasSize(1);
+
+        assertThat(rows.get(0).cardType()).isEqualTo("SPECIFIED");
+        assertThat(rows.get(0).products().get(0).colorName()).isEqualTo("白色");
+        assertThat(rows.get(0).quantity()).isEqualTo(3);
         assertThat(match.policies().get(0).selections().get(0).quantity()).isZero();
     }
 
     @Test
-    void approvalAtTheLastSecondHasOneSecondLeftAndLaterHasNone() {
+    void billionTrialSeparatesStandardAndUltimateModelsWithTheSameCapacityAndColor() {
+        var ultimate = card("COMMON", "PDD", null, ULTIMATE);
+        var trial =
+                new PolicyApplicabilityEvaluator(
+                        policy("214", 10, 15, null, null, ultimate), AS_OF);
+        add(trial, policy("215", 1, 20, null, null, PDD));
+        add(trial, policy("216", 1, 20, null, null, ultimate));
+
+        var scopes = trial.result().scopes();
+        assertThat(scopes).hasSize(1);
+        var match = scopes.get(0);
+        assertThat(match.scope()).isEqualTo(Scope.forGoods("BILLION", "PDD", 8201L));
+        assertThat(match.policies()).extracting(Policy::policyId).containsExactly("214", "216");
+        for (var policy : match.policies()) {
+            var product = policy.selections().get(0).products().get(0);
+            assertThat(product.modelName()).isEqualTo("Find X8 至尊版");
+            assertThat(product.goodsId()).isEqualTo(ULTIMATE.goodsId());
+        }
+    }
+
+    @Test
+    void onTimeRoundCanBeApprovedThroughTheLastSecondOfItsFiledWindow() {
         var draft = policy("203", 1, 10, "SALES", NATIONAL, PDD);
         var lastSecond = LocalDateTime.parse("2026-11-10T23:59:59");
-        var trial = new PolicyApplicabilityEvaluator(draft, lastSecond);
+        var trial = new PolicyApplicabilityEvaluator(draft, lastSecond, AS_OF, 203);
         add(trial, policy("201", 1, 10, "SALES", NATIONAL, PDD));
         var segment = trial.result().scopes().get(0).segments().get(0);
-        assertThat(segment.from()).isEqualTo(segment.through()).isEqualTo(date(10, "23:59:59"));
-        var expired = new PolicyApplicabilityEvaluator(draft, lastSecond.plusSeconds(1)).result();
+        assertThat(segment.from()).isEqualTo(date(1, "00:00:00"));
+        assertThat(segment.through()).isEqualTo(date(10, "23:59:59"));
+        var expired =
+                new PolicyApplicabilityEvaluator(draft, lastSecond.plusSeconds(1), AS_OF, 203)
+                        .result();
         assertThat(expired.status()).isEqualTo(Status.NO_EFFECTIVE_PERIOD);
         assertThat(expired.canDirectSubmit()).isFalse();
         assertThat(expired.scopes()).isEmpty();
@@ -214,7 +273,7 @@ class PolicyApplicabilityEvaluatorTest {
         var approved = LocalDateTime.parse("2026-11-24T19:43:08");
         var snapshot =
                 policy("13", start, end, "SALES", BOTH, card("SPECIFIED", "KUAISHOU", null, BLACK));
-        var scope = new Scope("KUAISHOU", 8001L, null, null, null);
+        var scope = Scope.forGoods("RETAIL", "KUAISHOU", 8001L);
         var before = new PolicyApplicabilityEvaluator("RETAIL", scope, through);
         before.include(snapshot, 13L, approved.minusHours(1), approved);
         assertThat(before.effectivePolicies(scope))
@@ -227,7 +286,7 @@ class PolicyApplicabilityEvaluatorTest {
         var next =
                 policy(
                         "14",
-                        through.plusSeconds(1).format(PolicyFormValidation.TIME),
+                        PolicyTimes.formatTime(through.plusSeconds(1)),
                         "2026-12-09T00:00:00+08:00",
                         "SALES",
                         BOTH,
@@ -241,9 +300,6 @@ class PolicyApplicabilityEvaluatorTest {
                     new PolicyTimelineBuilder(
                             "RETAIL",
                             List.of("KUAISHOU"),
-                            81,
-                            "12GB",
-                            "256GB",
                             List.of(8001L),
                             PolicyFormValidation.time(start),
                             through.plusDays(1),
@@ -269,10 +325,7 @@ class PolicyApplicabilityEvaluatorTest {
     @ValueSource(strings = {"RETAIL", "BILLION"})
     void olderDecisionStopsExcludingRemainingPolicyAfterChosenPolicyExpires(String channel) {
         boolean retail = channel.equals("RETAIL");
-        var scope =
-                retail
-                        ? new Scope("PDD", 8001L, null, null, null)
-                        : new Scope("PDD", null, 81L, "12GB", "256GB");
+        var scope = Scope.forGoods(channel, "PDD", 8001L);
         var verification = retail ? "SALES" : null;
         var scenes = retail ? NATIONAL : null;
         var cutoff = date(10, "00:00:00");
@@ -304,10 +357,194 @@ class PolicyApplicabilityEvaluatorTest {
         assertThat(nextSecond.effectivePolicies(scope))
                 .extracting(Policy::policyId)
                 .containsExactly("302");
+
+        var filedEnd = PolicyFormValidation.time(cutoff);
+        var shortenedEnd = filedEnd.minusDays(1);
+        var timeline =
+                new PolicyTimelineBuilder(
+                        channel,
+                        List.of("PDD"),
+                        List.of(8001L),
+                        PolicyFormValidation.time(date(1, "00:00:00")),
+                        filedEnd.plusDays(2),
+                        filedEnd.plusDays(3));
+        timeline.includeTimeChange(
+                301,
+                new PolicyEffectivePeriods.Change(
+                        1,
+                        "SHORTEN",
+                        shortenedEnd.plusSeconds(1),
+                        shortenedEnd,
+                        shortenedEnd,
+                        List.of()));
+        timeline.include(chosen, 301, AS_OF.minusDays(3), AS_OF.minusDays(2));
+        timeline.include(remaining, 302, AS_OF.minusDays(3), AS_OF.minusDays(2));
+        assertThat(timeline.tracks().get(0).segments())
+                .anySatisfy(
+                        segment -> {
+                            assertThat(segment.startAt())
+                                    .isEqualTo(PolicyTimes.formatTime(filedEnd.plusSeconds(1)));
+                            assertThat(segment.adoptedAuditLogIds()).containsExactly("302");
+                        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void cancellingTheMiddleLateBillionRoundRestoresOnlySurvivingApprovedChoices(
+            boolean keepNewest) {
+        var scope = Scope.forGoods("BILLION", "PDD", 8001L);
+        var start = PolicyFormValidation.time(date(1, "00:00:00"));
+        var end = PolicyFormValidation.time(date(6, "23:59:59"));
+        var signed = start.plusDays(2);
+        var earlier = lateBillionRound("81", signed);
+        var middle = lateBillionRound("82", signed.plusHours(1));
+        var latest = lateBillionRound("83", signed.plusHours(2));
+
+        var approval = new PolicyApplicabilityEvaluator(middle, signed.plusHours(1));
+        approval.include(earlier, 81, signed.minusSeconds(1), signed);
+        middle = middle.withConsent(confirmSelection(approval, s -> List.of("82")));
+        var latestPreview = new PolicyApplicabilityEvaluator(latest, signed.plusHours(2));
+        latestPreview.include(earlier, 81, signed.minusSeconds(1), signed);
+        latestPreview.include(middle, 82, signed.plusHours(1).minusSeconds(1), signed.plusHours(1));
+        var lastChoice = confirmSelection(latestPreview, s -> List.of(keepNewest ? "83" : "82"));
+        latest = latest.withConsent(lastChoice);
+        assertThat(lastChoice.decisions())
+                .isNotEmpty()
+                .allSatisfy(
+                        d ->
+                                assertThat(d.eligiblePolicyIds())
+                                        .containsExactlyInAnyOrder("82", "83"));
+        assertThat(lastChoice.comparedRounds())
+                .contains(new PolicyConsent.ComparedRound("81", 1, "81"));
+
+        var closure = PolicyApplicabilityEvaluator.forClosure(middle, start, end);
+        var point = new PolicyApplicabilityEvaluator("BILLION", scope, start);
+        var timeline =
+                new PolicyTimelineBuilder(
+                        "BILLION", List.of("PDD"), List.of(8001L), start, end, end.plusDays(1));
+        var change =
+                new PolicyEffectivePeriods.Change(
+                        0, "CANCEL", start, start.minusSeconds(1), end.plusHours(1), List.of());
+        point.includeTimeChange(82, change);
+        timeline.includeTimeChange(82, change);
+        int order = 0;
+        for (var snapshot : List.of(earlier, middle, latest)) {
+            var approved = signed.plusHours(order++);
+            long audit = Long.parseLong(snapshot.id());
+            closure.include(snapshot, audit, approved.minusSeconds(1), approved);
+            point.include(snapshot, audit, approved.minusSeconds(1), approved);
+            timeline.include(snapshot, audit, approved.minusSeconds(1), approved);
+        }
+        var expected = keepNewest ? List.of("81", "83") : List.of("81");
+        var expectedCodes =
+                keepNewest
+                        ? List.of(earlier.policyCode(), latest.policyCode())
+                        : List.of(earlier.policyCode());
+        assertThat(closure.closure("82").impacts())
+                .isNotEmpty()
+                .allSatisfy(
+                        row ->
+                                assertThat(row.afterPolicyCodes())
+                                        .containsExactlyInAnyOrderElementsOf(expectedCodes));
+        assertThat(point.effectivePolicies(scope))
+                .extracting(Policy::policyId)
+                .containsExactlyInAnyOrderElementsOf(expected);
+        assertThat(timeline.tracks().get(0).segments())
+                .isNotEmpty()
+                .allSatisfy(
+                        segment ->
+                                assertThat(segment.adoptedAuditLogIds())
+                                        .containsExactlyInAnyOrderElementsOf(expected));
+    }
+
+    private static Snapshot lateBillionRound(String id, LocalDateTime signed) {
+        var start = date(1, "00:00:00");
+        return policy(id, 1, 6, null, null, PDD)
+                .withLateSubmission(
+                        new PolicyLateSubmission(
+                                "补录",
+                                PolicyTimes.formatTime(signed.minusSeconds(1)),
+                                start,
+                                "9",
+                                "统筹人"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aFilteredBillionCandidateMustMatchTheComparedSubmissionAndAudit(boolean wrongAudit) {
+        var scope = Scope.forGoods("BILLION", "PDD", 8001L);
+        var start = PolicyFormValidation.time(date(1, "00:00:00"));
+        var signed = start.plusDays(2);
+        var wrongRound =
+                new PolicyConsent.ComparedRound("81", wrongAudit ? 1 : 2, wrongAudit ? "91" : "81");
+        var choice =
+                new Decision(
+                        scope,
+                        date(1, "00:00:00"),
+                        date(6, "23:59:59"),
+                        Action.STACK_OR_CHOOSE,
+                        List.of(),
+                        List.of("82", "83"),
+                        List.of("83"));
+        var latest =
+                lateBillionRound("83", signed.plusHours(2))
+                        .withConsent(new PolicyConsent(4, List.of(wrongRound), List.of(choice)));
+        var point = new PolicyApplicabilityEvaluator("BILLION", scope, start);
+        point.include(lateBillionRound("81", signed), 81, signed.minusSeconds(1), signed);
+        point.include(latest, 83, signed.plusHours(2).minusSeconds(1), signed.plusHours(2));
+        assertThatThrownBy(() -> point.effectivePolicies(scope))
+                .isInstanceOfSatisfying(
+                        ApiException.class,
+                        error ->
+                                assertThat(error.getCode()).isEqualTo("POLICY_RECONFIRM_REQUIRED"));
     }
 
     @Test
-    void approvalChecksOnlyRemainingOutcomesAndUsesTheActualSubmissionOrder() {
+    void backdatedRenewalNeedsASignedChoiceForOverlapsBeforeItsOwnApproval() {
+        var scope = Scope.forGoods("BILLION", "PDD", 8001L);
+        var extensionFrom = date(3, "00:00:00");
+        var extensionThrough = date(6, "23:59:59");
+        var queried = PolicyFormValidation.time(extensionFrom);
+        var approved = queried.plusDays(1);
+        var choice =
+                new Decision(
+                        scope,
+                        extensionFrom,
+                        extensionThrough,
+                        Action.STACK_OR_CHOOSE,
+                        List.of(),
+                        List.of("81", "82"),
+                        List.of("82"));
+        for (boolean confirmed : List.of(false, true)) {
+            var point = new PolicyApplicabilityEvaluator("BILLION", scope, queried);
+            point.includeTimeChange(
+                    81,
+                    new PolicyEffectivePeriods.Change(
+                            1,
+                            "EXTEND",
+                            queried,
+                            PolicyFormValidation.time(extensionThrough),
+                            approved,
+                            confirmed ? List.of(choice) : List.of()));
+            add(point, policy("81", 1, 2, null, null, PDD));
+            add(point, policy("82", 3, 6, null, null, PDD));
+            if (confirmed) {
+                assertThat(point.effectivePolicies(scope))
+                        .extracting(Policy::policyId)
+                        .containsExactly("82");
+            } else {
+                assertThatThrownBy(() -> point.effectivePolicies(scope))
+                        .isInstanceOfSatisfying(
+                                ApiException.class,
+                                error ->
+                                        assertThat(error.getCode())
+                                                .isEqualTo("POLICY_RECONFIRM_REQUIRED"));
+            }
+        }
+    }
+
+    @Test
+    void approvalChecksFiledOutcomesAndUsesTheActualSubmissionOrder() {
         var draft = policy("112", 1, 25, "SALES", LOCAL, PDD);
         var previous = policy("111", 1, 20, "SALES", NATIONAL, PDD);
         var submitted = new PolicyApplicabilityEvaluator(draft, AS_OF);
@@ -336,6 +573,88 @@ class PolicyApplicabilityEvaluatorTest {
         assertThat(PolicyConfirmation.requiresResubmission(saved, review.result())).isTrue();
         var expired = new PolicyApplicabilityEvaluator(draft, AS_OF.plusMonths(1), AS_OF, 112);
         assertThat(PolicyConfirmation.requiresResubmission(saved, expired.result())).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void anEarlierChoiceBetweenOtherPoliciesCannotConfirmABackdatedOverlap(boolean retail) {
+        var verify = retail ? "SALES" : null;
+        var scenes = retail ? NATIONAL : null;
+        var scope = Scope.forGoods(retail ? "RETAIL" : "BILLION", "PDD", 8001L);
+        var action = retail ? Action.SELECT_RETAIL_POLICIES : Action.STACK_OR_CHOOSE;
+        var first = policy("81", 1, 5, verify, scenes, PDD);
+        var choice =
+                new Decision(
+                        scope,
+                        date(1, "00:00:00"),
+                        date(5, "23:59:59"),
+                        action,
+                        List.of(),
+                        List.of("81", "82"),
+                        List.of("82"));
+        var second =
+                policy("82", 1, 5, verify, scenes, PDD)
+                        .withConsent(new PolicyConsent(2, List.of(), List.of(choice)));
+        var ordinary = policy("83", 1, 5, verify, scenes, PDD);
+        var late =
+                ordinary.withLateSubmission(
+                        new PolicyLateSubmission(
+                                "补录", date(3, "09:00:00"), date(1, "00:00:00"), "9", "运营统筹人"));
+        var at = PolicyFormValidation.time(date(2, "12:00:00"));
+        for (var backdated : List.of(ordinary, late)) {
+            var point = new PolicyApplicabilityEvaluator(retail ? "RETAIL" : "BILLION", scope, at);
+            add(point, first);
+            add(point, second);
+            var submitted =
+                    backdated.lateSubmission() == null
+                            ? AS_OF
+                            : PolicyFormValidation.time(backdated.lateSubmission().submittedAt());
+            point.include(backdated, 83, submitted, at.plusDays(2));
+            assertThatThrownBy(() -> point.effectivePolicies(scope))
+                    .isInstanceOfSatisfying(
+                            ApiException.class,
+                            error ->
+                                    assertThat(error.getCode())
+                                            .isEqualTo("POLICY_RECONFIRM_REQUIRED"));
+        }
+    }
+
+    @Test
+    void retailStackDuringTheDayBeforeFilingEntersReviewAndReplaysBothPolicies() {
+        var filedStart = date(27, "00:00:00");
+        var submitted = PolicyFormValidation.time(date(28, "16:46:10"));
+        var approved = submitted.plusMinutes(5);
+        var earlier = policy("7", 27, 27, "SALES", NATIONAL, PDD);
+        var late =
+                policy("8", 27, 30, "SALES", LOCAL, PDD)
+                        .withLateSubmission(
+                                new PolicyLateSubmission(
+                                        "补录",
+                                        PolicyTimes.formatTime(submitted),
+                                        filedStart,
+                                        "9",
+                                        "统筹人"));
+        var preview = new PolicyApplicabilityEvaluator(late, submitted);
+        add(preview, earlier);
+        var consent = confirmSelection(preview, scope -> List.of("7", "8"));
+        assertThat(consent.decisions())
+                .singleElement()
+                .satisfies(
+                        decision -> {
+                            assertThat(decision.from()).isEqualTo(filedStart);
+                            assertThat(decision.through()).isEqualTo(date(27, "23:59:59"));
+                        });
+        var route = PolicyRouteSummary.from(preview.workflowSegments(consent, Map.of()), List.of());
+        assertThat(route.requiresProductReview()).isTrue();
+        var scope = Scope.forGoods("RETAIL", "PDD", 8001L);
+        var point =
+                new PolicyApplicabilityEvaluator(
+                        "RETAIL", scope, PolicyFormValidation.time(filedStart));
+        add(point, earlier);
+        point.include(late.withConsent(consent), 8, submitted, approved);
+        assertThat(point.effectivePolicies(scope))
+                .extracting(Policy::policyId)
+                .containsExactlyInAnyOrder("7", "8");
     }
 
     @Test
@@ -369,9 +688,6 @@ class PolicyApplicabilityEvaluatorTest {
                 new PolicyTimelineBuilder(
                         "RETAIL",
                         List.of("PDD"),
-                        81,
-                        "12GB",
-                        "256GB",
                         List.of(8001L),
                         PolicyFormValidation.time(date(24, "00:00:00")),
                         PolicyFormValidation.time(date(24, "23:59:59")),
@@ -398,9 +714,7 @@ class PolicyApplicabilityEvaluatorTest {
 
     @Test
     void timelineKeepsExcludedBillionRoundAndReplaysEveryChangeLikePointQueries() {
-        var scope =
-                new com.company.policy.vo.PolicyApplicability.Scope(
-                        "PDD", null, 81L, "12GB", "256GB");
+        var scope = Scope.forGoods("BILLION", "PDD", 8002L);
         var keepOld =
                 new Decision(
                         scope,
@@ -419,7 +733,7 @@ class PolicyApplicabilityEvaluatorTest {
                         List.of(),
                         List.of("201", "202"),
                         List.of("201", "202"));
-        var base = policy("201", 1, 20, null, List.of(), PDD);
+        var base = policy("201", 1, 20, null, List.of(), card("COMMON", "PDD", null, WHITE));
         var other =
                 policy("202", 10, 17, null, List.of(), card("SPECIFIED", "PDD", 0, WHITE))
                         .withConsent(new PolicyConsent(2, List.of(), List.of(keepOld, stack)));
@@ -429,9 +743,6 @@ class PolicyApplicabilityEvaluatorTest {
                 new PolicyTimelineBuilder(
                         "BILLION",
                         List.of("PDD"),
-                        81,
-                        "12GB",
-                        "256GB",
                         List.of(8001L, 8002L),
                         day,
                         day.plusHours(23),
@@ -439,7 +750,7 @@ class PolicyApplicabilityEvaluatorTest {
         timeline.include(base, 81, AS_OF.minusDays(2), AS_OF);
         timeline.include(other, 82, AS_OF.minusDays(1), AS_OF);
         var track = timeline.tracks().get(0);
-        assertThat(track.goodsIds()).isEmpty();
+        assertThat(track.goodsIds()).containsExactly("8002");
         assertThat(track.policies()).hasSize(2);
         assertThat(track.policies().get(1).selections().get(0).quantity()).isZero();
         assertThat(track.policies().get(1).policyThrough()).isEqualTo(date(17, "23:59:59"));
@@ -451,9 +762,6 @@ class PolicyApplicabilityEvaluatorTest {
                 new PolicyTimelineBuilder(
                         "BILLION",
                         List.of("PDD"),
-                        81,
-                        "12GB",
-                        "256GB",
                         List.of(8001L, 8002L),
                         day,
                         day.plusHours(23),
@@ -492,15 +800,7 @@ class PolicyApplicabilityEvaluatorTest {
                                                 List.of("201")))));
         var single =
                 new PolicyTimelineBuilder(
-                        "BILLION",
-                        List.of("PDD"),
-                        81,
-                        "12GB",
-                        "256GB",
-                        List.of(8001L, 8002L),
-                        day,
-                        day,
-                        clock);
+                        "BILLION", List.of("PDD"), List.of(8001L, 8002L), day, day, clock);
         single.include(base, 81, AS_OF.minusDays(2), AS_OF);
         single.include(onlyOld, 82, AS_OF.minusDays(1), AS_OF);
         assertThat(single.tracks().get(0).segments())
@@ -536,14 +836,11 @@ class PolicyApplicabilityEvaluatorTest {
                                     true)
                             .withConsent(original.consent());
             var frozen = codec.read(codec.write(verified));
-            // 零售此处仅计算黑色轨道，仍应拿到原卡两件的整组基数。
+            // 此处仅计算黑色轨道，仍应拿到原卡两件的整组基数。
             var builder =
                     new PolicyTimelineBuilder(
                             channel,
                             List.of("PDD"),
-                            81,
-                            "12GB",
-                            "256GB",
                             List.of(8001L),
                             clock.toLocalDate().atStartOfDay(),
                             clock,
@@ -551,7 +848,7 @@ class PolicyApplicabilityEvaluatorTest {
             builder.include(frozen, 10, AS_OF, AS_OF);
             var selection = builder.tracks().get(0).policies().get(0).selections().get(0);
             assertThat(selection.wholeConfigurationGoodsCount()).isEqualTo(2);
-            assertThat(selection.products()).hasSize(retail ? 1 : 2);
+            assertThat(selection.products()).hasSize(1);
         }
     }
 
@@ -564,9 +861,6 @@ class PolicyApplicabilityEvaluatorTest {
                 new PolicyTimelineBuilder(
                         "RETAIL",
                         List.of("PDD"),
-                        81,
-                        "12GB",
-                        "256GB",
                         List.of(8001L, 8002L),
                         clock.toLocalDate().atStartOfDay(),
                         clock,
@@ -574,6 +868,7 @@ class PolicyApplicabilityEvaluatorTest {
         timeline.include(shared, 10, AS_OF, AS_OF);
         var together = timeline.tracks().get(0);
         assertThat(together.goodsIds()).containsExactly("8001", "8002");
+        assertThat(together.policies().get(0).contentScene()).isFalse();
         assertThat(together.policies().get(0).selections().get(0).products()).hasSize(2);
         assertThat(together.policies().get(0).selections().get(0).wholeConfigurationGoodsCount())
                 .isNull();
@@ -585,11 +880,12 @@ class PolicyApplicabilityEvaluatorTest {
         assertThat(tracks).hasSize(2);
         assertThat(tracks.get(0).goodsIds()).containsExactly("8001");
         var periods = tracks.get(0).segments();
-        assertThat(periods.get(1).excludedAuditLogIds()).containsExactly("11");
-        assertThat(periods.get(1).endAt()).isEqualTo(date(11, "10:30:00"));
-        assertThat(periods.get(2).adoptedAuditLogIds()).containsExactly("11");
+        assertThat(periods).hasSize(2);
+        assertThat(periods.get(1).startAt()).isEqualTo(date(10, "00:00:00"));
+        assertThat(periods.get(1).adoptedAuditLogIds()).containsExactly("11");
+        assertThat(periods.get(1).excludedAuditLogIds()).containsExactly("10");
         var scope =
-                new com.company.policy.vo.PolicyApplicability.Scope("PDD", 8001L, null, null, null);
+                com.company.policy.vo.PolicyApplicability.Scope.forGoods("RETAIL", "PDD", 8001L);
         for (var part : periods) {
             var point =
                     new PolicyApplicabilityEvaluator(
@@ -608,15 +904,7 @@ class PolicyApplicabilityEvaluatorTest {
         var clock = PolicyFormValidation.time(date(23, "12:00:00"));
         var track =
                 new PolicyTimelineBuilder(
-                        "RETAIL",
-                        List.of("PDD"),
-                        81,
-                        "12GB",
-                        "256GB",
-                        List.of(8001L),
-                        query,
-                        query,
-                        clock);
+                        "RETAIL", List.of("PDD"), List.of(8001L), query, query, clock);
         var base = policy("1", 1, 20, "SALES", NATIONAL, PDD);
         var late = selectRetail(policy("2", 10, 12, "SALES", NATIONAL, PDD), base);
         track.include(base, 1, AS_OF, AS_OF);
@@ -631,7 +919,7 @@ class PolicyApplicabilityEvaluatorTest {
 
     @Test
     void confirmationAndWorkflowSplitAtDifferentApprovedRetailChoices() {
-        var scope = new Scope("PDD", 8001L, null, null, null);
+        var scope = Scope.forGoods("RETAIL", "PDD", 8001L);
         var oldDecisions =
                 List.of(
                         selection(scope, 10, 10, "302"),
@@ -717,50 +1005,51 @@ class PolicyApplicabilityEvaluatorTest {
     }
 
     @Test
-    void billionExecutionStacksAcrossColorsButDistinctGoodsIdsSkipProductReview() {
-        var scope = new Scope("PDD", null, 81L, "12GB", "256GB");
-        var oldDecision =
-                new Decision(
-                        scope,
-                        date(1, "00:00:00"),
-                        date(20, "23:59:59"),
-                        Action.STACK_OR_CHOOSE,
-                        List.of(),
-                        List.of("401", "402"),
-                        List.of("401"));
-        var trial =
-                new PolicyApplicabilityEvaluator(
-                        policy("403", 10, 15, null, null, card("SPECIFIED", "PDD", 0, WHITE)),
-                        AS_OF);
+    void billionDisjointGoodsAndPlatformsNeedNoChoice() {
+        var draft = policy("403", 10, 15, null, null, card("SPECIFIED", "PDD", 0, WHITE));
+        var trial = new PolicyApplicabilityEvaluator(draft, AS_OF);
         add(trial, policy("401", 1, 20, null, null, PDD));
-        add(
-                trial,
-                policy("402", 1, 20, null, null, PDD)
-                        .withConsent(new PolicyConsent(2, List.of(), List.of(oldDecision))));
+        add(trial, policy("402", 1, 20, null, null, card("COMMON", "JD", null, WHITE)));
         var preview = trial.result();
-        var confirmed =
-                PolicyConfirmation.confirm(
-                        preview,
-                        List.of(
-                                new PolicyDraftRequest.Choice(
-                                        scope, date(15, "23:59:59"), "STACK", null, null)));
+        assertThat(preview.scopes()).isEmpty();
+        assertThat(preview.canDirectSubmit()).isTrue();
+        var confirmed = PolicyConfirmation.confirm(preview, List.of());
         assertThat(trial.workflowSegments(confirmed, Map.of()))
+                .noneMatch(change -> change.requiresProductReview() || change.after().size() > 1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void billionWhiteChoiceOnlyChangesThatGoodsWhileBothPoliciesAreInEffect(boolean stack) {
+        var group = policy("401", 1, 20, null, null, card("COMMON", "PDD", null, BLACK, WHITE));
+        var single = policy("402", 10, 15, null, null, card("SPECIFIED", "PDD", 1, WHITE));
+        var trial = new PolicyApplicabilityEvaluator(single, AS_OF);
+        add(trial, group);
+        var selected = stack ? List.of("401", "402") : List.of("402");
+        var confirmed = confirmSelection(trial, scope -> selected);
+        assertThat(confirmed.decisions())
                 .singleElement()
                 .satisfies(
-                        c -> {
-                            assertThat(c.scope()).isEqualTo(scope);
-                            assertThat(c.before())
-                                    .extracting(Policy::policyId)
-                                    .containsExactly("401");
-                            assertThat(c.after())
-                                    .extracting(Policy::policyId)
-                                    .containsExactly("401", "403");
-                            assertThat(c.candidates())
-                                    .extracting(Policy::policyId)
-                                    .containsExactly("401", "403");
-                            assertThat(c.added().get(0).selections().get(0).quantity()).isZero();
-                            assertThat(c.requiresProductReview()).isFalse();
-                        });
+                        decision ->
+                                assertThat(decision.scope())
+                                        .isEqualTo(Scope.forGoods("BILLION", "PDD", 8002L)));
+        for (var day : List.of(12, 16)) {
+            for (long goodsId : List.of(8001L, 8002L, 8010L)) {
+                var scope = Scope.forGoods("BILLION", "PDD", goodsId);
+                var point =
+                        new PolicyApplicabilityEvaluator(
+                                "BILLION", scope, PolicyFormValidation.time(date(day, "00:00:00")));
+                add(point, group);
+                add(point, single.withConsent(confirmed));
+                var expected =
+                        goodsId == 8010L
+                                ? List.<String>of()
+                                : goodsId == 8002L && day == 12 ? selected : List.of("401");
+                assertThat(point.effectivePolicies(scope))
+                        .extracting(Policy::policyId)
+                        .containsExactlyInAnyOrderElementsOf(expected);
+            }
+        }
     }
 
     @ParameterizedTest(name = "{0}")
@@ -842,6 +1131,37 @@ class PolicyApplicabilityEvaluatorTest {
                         false));
     }
 
+    @ParameterizedTest
+    @CsvSource({"false,false,true", "true,false,false", "false,true,false", "true,true,false"})
+    void aSpecifiedRetailSkuNeedsReviewOnlyWhenBothOriginalConfigurationsContainJustThatSku(
+            boolean firstHasAnotherSku, boolean secondHasAnotherSku, boolean needsReview) {
+        var single = card("COMMON", "DEWU", null, BLACK);
+        var group = card("COMMON", "DEWU", null, BLACK, WHITE);
+        var first = policy("2", 1, 20, "SALES", BOTH, firstHasAnotherSku ? group : single);
+        var second = policy("4", 1, 20, "ACTIVATION", BOTH, secondHasAnotherSku ? group : single);
+        var previous = new PolicyApplicabilityEvaluator(second, AS_OF);
+        add(previous, first);
+        var approved = second.withConsent(confirmSelection(previous, scope -> List.of("2", "4")));
+
+        var current = policy("5", 5, 12, "SALES", NATIONAL, card("SPECIFIED", "DEWU", null, BLACK));
+        var trial = new PolicyApplicabilityEvaluator(current, AS_OF);
+        add(trial, first);
+        add(trial, approved);
+        var consent = confirmSelection(trial, scope -> List.of("2", "4", "5"));
+        var route = PolicyRouteSummary.from(trial.workflowSegments(consent, Map.of()), List.of());
+        assertThat(route.requiresProductReview()).isEqualTo(needsReview);
+        assertThat(route.changes())
+                .singleElement()
+                .satisfies(
+                        change -> {
+                            assertThat(change.scope())
+                                    .isEqualTo(Scope.forGoods("RETAIL", "DEWU", 8001L));
+                            assertThat(change.after())
+                                    .extracting(Policy::policyId)
+                                    .containsExactly("2", "4", "5");
+                        });
+    }
+
     @Test
     void kuaishouRoundsWithSixThreeAndFourSelectedGoodsRemainWithProcurement() {
         var black512 = new Target("81", "12GB", "512GB", "8101");
@@ -856,7 +1176,7 @@ class PolicyApplicabilityEvaluatorTest {
         var national = policy("14", start, end, "SALES", NATIONAL, three256);
         var earlier = new PolicyApplicabilityEvaluator(national, AS_OF);
         add(earlier, both);
-        var accepted = selectRetail(earlier, scope -> List.of("15", "14"));
+        var accepted = confirmSelection(earlier, scope -> List.of("15", "14"));
         var local =
                 policy(
                         "16",
@@ -872,7 +1192,7 @@ class PolicyApplicabilityEvaluatorTest {
         add(trial, both);
         add(trial, national.withConsent(accepted));
         var decided =
-                selectRetail(
+                confirmSelection(
                         trial,
                         scope ->
                                 scope.goodsId().equals(8102L)
@@ -913,11 +1233,11 @@ class PolicyApplicabilityEvaluatorTest {
                 policy("50", 10, 15, "SALES", BOTH, card("COMMON", "PDD", null, BLACK, WHITE));
         var trial = new PolicyApplicabilityEvaluator(current, AS_OF);
         add(trial, baseX);
-        add(trial, secondX.withConsent(selectRetail(pairX, s -> idsX)));
+        add(trial, secondX.withConsent(confirmSelection(pairX, s -> idsX)));
         add(trial, baseY);
-        add(trial, secondY.withConsent(selectRetail(pairY, s -> idsY)));
+        add(trial, secondY.withConsent(confirmSelection(pairY, s -> idsY)));
         var confirmation =
-                selectRetail(trial, scope -> scope.goodsId().equals(8001L) ? idsX : idsY);
+                confirmSelection(trial, scope -> scope.goodsId().equals(8001L) ? idsX : idsY);
         var changes = trial.workflowSegments(confirmation, Map.of());
         assertThat(changes)
                 .hasSize(2)
@@ -943,7 +1263,7 @@ class PolicyApplicabilityEvaluatorTest {
                         AS_OF);
         add(retail, policy("11", 1, 20, "SALES", NATIONAL, card("SPECIFIED", "PDD", 7, BLACK)));
         retail.workflowSegments(
-                selectRetail(retail, scope -> List.of("11", "12")), Map.of(), evaluation);
+                confirmSelection(retail, scope -> List.of("11", "12")), Map.of(), evaluation);
 
         var item = sameGoods ? BLACK : WHITE;
         var selected = card("SPECIFIED", "TAOBAO", 4, item);
@@ -963,7 +1283,7 @@ class PolicyApplicabilityEvaluatorTest {
         assertThat(route.triggerSegments()).isEqualTo(sameGoods ? 2 : 0);
     }
 
-    private static PolicyConsent selectRetail(
+    private static PolicyConsent confirmSelection(
             PolicyApplicabilityEvaluator evaluator, Function<Scope, List<String>> selected) {
         var preview = evaluator.result();
         return PolicyConfirmation.confirm(
@@ -983,7 +1303,7 @@ class PolicyApplicabilityEvaluatorTest {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void comparesOnlyTheChosenPoliciesAndRequiresAllOfThemToMatch(boolean chooseThird) {
-        var retailScope = new Scope("PDD", 8001L, null, null, null);
+        var retailScope = Scope.forGoods("RETAIL", "PDD", 8001L);
         var approved =
                 new Decision(
                         retailScope,
@@ -1031,7 +1351,7 @@ class PolicyApplicabilityEvaluatorTest {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void oneEligibleBillionCandidateSkipsProductReviewAfterConfirmation(boolean alreadyShortened) {
-        var scope = new Scope("PDD", null, 81L, "12GB", "256GB");
+        var scope = Scope.forGoods("BILLION", "PDD", 8001L);
         var target = new PolicyConsent.Target("401", "401", date(20, "23:59:59"));
         var cut = new PolicyConsent.EndAdjustment(target, date(9, "23:59:59"), "提前结束 A");
         var options =
@@ -1056,7 +1376,7 @@ class PolicyApplicabilityEvaluatorTest {
             trial.includeTimeChange(
                     401,
                     new PolicyEffectivePeriods.Change(
-                            1, false, through.plusSeconds(1), through, AS_OF, List.of()));
+                            1, "SHORTEN", through.plusSeconds(1), through, AS_OF, List.of()));
         }
         add(trial, policy("401", 1, 20, null, null, PDD));
         var acceptedA =
@@ -1100,7 +1420,7 @@ class PolicyApplicabilityEvaluatorTest {
 
     @Test
     void confirmedKeptStackNeedsReviewWhileKeepingOnlyOneAfterTheCutSkipsReview() {
-        var scope = new Scope("PDD", 8001L, null, null, null);
+        var scope = Scope.forGoods("RETAIL", "PDD", 8001L);
         var target = new PolicyConsent.Target("302", "302", date(14, "23:59:59"));
         var end = date(10, "18:00:00");
         var options =
@@ -1208,7 +1528,7 @@ class PolicyApplicabilityEvaluatorTest {
         trial.includeTimeChange(
                 301,
                 new PolicyEffectivePeriods.Change(
-                        1, false, shortened.plusSeconds(1), shortened, AS_OF, List.of()));
+                        1, "SHORTEN", shortened.plusSeconds(1), shortened, AS_OF, List.of()));
         trial.includeWorkflow(wrongColor, 301, AS_OF, AS_OF);
         assertThat(trial.result().canDirectSubmit()).isTrue();
     }
@@ -1242,7 +1562,7 @@ class PolicyApplicabilityEvaluatorTest {
     @ValueSource(booleans = {false, true})
     void samePolicyNumberOnlyCreatesAnotherConfirmationWhenAdoptionChanges(
             boolean changeSelection) {
-        var scope = new Scope("PDD", 8001L, null, null, null);
+        var scope = Scope.forGoods("RETAIL", "PDD", 8001L);
         var ids = List.of("24", "25");
         var groups =
                 List.of(
@@ -1269,7 +1589,7 @@ class PolicyApplicabilityEvaluatorTest {
         var extension =
                 new PolicyEffectivePeriods.Change(
                         1,
-                        true,
+                        "EXTEND",
                         PolicyFormValidation.time(next.from()),
                         PolicyFormValidation.time(next.through()),
                         AS_OF,
@@ -1306,7 +1626,7 @@ class PolicyApplicabilityEvaluatorTest {
     @ValueSource(booleans = {false, true})
     void proposedExtensionKeepsAnIndependentChoiceWhenOtherAdoptedPoliciesChange(
             boolean switchOtherPolicy) {
-        var scope = new Scope("PDD", 8001L, null, null, null);
+        var scope = Scope.forGoods("RETAIL", "PDD", 8001L);
         var first =
                 new Decision(
                         scope,
@@ -1353,24 +1673,24 @@ class PolicyApplicabilityEvaluatorTest {
                 .containsExactly(false, !switchOtherPolicy, false);
     }
 
-    @Test
-    void expiredRenewalKeepsItsGapAndOneSecondExtensionUsesTheOriginalRound() {
+    @ParameterizedTest
+    @ValueSource(ints = {1, 120})
+    void renewalHandledAtItsNewDeadlineRunsContinuouslyFromTheOriginalRound(int seconds) {
         var source = policy("24", 1, 10, "SALES", NATIONAL, PDD);
         var cutoff = PolicyFormValidation.time(date(10, "23:59:59"));
-        var resumed = cutoff.plusDays(2);
+        var resumed = cutoff.plusSeconds(1);
+        var extendedEnd = cutoff.plusSeconds(seconds);
         var renewal =
-                new PolicyEffectivePeriods.Change(1, true, resumed, resumed, resumed, List.of());
+                new PolicyEffectivePeriods.Change(
+                        1, "EXTEND", resumed, extendedEnd, extendedEnd, List.of());
         var timeline =
                 new PolicyTimelineBuilder(
                         "RETAIL",
                         List.of("PDD"),
-                        81,
-                        "12GB",
-                        "256GB",
                         List.of(8001L),
                         cutoff.minusDays(2),
-                        resumed.plusDays(1),
-                        resumed.plusDays(2));
+                        extendedEnd.plusDays(1),
+                        extendedEnd.plusDays(2));
         timeline.includeTimeChange(24, renewal);
         timeline.include(source, 24, AS_OF.minusDays(1), AS_OF);
         var track = timeline.tracks().get(0);
@@ -1381,34 +1701,35 @@ class PolicyApplicabilityEvaluatorTest {
                             assertThat(p.policyId()).isEqualTo("24");
                             assertThat(p.policyThrough()).isEqualTo(date(10, "23:59:59"));
                             assertThat(p.effectiveThrough())
-                                    .isEqualTo(PolicyApplicabilityEvaluator.time(resumed));
+                                    .isEqualTo(PolicyTimes.formatTime(extendedEnd));
                         });
-        assertThat(track.segments()).hasSize(2);
-        assertThat(track.segments().get(0).endAt())
-                .isEqualTo(PolicyApplicabilityEvaluator.time(cutoff.plusSeconds(1)));
-        assertThat(track.segments().get(1).startAt())
-                .isEqualTo(PolicyApplicabilityEvaluator.time(resumed));
-        assertThat(track.segments().get(1).endAt())
-                .isEqualTo(PolicyApplicabilityEvaluator.time(resumed.plusSeconds(1)));
-        var scope = new Scope("PDD", 8001L, null, null, null);
-        for (var second :
-                List.of(
-                        cutoff,
-                        cutoff.plusSeconds(1),
-                        resumed.minusSeconds(1),
-                        resumed,
-                        resumed.plusSeconds(1))) {
+        assertThat(track.segments())
+                .singleElement()
+                .satisfies(
+                        segment -> {
+                            assertThat(segment.adoptedAuditLogIds()).containsExactly("24");
+                            assertThat(segment.startAt()).isEqualTo(date(1, "00:00:00"));
+                            assertThat(segment.endAt())
+                                    .isEqualTo(PolicyTimes.formatTime(extendedEnd.plusSeconds(1)));
+                        });
+        var scope = Scope.forGoods("RETAIL", "PDD", 8001L);
+        for (var second : List.of(cutoff, resumed, extendedEnd.minusSeconds(1), extendedEnd)) {
             var point = new PolicyApplicabilityEvaluator("RETAIL", scope, second);
             point.includeTimeChange(24, renewal);
             add(point, source);
             assertThat(point.effectivePolicies(scope))
-                    .hasSize(second.equals(cutoff) || second.equals(resumed) ? 1 : 0);
+                    .extracting(Policy::policyId)
+                    .containsExactly("24");
         }
+        var after = new PolicyApplicabilityEvaluator("RETAIL", scope, extendedEnd.plusSeconds(1));
+        after.includeTimeChange(24, renewal);
+        add(after, source);
+        assertThat(after.effectivePolicies(scope)).isEmpty();
     }
 
     @Test
     void billionRenewalCanSelectOriginalEvenIfAPriorDecisionExcludedItsPreviousPeriod() {
-        var scope = new Scope("PDD", null, 81L, "12GB", "256GB");
+        var scope = Scope.forGoods("BILLION", "PDD", 8001L);
         var old =
                 new Decision(
                         scope,
@@ -1434,7 +1755,7 @@ class PolicyApplicabilityEvaluatorTest {
                 24,
                 new PolicyEffectivePeriods.Change(
                         1,
-                        false,
+                        "SHORTEN",
                         PolicyFormValidation.time(selected.from()),
                         PolicyFormValidation.time(selected.from()).minusSeconds(1),
                         AS_OF.minusDays(1),
@@ -1443,7 +1764,7 @@ class PolicyApplicabilityEvaluatorTest {
                 24,
                 new PolicyEffectivePeriods.Change(
                         2,
-                        true,
+                        "EXTEND",
                         PolicyFormValidation.time(selected.from()),
                         PolicyFormValidation.time(selected.through()),
                         AS_OF,
@@ -1463,10 +1784,7 @@ class PolicyApplicabilityEvaluatorTest {
     void sameSecondUsesWhichApprovalTheAdjustmentSawInsteadOfComparingIdsAcrossTables(
             String channel) {
         var retail = "RETAIL".equals(channel);
-        var scope =
-                retail
-                        ? new Scope("PDD", 8001L, null, null, null)
-                        : new Scope("PDD", null, 81L, "12GB", "256GB");
+        var scope = Scope.forGoods(channel, "PDD", 8001L);
         var action = retail ? Action.SELECT_RETAIL_POLICIES : Action.STACK_OR_CHOOSE;
         var verify = retail ? "SALES" : null;
         var scenes = retail ? NATIONAL : null;
@@ -1495,12 +1813,21 @@ class PolicyApplicabilityEvaluatorTest {
                     24,
                     new PolicyEffectivePeriods.Change(
                             changeId,
-                            true,
+                            "EXTEND",
                             PolicyFormValidation.time(start),
                             PolicyFormValidation.time(end),
                             AS_OF,
                             List.of(extensionChoice),
-                            java.util.Set.copyOf(earlier)));
+                            earlier.stream()
+                                    .map(
+                                            id ->
+                                                    new PolicyConsent.ComparedRound(
+                                                            id,
+                                                            1,
+                                                            id.equals("90")
+                                                                    ? Integer.toString(auditId)
+                                                                    : id))
+                                    .collect(java.util.stream.Collectors.toUnmodifiableSet())));
             add(point, policy("24", 1, 10, verify, scenes, PDD));
             add(point, policy("25", 1, 15, verify, scenes, PDD));
             point.include(
@@ -1517,7 +1844,7 @@ class PolicyApplicabilityEvaluatorTest {
 
     @Test
     void successiveAdjustmentsWithinOneSecondReplayTheirInsertionOrder() {
-        var scope = new Scope("PDD", 8001L, null, null, null);
+        var scope = Scope.forGoods("RETAIL", "PDD", 8001L);
         var at = PolicyFormValidation.time(date(10, "12:00:00"));
         var firstEnd = date(10, "23:59:59");
         var shorterEnd = date(9, "23:59:59");
@@ -1545,7 +1872,7 @@ class PolicyApplicabilityEvaluatorTest {
                 24,
                 new PolicyEffectivePeriods.Change(
                         1,
-                        true,
+                        "EXTEND",
                         PolicyFormValidation.time(priorChoice.from()),
                         PolicyFormValidation.time(firstEnd),
                         AS_OF,
@@ -1554,7 +1881,7 @@ class PolicyApplicabilityEvaluatorTest {
                 24,
                 new PolicyEffectivePeriods.Change(
                         2,
-                        false,
+                        "SHORTEN",
                         PolicyFormValidation.time(newChoice.from()),
                         PolicyFormValidation.time(shorterEnd),
                         AS_OF,
@@ -1563,7 +1890,7 @@ class PolicyApplicabilityEvaluatorTest {
                 24,
                 new PolicyEffectivePeriods.Change(
                         3,
-                        true,
+                        "EXTEND",
                         PolicyFormValidation.time(newChoice.from()),
                         PolicyFormValidation.time(end),
                         AS_OF,
@@ -1591,6 +1918,75 @@ class PolicyApplicabilityEvaluatorTest {
                                                 List.of(proposal.id())))
                         .toList();
         return proposal.withConsent(PolicyConfirmation.confirm(preview, choices));
+    }
+
+    @Test
+    void rejectedRetailRestoresTheSelectedSubsetAfterTimeAdvancesAndRechecksChangedScopes() {
+        var black = card("SPECIFIED", "PDD", 2, BLACK);
+        var white = card("SPECIFIED", "PDD", 3, WHITE);
+        var draft = policy("18", 10, 15, "SALES", BOTH, black, white);
+        var original = policy("15", 10, 15, "SALES", NATIONAL, black, white);
+        var first = new PolicyApplicabilityEvaluator(draft, AS_OF);
+        add(first, original);
+        var saved = draft.withConsent(confirmSelection(first, scope -> List.of(original.id())));
+
+        var later = LocalDateTime.parse("2026-11-11T15:22:31");
+        var review = new PolicyApplicabilityEvaluator(draft, later);
+        add(review, original);
+        var restored = PolicyConfirmation.restore(saved, draft, review.result());
+        assertThat(restored)
+                .hasSize(2)
+                .allSatisfy(
+                        choice -> {
+                            assertThat(choice.choice()).isEqualTo("SELECT");
+                            assertThat(choice.selectedPolicyIds()).containsExactly(original.id());
+                        });
+        var edited = policy("18", 10, 15, "SALES", BOTH, card("SPECIFIED", "PDD", 5, BLACK), white);
+        var shifted = policy("18", 11, 15, "SALES", BOTH, black, white);
+        var shiftedReview =
+                new PolicyApplicabilityEvaluator(
+                        shifted, PolicyFormValidation.time(shifted.form().startTime()));
+        add(shiftedReview, original);
+        assertThat(PolicyConfirmation.tokenRanges(shiftedReview.result()))
+                .isNotEqualTo(PolicyConfirmation.tokenRanges(first.result()));
+        assertThat(PolicyConfirmation.requiresResubmission(saved.consent(), shiftedReview.result()))
+                .isTrue();
+        assertThat(PolicyConfirmation.restore(saved, shifted, shiftedReview.result())).isEmpty();
+        var changedQuantity = new PolicyApplicabilityEvaluator(edited, later);
+        add(changedQuantity, original);
+        assertThat(PolicyConfirmation.restore(saved, edited, changedQuantity.result()))
+                .extracting(choice -> choice.scope().goodsId())
+                .containsExactly(8002L);
+
+        var extra = policy("16", 10, 15, "SALES", LOCAL, white);
+        add(review, extra);
+        assertThat(PolicyConfirmation.restore(saved, draft, review.result()))
+                .extracting(choice -> choice.scope().goodsId())
+                .containsExactly(8001L);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"9.0, 1", "8.00, 0", "0.00, 0"})
+    void restoringRejectedChoicesRechecksTheFiledPerUnitAmountCap(String cap, int restoredCount) {
+        var original = policy("15", 10, 15, "SALES", NATIONAL, PDD);
+        var draft = policy("18", 10, 15, "SALES", List.of(), ratioCard("9.00"));
+        var first = new PolicyApplicabilityEvaluator(draft, AS_OF);
+        add(first, original);
+        var saved = draft.withConsent(confirmSelection(first, scope -> List.of(draft.id())));
+        var edited = policy("18", 10, 15, "SALES", List.of(), ratioCard(cap));
+        var next = new PolicyApplicabilityEvaluator(edited, AS_OF);
+        add(next, original);
+        assertThat(PolicyConfirmation.restore(saved, edited, next.result())).hasSize(restoredCount);
+    }
+
+    private static Card ratioCard(String cap) {
+        return new Card(
+                PDD.key(),
+                PDD.cardType(),
+                PDD.followsOrderPlatforms(),
+                PDD.targets(),
+                List.of(new SubsidyPlan("plan", "RATIO", null, cap, "5.00", "RETAIL_PRICE")),
+                PDD.platformAssignments());
     }
 
     private static void add(PolicyApplicabilityEvaluator trial, Snapshot prior) {
@@ -1631,6 +2027,7 @@ class PolicyApplicabilityEvaluatorTest {
                         verify,
                         scenes,
                         verify == null ? null : false,
+                        verify == null ? null : false,
                         from,
                         through,
                         null,
@@ -1649,8 +2046,9 @@ class PolicyApplicabilityEvaluatorTest {
                                                 "2",
                                                 "Find",
                                                 t.spuId(),
-                                                "Find X8",
-                                                "标准版",
+                                                ULTIMATE.spuId().equals(t.spuId())
+                                                        ? "Find X8 至尊版"
+                                                        : "Find X8",
                                                 t.ram(),
                                                 t.rom(),
                                                 "Find X8",

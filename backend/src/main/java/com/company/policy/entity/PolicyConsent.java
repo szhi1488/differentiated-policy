@@ -1,10 +1,12 @@
 package com.company.policy.entity;
 
+import com.company.policy.common.api.TextOnly;
 import com.company.policy.dto.PolicyDraftRequest.Link;
 import com.company.policy.vo.PolicyApplicability.Action;
 import com.company.policy.vo.PolicyApplicability.Group;
 import com.company.policy.vo.PolicyApplicability.Scope;
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import java.util.List;
 
 /** 本轮提交时由服务端核验并冻结的范围和选择。直提轮次也保存版本和空分段。 */
@@ -28,7 +30,10 @@ public record PolicyConsent(
 
     /** 原政策、获批轮次和当前记录版本共同构成本次调整的核对依据。 */
     public record Target(
-            String policyId, String auditLogId, String previousEnd, Integer recordVersion) {
+            @JsonDeserialize(using = TextOnly.class) String policyId,
+            @JsonDeserialize(using = TextOnly.class) String auditLogId,
+            String previousEnd,
+            Integer recordVersion) {
         public Target(String policyId, String auditLogId, String previousEnd) {
             this(policyId, auditLogId, previousEnd, null);
         }

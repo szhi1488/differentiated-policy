@@ -2,19 +2,17 @@
 import { computed } from 'vue'
 import AppIcon from '../../components/AppIcon.vue'
 import { useFeishuQrLogin } from '../../composables/useFeishuQrLogin'
-import loginArtwork from './login-artwork.webp'
 
 const props = defineProps({
   client: Boolean,
   status: { type: String, required: true },
   message: { type: String, default: '' },
 })
-const emit = defineEmits(['authorize'])
+const emit = defineEmits(['authorize', 'retry-logout'])
 
 const { host, status: qrStatus, message: qrMessage, requesting, show, reset } = useFeishuQrLogin()
-const busy = computed(
-  () => ['loading', 'redirecting'].includes(props.status) || qrStatus.value === 'redirecting',
-)
+const sessionBusy = computed(() => ['loading', 'redirecting', 'signing-out'].includes(props.status))
+const busy = computed(() => sessionBusy.value || qrStatus.value === 'redirecting')
 const qrAction = computed(() => (qrStatus.value === 'idle' ? '显示飞书二维码' : '刷新二维码'))
 
 function authorize() {
@@ -25,22 +23,12 @@ function authorize() {
 
 <template>
   <main class="login-shell">
-    <header class="login-header workspace-brand">
-      <span class="logo-grid" aria-hidden="true">
-        <i></i>
-        <i></i>
-        <i></i>
-        <i></i>
-      </span>
+    <header class="login-header">
+      <AppIcon name="workspace-brand" :size="23" />
       <strong>电商运营平台</strong>
     </header>
 
     <div class="login-layout">
-      <picture class="login-artwork" aria-hidden="true">
-        <source media="(min-width: 900px)" :srcset="loginArtwork" />
-        <img alt="" width="720" height="540" />
-      </picture>
-
       <section class="login-card" aria-labelledby="login-title">
         <div class="login-icon"><AppIcon name="shield" :size="27" /></div>
         <h1 id="login-title">差异化政策管理</h1>
@@ -52,13 +40,16 @@ function authorize() {
           <p
             v-if="message && qrStatus === 'idle'"
             class="login-status"
-            :class="{ 'login-status--error': status === 'error' }"
+            :class="{ 'login-status--error': status === 'error' || status === 'logout-error' }"
             role="status"
           >
             {{ message }}
           </p>
 
-          <template v-if="!client && !['loading', 'redirecting'].includes(status)">
+          <el-button v-if="status === 'logout-error'" type="primary" @click="emit('retry-logout')">
+            重试退出
+          </el-button>
+          <template v-else-if="!client && !sessionBusy">
             <div v-if="qrStatus !== 'idle'" class="login-qr">
               <div
                 v-show="qrStatus === 'loading' || qrStatus === 'waiting'"
@@ -97,57 +88,46 @@ function authorize() {
   min-height: 100dvh;
   display: grid;
   grid-template-rows: auto 1fr;
-  padding: 36px clamp(24px, 6vw, 96px) 56px;
-  background:
-    radial-gradient(ellipse at 20% 64%, #c6d9ff 0%, transparent 52%),
-    radial-gradient(ellipse at 88% 12%, #dce6ff 0%, transparent 44%),
-    linear-gradient(150deg, #eaf0ff, #f5f8ff 76%);
+  background: var(--erp-subtle);
 }
 .login-header {
-  padding: 0;
-  align-self: start;
-  gap: 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 54px;
+  padding-inline: clamp(16px, 4vw, 56px);
+  color: #fff;
+  background: #172b43;
 }
 .login-header strong {
-  font-size: 17px;
+  font-size: 15px;
 }
 .login-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1.2fr) minmax(330px, 1fr);
-  align-items: center;
-  gap: clamp(28px, 5vw, 78px);
-  width: min(1160px, 100%);
-  margin: 28px auto 0;
-}
-.login-artwork img {
-  display: block;
-  width: 100%;
-  height: auto;
+  place-items: center;
+  padding: 24px 12px;
 }
 .login-card {
-  padding: 40px clamp(22px, 3.5vw, 48px) 32px;
-  border: 1px solid #fff;
-  border-radius: 24px;
-  background: #fffffffa;
-  box-shadow:
-    0 20px 64px #244f9c16,
-    0 2px 10px #244f9c0b;
+  width: min(420px, 100%);
+  padding: 32px;
+  border: 1px solid var(--erp-border);
+  border-radius: var(--erp-panel-radius);
+  background: white;
   text-align: center;
 }
 .login-icon {
   display: grid;
   place-items: center;
-  width: 56px;
-  height: 56px;
-  margin: 0 auto 20px;
-  border-radius: 17px;
-  background: linear-gradient(145deg, #518fff, #1c61ed);
-  box-shadow: 0 8px 16px #2c6ae137;
-  color: #fff;
+  width: 44px;
+  height: 44px;
+  margin: 0 auto 16px;
+  border-radius: 6px;
+  background: #edf2fa;
+  color: var(--erp-primary);
 }
 .login-card h1 {
   color: #142745;
-  font-size: clamp(24px, 2.6vw, 32px);
+  font-size: 24px;
   line-height: 1.35;
 }
 .login-description {
@@ -162,15 +142,15 @@ function authorize() {
 }
 .login-actions .el-button {
   width: 100%;
-  min-height: 46px;
+  min-height: 40px;
   margin: 0;
-  border-radius: 9px;
+  border-radius: 4px;
   font-size: 14px;
   font-weight: 600;
 }
 .login-actions .el-button--primary {
-  --el-button-bg-color: #2467ed;
-  --el-button-border-color: #2467ed;
+  --el-button-bg-color: var(--erp-primary);
+  --el-button-border-color: var(--erp-primary);
   --el-button-hover-bg-color: #1b56cd;
   --el-button-hover-border-color: #1b56cd;
 }
@@ -200,28 +180,9 @@ function authorize() {
   font-size: 12px;
   line-height: 1.6;
 }
-@media (max-width: 899px) {
-  .login-layout {
-    grid-template-columns: minmax(0, 1fr);
-    width: min(460px, 100%);
-  }
-  .login-artwork {
-    display: none;
-  }
-}
 @media (max-width: 480px) {
-  .login-shell {
-    padding: 24px 12px 32px;
-  }
-  .login-header {
-    margin-inline: 8px;
-  }
   .login-card {
-    padding: 28px 14px 24px;
-    border-radius: 20px;
-  }
-  .login-actions {
-    margin-top: 22px;
+    padding: 24px 12px;
   }
 }
 </style>

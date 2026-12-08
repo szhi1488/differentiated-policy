@@ -132,6 +132,22 @@ class UserRoleControllerTest {
     }
 
     @Test
+    void rejectsEmptyAndMultipleRoleChangesWithoutWriting() throws Exception {
+        var before = jdbc.queryForMap("SELECT * FROM user_info WHERE id=2");
+        for (var roleCodes :
+                List.of(
+                        List.<String>of(),
+                        List.of("OPERATIONS", "ADMIN"),
+                        List.of("OPERATIONS", "OPERATIONS"))) {
+            mvc.perform(change(admin, "2", roleCodes, 1))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("USER_ROLE_INVALID_REQUEST"));
+            assertThat(role(2)).isEqualTo("OPERATIONS");
+            assertThat(jdbc.queryForMap("SELECT * FROM user_info WHERE id=2")).isEqualTo(before);
+        }
+    }
+
+    @Test
     void disabledTargetKeepsDisabledFlagAndIsNotCountedAsEnabledAdmin() throws Exception {
         mvc.perform(change(admin, "4", "ADMIN", 1))
                 .andExpect(status().isOk())
@@ -400,12 +416,24 @@ class UserRoleControllerTest {
 
     private MockHttpServletRequestBuilder change(
             MockHttpSession session, String id, String role, int expectedVersion) throws Exception {
+        return change(session, id, List.of(role), expectedVersion);
+    }
+
+    private MockHttpServletRequestBuilder change(
+            MockHttpSession session, String id, List<String> roleCodes, int expectedVersion)
+            throws Exception {
         return patch(PATH + "/" + id + "/roles")
                 .session(session)
                 .header("Origin", "http://localhost:5173")
                 .header("X-Policy-Request", "1")
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(body(role, expectedVersion));
+                .content(
+                        json.writeValueAsBytes(
+                                Map.of(
+                                        "roleCodes",
+                                        roleCodes,
+                                        "expectedVersion",
+                                        expectedVersion)));
     }
 
     private String body(String role, int expectedVersion) throws Exception {

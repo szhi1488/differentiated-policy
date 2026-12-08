@@ -6,13 +6,11 @@ import WorkspaceTopbar from './components/WorkspaceTopbar.vue'
 import { visibleGroups, homePage, canOpen } from '../constants/navigation'
 import { useWorkspaceSidebar } from './use-workspace-sidebar'
 import './workspace-navigation.css'
-import PolicyBanner from './components/PolicyBanner.vue'
-import './applicant-layout.css'
-import './admin-layout.css'
 
 import { useWorkspacePolicyForm } from '../composables/useWorkspacePolicyForm'
 import { roleLabels } from '../constants/users'
 const props = defineProps({ user: { type: Object, required: true } })
+const emit = defineEmits(['logout'])
 const applicationRoute = canOpen(props.user, 'apply') ? useWorkspacePolicyForm() : null
 const navGroups = computed(() => visibleGroups(props.user))
 function location(name) {
@@ -20,7 +18,7 @@ function location(name) {
 }
 const route = useRoute()
 const router = useRouter()
-const { collapsed, menuOpen, expanded, toggle } = useWorkspaceSidebar(600)
+const { collapsed, menuOpen, expanded, sidebar, toggle } = useWorkspaceSidebar(600)
 const openGroups = reactive({})
 provide('modelSubsidyLastQuery', ref(null))
 watch(
@@ -41,12 +39,9 @@ watch(
 </script>
 
 <template>
-  <div
-    class="admin-workspace"
-    :class="{ 'is-sidebar-collapsed': collapsed }"
-    @keydown.esc="menuOpen = false"
-  >
+  <div class="admin-workspace" :class="{ 'is-sidebar-collapsed': collapsed }">
     <aside
+      ref="sidebar"
       id="admin-sidebar"
       class="admin-sidebar workspace-sidebar"
       :class="{ 'is-open': menuOpen }"
@@ -74,6 +69,7 @@ watch(
               v-for="link in group.links"
               :key="link.name"
               :to="location(link.name)"
+              :aria-current="(route.meta.menu || route.name) === link.name ? 'page' : undefined"
               class="workspace-nav-item"
               :class="{ 'is-active': (route.meta.menu || route.name) === link.name }"
               @click="menuOpen = false"
@@ -87,12 +83,12 @@ watch(
 
     <button
       v-if="menuOpen"
-      class="admin-menu-mask"
+      class="workspace-menu-mask"
       aria-label="关闭导航"
       @click="menuOpen = false"
     ></button>
 
-    <div class="admin-body">
+    <div class="admin-body" :inert="menuOpen">
       <WorkspaceTopbar
         :user="user"
         :groups="navGroups"
@@ -101,10 +97,10 @@ watch(
         :menu-expanded="expanded"
         @toggle-menu="toggle"
         @navigate="(name) => router.push(location(name))"
+        @logout="emit('logout')"
       />
       <div class="workspace-content-background">
         <main class="admin-content">
-          <PolicyBanner v-if="route.name === 'apply' || route.name === 'submissions'" />
           <router-view />
         </main>
       </div>

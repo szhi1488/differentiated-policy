@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import { useAttachments } from './useAttachments'
 import { usePolicyDraft } from './usePolicyDraft'
 import { confirmPolicyAction } from './confirm-policy-action'
@@ -16,6 +16,10 @@ import {
 /** 维护当前页面的表单状态，不承担服务端提交、权限判断或政策生效计算。 */
 export function usePolicyForm(assigned, confirm = confirmPolicyAction, refreshPlatforms) {
   const form = ref(createForm())
+  const goodsOptionsCache = shallowRef(new Map())
+  watch(form, () => {
+    goodsOptionsCache.value = new Map()
+  })
   const confirming = ref(false)
   const attachments = useAttachments({
     onChange: (values) => {
@@ -71,10 +75,16 @@ export function usePolicyForm(assigned, confirm = confirmPolicyAction, refreshPl
     if (channel === form.value.channel) {
       return true
     }
+    const { scenes } = form.value
+    const changedScenes =
+      Array.isArray(scenes) && (scenes.length !== 1 || scenes[0] !== 'NATIONAL_SUB')
     if (
-      (form.value.platforms.length || form.value.cards.length) &&
+      (form.value.platforms.length ||
+        form.value.cards.length ||
+        changedScenes ||
+        form.value.contentScene === true) &&
       !(await confirmed(() =>
-        confirm('切换渠道会清除已选平台及对应机型明细，是否继续？', {
+        confirm('切换渠道会清除已选平台、机型明细和渠道专属选项，是否继续？', {
           confirmButtonText: '确认切换',
           cancelButtonText: '保留内容',
         }),
@@ -267,9 +277,16 @@ export function usePolicyForm(assigned, confirm = confirmPolicyAction, refreshPl
       return
     }
     if (
-      ['verifyType', 'scenes', 'estimated', 'startTime', 'endTime', 'remark', 'links'].includes(
-        field,
-      )
+      [
+        'verifyType',
+        'scenes',
+        'estimated',
+        'contentScene',
+        'startTime',
+        'endTime',
+        'remark',
+        'links',
+      ].includes(field)
     ) {
       form.value[field] = value
     }
@@ -331,7 +348,7 @@ export function usePolicyForm(assigned, confirm = confirmPolicyAction, refreshPl
       changeSubsidy(subsidy, value)
     } else {
       const fields =
-        subsidy.mode === 'FIXED' ? ['fixedAmount', 'maxAmount'] : ['ratio', 'priceBase']
+        subsidy.mode === 'FIXED' ? ['fixedAmount'] : ['ratio', 'maxAmount', 'priceBase']
       if (fields.includes(field)) {
         subsidy[field] = value
       }
@@ -408,22 +425,6 @@ export function usePolicyForm(assigned, confirm = confirmPolicyAction, refreshPl
     }
   }
 
-  async function reloadDraft(id, force = true, revisionRound, signal) {
-    if (
-      persistence.conflict.value &&
-      (!revisionRound || force) &&
-      !(await confirmed(() =>
-        confirm('读取服务端版本会替换当前填写内容，是否继续？', {
-          confirmButtonText: '读取服务端版本',
-          cancelButtonText: '保留内容',
-        }),
-      ))
-    ) {
-      return
-    }
-    return persistence.load(id, force, revisionRound, signal)
-  }
-
   async function preparePolicyEdit(id, recordVersion) {
     if (persistence.busy.value || confirming.value) {
       return false
@@ -431,9 +432,8 @@ export function usePolicyForm(assigned, confirm = confirmPolicyAction, refreshPl
     const current = persistence.record.value
     if (
       current?.id === id &&
-      current.recordVersion === recordVersion &&
-      !persistence.conflict.value &&
-      !persistence.loadError.value
+      (persistence.conflict.value ||
+        (current.recordVersion === recordVersion && !persistence.loadError.value))
     ) {
       return true
     }
@@ -475,11 +475,12 @@ export function usePolicyForm(assigned, confirm = confirmPolicyAction, refreshPl
 
   return {
     ...persistence,
-    reloadDraft,
+    reloadDraft: persistence.load,
     preparePolicyEdit,
     confirmPolicyReplacement,
     deleteDraft,
     form,
+    goodsOptionsCache,
     files,
     attachmentNotice,
     retryFile: (id) => {

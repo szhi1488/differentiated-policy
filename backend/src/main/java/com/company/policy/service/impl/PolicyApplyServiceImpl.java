@@ -2,62 +2,54 @@ package com.company.policy.service.impl;
 
 import static com.company.policy.support.policy.PolicyFormValidation.entries;
 import static com.company.policy.support.policy.PolicyFormValidation.invalid;
+import static com.company.policy.support.policy.PolicyTimes.formatTime;
 
 import com.company.policy.common.exception.ApiException;
 import com.company.policy.dto.CatalogGoodsQuery.Configuration;
 import com.company.policy.dto.ChannelPlatform;
 import com.company.policy.dto.PolicyDraftRequest;
-import com.company.policy.dto.PolicyDraftRequest.GoodsForm;
-import com.company.policy.dto.PolicyDraftRequest.Link;
 import com.company.policy.dto.PolicyDraftRequest.Target;
-import com.company.policy.dto.PolicyListQuery;
 import com.company.policy.dto.PolicyTimelineQuery;
 import com.company.policy.entity.PolicyApply;
-import com.company.policy.entity.PolicyAuditLog;
 import com.company.policy.entity.PolicyConsent;
 import com.company.policy.entity.PolicyConsent.EndAdjustment;
+import com.company.policy.entity.PolicyLateSubmission;
 import com.company.policy.entity.UserInfo;
 import com.company.policy.mapper.CatalogGoodsMapper;
 import com.company.policy.mapper.PlatformPolicyMapper;
 import com.company.policy.mapper.PolicyApplyMapper;
 import com.company.policy.mapper.PolicyApplyMapper.DetailLine;
+import com.company.policy.mapper.PolicyPurchaseReviewMapper;
 import com.company.policy.mapper.UserPlatformMapper;
 import com.company.policy.service.AttachmentService;
 import com.company.policy.service.CatalogAccess;
 import com.company.policy.service.PolicyApplyService;
 import com.company.policy.service.PolicyCoverageService;
+import com.company.policy.service.PolicyReviewNotifications;
+import com.company.policy.service.PolicyReviewSettingsService;
 import com.company.policy.service.PolicyReviewWorkflow;
 import com.company.policy.support.policy.PolicyConfirmation;
 import com.company.policy.support.policy.PolicyFormValidation;
-import com.company.policy.support.policy.PolicyScenes;
+import com.company.policy.support.policy.PolicyNumber;
 import com.company.policy.support.policy.PolicySnapshotCodec;
+import com.company.policy.support.policy.PolicyTimes;
 import com.company.policy.vo.ApplicantCatalogResponse;
 import com.company.policy.vo.CurrentUserResponse;
 import com.company.policy.vo.PolicyApplicability;
 import com.company.policy.vo.PolicyResponse;
-import com.company.policy.vo.PolicyResponse.AuditDetail;
-import com.company.policy.vo.PolicyResponse.AuditSummary;
-import com.company.policy.vo.PolicyResponse.Detail;
-import com.company.policy.vo.PolicyResponse.Page;
 import com.company.policy.vo.PolicyResponse.Snapshot;
 import com.company.policy.vo.PolicyResponse.SubmissionPreview;
-import com.company.policy.vo.PolicyResponse.Summary;
 import com.company.policy.vo.PolicySubsidyTimeline;
 import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
-import java.time.ZoneId;
-import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
@@ -67,9 +59,6 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Service
 class PolicyApplyServiceImpl implements PolicyApplyService {
-    private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
-    private static final Set<String> STATUSES = Set.of("DRAFT", "PENDING", "APPROVED", "REJECTED");
-    private static final Set<String> PERSPECTIVES = Set.of("RETAIL", "BILLION");
     private final PolicyCoverageService coverage;
     private final PolicyReviewWorkflow workflow;
     private final CatalogAccess access;
@@ -80,8 +69,11 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
     private final ObjectMapper json;
     private final PolicySnapshotCodec snapshots;
     private final AttachmentService attachments;
-    private final PolicyTimeHistory history;
-    private final PolicyReviewProgressReader progress;
+    private final PolicyDraftReader drafts;
+    private final PolicyReviewSettingsService reviewSettings;
+    private final PolicyPurchaseReviewMapper reviews;
+    private final PolicyReviewNotifications notifications;
+    private final PolicyTimes policyTimes;
 
     PolicyApplyServiceImpl(
             PolicyCoverageService coverage,
@@ -93,12 +85,18 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
             PolicySnapshotCodec snapshots,
             AttachmentService attachments,
             PolicyReviewWorkflow workflow,
-            PolicyTimeHistory history,
+            PolicyDraftReader drafts,
             PlatformPolicyMapper sharedPolicies,
-            PolicyReviewProgressReader progress) {
-        this.progress = progress;
+            PolicyReviewSettingsService reviewSettings,
+            PolicyPurchaseReviewMapper reviews,
+            PolicyReviewNotifications notifications,
+            PolicyTimes policyTimes) {
+        this.policyTimes = policyTimes;
+        this.reviews = reviews;
+        this.notifications = notifications;
+        this.reviewSettings = reviewSettings;
         this.sharedPolicies = sharedPolicies;
-        this.history = history;
+        this.drafts = drafts;
         this.coverage = coverage;
         this.workflow = workflow;
         this.access = access;
@@ -119,10 +117,11 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
             throw invalid("首次保存草稿时请省略记录版本。");
         }
         var form = PolicyFormValidation.validate(request, false);
-        requirePlatforms(owner, form, true);
+        lockAndCheckPlatforms(owner, form);
         var entry = newDraft(owner, requestKey, form, session);
         try {
-            checkUpdated(policies.insert(entry, now()));
+            checkUpdated(policies.insert(entry, policyTimes.now()));
+            requireSubmissionScope(owner, form, policyTimes.now());
             return response(entry);
         } catch (DuplicateKeyException error) {
             var saved =
@@ -131,7 +130,7 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
                     && saved != null
                     && "DRAFT".equals(saved.getStatus())
                     && saved.getRecordVersion() == 1
-                    && readForm(entry).equals(readForm(saved))) {
+                    && drafts.readForm(entry).equals(drafts.readForm(saved))) {
                 return response(saved);
             }
             throw conflict("POLICY_CREATE_CONFLICT", "创建标识已使用，请核对原申请后继续。");
@@ -159,13 +158,14 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public PolicyResponse save(CurrentUserResponse session, long id, PolicyDraftRequest request) {
         var owner = access.requireApplicant(session);
-        var entry = owned(owner, id);
+        var entry = drafts.owned(owner, id);
         checkEditable(entry, request.recordVersion());
         var form = PolicyFormValidation.validate(request, false);
-        requirePlatforms(owner, form, true);
+        lockAndCheckPlatforms(owner, form);
         writeForm(entry, form);
         entry.setAttachmentUrls(encode(attachments.bind(form.attachmentInfo(), session)));
-        checkUpdated(policies.updateDraft(entry, now()));
+        checkUpdated(policies.updateDraft(entry, policyTimes.now()));
+        requireSubmissionScope(owner, form, policyTimes.now());
         entry.setRecordVersion(entry.getRecordVersion() + 1);
         return response(entry);
     }
@@ -173,7 +173,7 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
     @Override
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public void deleteDraft(CurrentUserResponse session, long id, Integer recordVersion) {
-        var entry = owned(access.requireApplicant(session), id);
+        var entry = drafts.owned(access.requireApplicant(session), id);
         if (!"DRAFT".equals(entry.getStatus()) || entry.getCurrentVersion() != 0) {
             throw conflict("POLICY_STATE_CONFLICT", "只能删除本人尚未提交的草稿。");
         }
@@ -196,14 +196,38 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
             CurrentUserResponse session, long id, PolicyDraftRequest.AdjustmentPreview request) {
         var recordVersion = request.recordVersion();
         var owner = access.requireApplicant(session);
-        var entry = owned(owner, id);
+        var entry = drafts.owned(owner, id);
         checkEditable(entry, recordVersion);
-        var prepared = prepareSubmission(owner, entry, request.endAdjustments(), false);
-        var asOf = now();
+        var asOf = policyTimes.now();
+        var form = submissionForm(entry);
+        requireSubmissionScope(owner, form, asOf);
+        var prepared = prepare(entry, form, PolicyDraftReader.targetIds(form));
         var preview = withAdjustments(prepared.snapshot(), request.endAdjustments(), session);
         var result = coverage.applicability(entry, preview, asOf);
+        var late =
+                lateAt(entry, asOf)
+                        ? new PolicyResponse.LatePreview(
+                                true,
+                                reviewSettings.lateRecipient(entry.getTenantKey()) != null,
+                                asOf.isAfter(entry.getEndTime()))
+                        : null;
+        var restored =
+                entry.getCurrentVersion() > 0 && !result.scopes().isEmpty()
+                        ? PolicyConfirmation.restore(
+                                snapshots.read(
+                                        policies.findSnapshot(
+                                                id,
+                                                entry.getTenantKey(),
+                                                entry.getCurrentVersion())),
+                                preview,
+                                result)
+                        : List.<PolicyDraftRequest.Choice>of();
         return new SubmissionPreview(
-                prepared.snapshot(), confirmationToken(entry, preview, result), result);
+                prepared.snapshot(),
+                confirmationToken(entry, preview, result),
+                result,
+                late,
+                restored);
     }
 
     @Override
@@ -212,13 +236,21 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
             CurrentUserResponse session, long id, PolicyDraftRequest.Submission request) {
         var recordVersion = request.recordVersion();
         var owner = access.requireApplicant(session);
-        var entry = owned(owner, id);
+        var entry = drafts.owned(owner, id);
         checkEditable(entry, recordVersion);
         workflow.lockForSubmission(entry);
-        var prepared = prepareSubmission(owner, entry, request.endAdjustments(), true);
-        var now = now();
+        var prepared = prepareSubmissionForWrite(owner, entry, request.endAdjustments());
+        if (policies.lockEditableForSubmission(entry) == null) throw versionConflict();
+        var now = policyTimes.now();
+        // 等待商品、机型或申请行锁期间可能已过替班截止秒。
+        requireSubmissionScope(owner, prepared.snapshot().form(), now);
         var proposal = withAdjustments(prepared.snapshot(), request.endAdjustments(), session);
         var result = coverage.applicability(entry, proposal, now);
+        // 此处已锁定审核设置；预览后跨过开始时刻或变更知会人均在本次正式提交重新核对。
+        if (lateAt(entry, now)) {
+            proposal =
+                    proposal.withLateSubmission(lateSubmission(entry, request.lateReason(), now));
+        }
         var token = request.confirmationToken();
         if (token != null && !confirmationToken(entry, proposal, result).equals(token)) {
             throw conflict("POLICY_COVERAGE_CHANGED", "适用范围已变化，请重新预览并核对本次组合。");
@@ -261,6 +293,8 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
             }
         }
         var stage = workflow.submitted(entry, snapshot, now);
+        // 重提关闭上一轮的修改待办也可能等待行锁，超时则连同新轮和通知一起回滚。
+        requireSubmissionScope(owner, snapshot.form(), policyTimes.now());
         entry.setStatus("PENDING");
         entry.setRecordVersion(entry.getRecordVersion() + 1);
         entry.setCurrentVersion(version);
@@ -268,7 +302,50 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
     }
 
     @Override
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public PolicyResponse withdraw(
+            CurrentUserResponse session, long id, PolicyDraftRequest.Withdrawal request) {
+        var owner = access.requireApplicant(session);
+        var tenant = owner.getTenantKey();
+        // 与两级审核共用账号、申请、当前轮次的加锁顺序。锁后重新核验运营资格和实际签署。
+        if (platforms.lockActiveAccount(tenant, owner.getId()) == null) throw withdrawalForbidden();
+        var actorName = policies.withdrawalActor(tenant, owner.getId());
+        if (actorName == null) throw withdrawalForbidden();
+        var entry = drafts.owned(owner, id);
+        checkVersion(entry, request.recordVersion());
+        var version = request.submissionVersion();
+        if (version == null || version < 1) throw invalid("请提供有效的提交轮次。");
+        if (entry.getCurrentVersion() != version) throw versionConflict();
+        if (!"PENDING".equals(entry.getStatus()))
+            throw conflict("POLICY_STATE_CONFLICT", "仅待审核的申请可以撤回。");
+        var reason = PolicyFormValidation.trimReviewText(request.reason());
+        if (reason.codePointCount(0, reason.length()) > 512) throw invalid("撤回原因最多 512 字。");
+        if (reviews.lockPending(tenant, id, version, entry.getRecordVersion()) == null)
+            throw versionConflict();
+        var stage = reviews.lockStage(tenant, id, version);
+        var at = policyTimes.now();
+        if (!("PRODUCT_REVIEW".equals(stage) || "PURCHASE_REVIEW".equals(stage))
+                || policies.withdrawAudit(entry, actorName, reason.isEmpty() ? null : reason, at)
+                        != 1) throw conflict("POLICY_WITHDRAW_UNAVAILABLE", "本轮已办理，无法撤回。");
+        checkUpdated(policies.markWithdrawn(entry, at));
+        checkUpdated(reviews.advance(tenant, id, version, stage, "FINISHED"));
+        notifications.withdrawn(tenant, id, version, at);
+        policies.removeOpenAssignments(tenant, id, version);
+        entry.setStatus("WITHDRAWN");
+        entry.setRecordVersion(entry.getRecordVersion() + 1);
+        return response(entry);
+    }
+
+    private static ApiException withdrawalForbidden() {
+        return new ApiException(HttpStatus.FORBIDDEN, "POLICY_ACCESS_DENIED", "只有在岗运营可撤回本人申请。");
+    }
+
+    @Override
     public List<ChannelPlatform> assignedPlatforms(CurrentUserResponse session, String usage) {
+        if ("SHARED".equals(usage)) {
+            var reader = access.requirePermission(session, "policy.read.platform_submitted");
+            return sharedPolicies.readablePlatforms(reader.getTenantKey(), reader.getId());
+        }
         if ("READ".equals(usage)) {
             var member = access.requireActive(session);
             if (!access.hasPermission(member, "subsidy.read.platform")) {
@@ -276,9 +353,9 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
             }
             return platforms.memberships(member.getTenantKey(), member.getId());
         }
-        if (!"SUBMIT".equals(usage)) throw invalid("平台范围须为 SUBMIT 或 READ。");
+        if (!"SUBMIT".equals(usage)) throw invalid("平台用途须为 SUBMIT、READ 或 SHARED。");
         var owner = access.requireApplicant(session);
-        return platforms.assigned(owner.getTenantKey(), owner.getId());
+        return platforms.effectiveAssigned(owner.getTenantKey(), owner.getId(), policyTimes.now());
     }
 
     @Override
@@ -299,41 +376,53 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
                 owner.getTenantKey(), query, scopes, access.subsidyBrandNames(owner));
     }
 
-    private void requirePlatforms(UserInfo owner, PolicyDraftRequest form, boolean writing) {
+    private void lockAndCheckPlatforms(UserInfo owner, PolicyDraftRequest form) {
         String tenant = owner.getTenantKey();
         long id = owner.getId();
-        // 与分工和账号状态更新共用用户行锁，移交与写入按取得锁的顺序生效。
-        if ((writing && platforms.lockApplicant(tenant, id) == null)
-                || !platforms
-                        .assigned(tenant, id)
-                        .containsAll(
-                                entries(form.selectedPlatforms()).stream()
-                                        .map(code -> new ChannelPlatform(form.perspective(), code))
-                                        .toList())) {
+        if (platforms.lockApplicant(tenant, id) == null) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "POLICY_ACCESS_DENIED", "当前账号已无政策填报权限。");
+        }
+        // 和分工管理及采购终审同序，先账号、再按平台编码锁定团队。
+        var selected = entries(form.selectedPlatforms());
+        if (!selected.isEmpty())
+            platforms.lockSubmissionTeams(tenant, form.perspective(), selected);
+        requireSubmissionScope(owner, form, policyTimes.now());
+    }
+
+    private void requireSubmissionScope(UserInfo owner, PolicyDraftRequest form, LocalDateTime at) {
+        var selected = entries(form.selectedPlatforms());
+        if (selected.isEmpty()) return;
+        var allowed = platforms.effectiveAssigned(owner.getTenantKey(), owner.getId(), at);
+        if (!allowed.containsAll(
+                selected.stream()
+                        .map(code -> new ChannelPlatform(form.perspective(), code))
+                        .toList())) {
             throw new ApiException(
-                    HttpStatus.FORBIDDEN, "POLICY_PLATFORM_FORBIDDEN", "负责平台已变化，请核对当前渠道并移除未分配的平台。");
+                    HttpStatus.FORBIDDEN, "POLICY_PLATFORM_FORBIDDEN", "平台分工或替班时段已变化，请核对本次填报的平台。");
         }
     }
 
     private record PreparedSubmission(Snapshot snapshot, List<DetailLine> lines) {}
 
-    private PreparedSubmission prepareSubmission(
-            UserInfo owner, PolicyApply entry, List<EndAdjustment> changes, boolean writing) {
-        var form = PolicyFormValidation.validate(readForm(entry), true);
-        requirePlatforms(owner, form, writing);
-        var ids = targetIds(form);
-        if (writing) {
-            coverage.lockScope(entry, form, changes);
-            for (int offset = 0; offset < ids.size(); offset += 500) {
-                var batch = ids.subList(offset, Math.min(offset + 500, ids.size()));
-                if (catalog.lockSelected(batch).size() != batch.size()) throw goodsChanged();
-            }
+    private PolicyDraftRequest submissionForm(PolicyApply entry) {
+        return PolicyFormValidation.validate(drafts.readForm(entry), true);
+    }
+
+    private PreparedSubmission prepareSubmissionForWrite(
+            UserInfo owner, PolicyApply entry, List<EndAdjustment> changes) {
+        var form = submissionForm(entry);
+        lockAndCheckPlatforms(owner, form);
+        var ids = PolicyDraftReader.targetIds(form);
+        coverage.lockScope(entry, form, changes);
+        for (int offset = 0; offset < ids.size(); offset += 500) {
+            var batch = ids.subList(offset, Math.min(offset + 500, ids.size()));
+            if (catalog.lockSelected(batch).size() != batch.size()) throw goodsChanged();
         }
         return prepare(entry, form, ids);
     }
 
     private PreparedSubmission prepare(PolicyApply entry, PolicyDraftRequest form, List<Long> ids) {
-        var goods = readGoods(ids);
+        var goods = drafts.readGoods(ids);
         var category = selectedCategory(ids, goods);
         if (category == null
                 || !Long.valueOf(category.brandId()).equals(entry.getBrandId())
@@ -365,7 +454,7 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
         var snapshot =
                 new Snapshot(
                         entry.getId().toString(),
-                        policyNumber(entry.getId()),
+                        PolicyNumber.format(entry.getId()),
                         entry.getApplicantId().toString(),
                         entry.getApplicantName(),
                         version,
@@ -396,6 +485,7 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
                 List.of(
                         snapshot.id(),
                         entry.getRecordVersion(),
+                        snapshot.form().goodsForm(),
                         snapshot.goods(),
                         snapshot.consent().endAdjustments(),
                         result.status(),
@@ -403,227 +493,30 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
                         PolicyConfirmation.tokenRanges(result)));
     }
 
-    @Override
-    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public Detail detail(CurrentUserResponse session, long id) {
-        var entry = owned(access.requireApplicant(session), id);
-        PolicyDraftRequest form;
-        List<ApplicantCatalogResponse> goods;
-        List<EndAdjustment> endAdjustments = List.of();
-        if (editable(entry)) {
-            form = readForm(entry);
-            if ("REJECTED".equals(entry.getStatus())) {
-                var last =
-                        snapshots.read(
-                                policies.findSnapshot(
-                                        id, entry.getTenantKey(), entry.getCurrentVersion()));
-                if (last.consent() != null) endAdjustments = last.consent().endAdjustments();
-            }
-            var ids = targetIds(form);
-            var current = readGoods(ids);
-            goods = ids.stream().filter(current::containsKey).map(current::get).toList();
-        } else {
-            var snapshot =
-                    snapshots.read(
-                            policies.findSnapshot(
-                                    id, entry.getTenantKey(), entry.getCurrentVersion()));
-            if (snapshot.consent() != null) endAdjustments = snapshot.consent().endAdjustments();
-            form = snapshot.form();
-            goods = snapshot.goods();
+    private static boolean lateAt(PolicyApply entry, LocalDateTime at) {
+        return PolicyLateSubmission.requiredAt(at, entry.getStartTime());
+    }
+
+    private PolicyLateSubmission lateSubmission(PolicyApply entry, String input, LocalDateTime at) {
+        var reason = PolicyFormValidation.trimReviewText(input);
+        if (reason.isEmpty()) {
+            throw new ApiException(
+                    HttpStatus.BAD_REQUEST, "POLICY_LATE_REASON_REQUIRED", "已过政策开始时间，请填写本轮补提原因。");
         }
-        return new Detail(
-                Long.toString(id),
-                policyNumber(entry.getId()),
-                entry.getStatus(),
-                entry.getRecordVersion(),
-                entry.getCurrentVersion(),
-                entry.getApplicantName(),
-                form,
-                goods,
-                endAdjustments,
-                "APPROVED".equals(entry.getStatus())
-                        ? history.read(
-                                entry.getTenantKey(), id, entry.getCurrentVersion(), form.endTime())
-                        : null,
-                entry.getReviewStage(),
-                entry.getCurrentVersion() > 0
-                        ? progress.read(entry.getTenantKey(), id, entry.getCurrentVersion())
-                        : null);
-    }
-
-    @Override
-    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public Page<Summary> mine(CurrentUserResponse session, PolicyListQuery query) {
-        var owner = access.requireApplicant(session);
-        long offset = offset(query.page(), query.pageSize());
-        validateFilter(query.status(), STATUSES, "申请状态");
-        validateFilter(query.perspective(), PERSPECTIVES, "渠道");
-        validateFilter(query.platformCode(), PolicyFormValidation.RETAIL, "平台");
-        long total = policies.countMine(owner.getTenantKey(), owner.getId(), query);
-        var items =
-                offset >= total
-                        ? List.<Summary>of()
-                        : policies
-                                .listMine(owner.getTenantKey(), owner.getId(), query, offset)
-                                .stream()
-                                .map(this::summary)
-                                .toList();
-        return new Page<>(items, total, query.page(), query.pageSize());
-    }
-
-    @Override
-    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public Page<AuditSummary> auditLogs(
-            CurrentUserResponse session, long id, int page, int pageSize) {
-        var entry = owned(access.requireApplicant(session), id);
-        long offset = offset(page, pageSize);
-        long total = policies.countAuditLogs(id, entry.getTenantKey());
-        var items =
-                offset >= total
-                        ? List.<AuditSummary>of()
-                        : policies
-                                .listAuditLogs(id, entry.getTenantKey(), pageSize, offset)
-                                .stream()
-                                .map(PolicyApplyServiceImpl::auditSummary)
-                                .toList();
-        return new Page<>(items, total, page, pageSize);
-    }
-
-    @Override
-    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public AuditDetail auditDetail(CurrentUserResponse session, long id, long logId) {
-        var entry = owned(access.requireApplicant(session), id);
-        var log = policies.findAuditLog(id, entry.getTenantKey(), logId);
-        if (log == null) {
-            throw new ApiException(HttpStatus.NOT_FOUND, "POLICY_AUDIT_NOT_FOUND", "未找到该轮提交记录。");
+        if (reason.codePointCount(0, reason.length()) > 512) {
+            throw new ApiException(
+                    HttpStatus.BAD_REQUEST, "POLICY_LATE_REASON_INVALID", "补提原因最多填写 512 字。");
         }
-        return new AuditDetail(
-                auditSummary(log),
-                snapshots.read(log.getSnapshotData()),
-                progress.read(entry.getTenantKey(), id, log.getVersion()));
-    }
-
-    private Summary summary(PolicyApply entry) {
-        return new Summary(
-                entry.getId().toString(),
-                policyNumber(entry.getId()),
-                entry.getStatus(),
-                entry.getRecordVersion(),
-                entry.getCurrentVersion(),
-                entry.getChannelType(),
-                entries(decode(entry.getPlatforms(), new TypeReference<List<String>>() {})),
-                formatTime(entry.getCreatedAt()),
-                formatTime(entry.getUpdatedAt()),
-                formatTime(entry.getEndTime()),
-                entry.getReviewStage());
-    }
-
-    @Override
-    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public Page<Summary> shared(CurrentUserResponse session, PolicyListQuery query) {
-        var reader = access.requirePermission(session, "policy.read.platform_submitted");
-        long offset = offset(query.page(), query.pageSize());
-        validateFilter(query.status(), STATUSES, "申请状态");
-        validateFilter(query.perspective(), PERSPECTIVES, "渠道");
-        validateFilter(query.platformCode(), PolicyFormValidation.RETAIL, "平台");
-        var tenant = reader.getTenantKey();
-        long total = sharedPolicies.count(tenant, reader.getId(), query);
-        var items =
-                offset >= total
-                        ? List.<Summary>of()
-                        : sharedPolicies.list(tenant, reader.getId(), query, offset).stream()
-                                .map(
-                                        row ->
-                                                new Summary(
-                                                        Long.toString(row.id()),
-                                                        policyNumber(row.id()),
-                                                        row.status(),
-                                                        row.recordVersion(),
-                                                        row.version(),
-                                                        row.perspective(),
-                                                        decode(
-                                                                row.platforms(),
-                                                                new TypeReference<
-                                                                        List<String>>() {}),
-                                                        formatTime(row.createdAt()),
-                                                        formatTime(row.updatedAt()),
-                                                        row.effectiveEnd() == null
-                                                                ? row.submittedEnd()
-                                                                : formatTime(row.effectiveEnd()),
-                                                        row.stage()))
-                                .toList();
-        return new Page<>(items, total, query.page(), query.pageSize());
-    }
-
-    @Override
-    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public Detail sharedDetail(CurrentUserResponse session, long id) {
-        var reader = access.requirePermission(session, "policy.read.platform_submitted");
-        var row = sharedPolicies.current(reader.getTenantKey(), reader.getId(), id);
-        if (row == null)
-            throw new ApiException(HttpStatus.NOT_FOUND, "POLICY_NOT_FOUND", "未找到可查阅的平台政策。");
-        var snapshot = snapshots.read(row.snapshotData());
-        return new Detail(
-                snapshot.id(),
-                snapshot.policyCode(),
-                row.status(),
-                row.recordVersion(),
-                row.version(),
-                snapshot.applicantName(),
-                snapshot.form(),
-                snapshot.goods(),
-                snapshot.consent() == null ? List.of() : snapshot.consent().endAdjustments(),
-                "APPROVED".equals(row.status())
-                        ? history.read(
-                                reader.getTenantKey(), id, row.version(), snapshot.form().endTime())
-                        : null,
-                row.stage(),
-                progress.read(reader.getTenantKey(), id, row.version()));
-    }
-
-    static AuditSummary auditSummary(PolicyAuditLog log) {
-        return new AuditSummary(
-                log.getId().toString(),
-                log.getVersion(),
-                log.getAuditStatus(),
-                log.getAuditorName(),
-                log.getAuditComment(),
-                formatTime(log.getAuditTime()),
-                formatTime(log.getCreatedAt()),
-                log.getRejectedAtStage());
-    }
-
-    static long offset(int page, int pageSize) {
-        if (page < 1 || pageSize < 1 || pageSize > 100) {
-            throw invalid("页码须大于等于 1，每页条数须在 1 至 100 之间。");
+        var recipient = reviewSettings.lateRecipient(entry.getTenantKey());
+        if (recipient == null) {
+            throw conflict("POLICY_LATE_RECIPIENT_UNAVAILABLE", "公司运营统筹人未配置或账号不可用，请联系管理员。");
         }
-        return (page - 1L) * pageSize;
-    }
-
-    static void validateFilter(String value, Set<String> allowed, String field) {
-        if (value != null && !allowed.contains(value)) {
-            throw invalid(field + "筛选值无效。");
-        }
-    }
-
-    private static List<Long> targetIds(PolicyDraftRequest form) {
-        return entries(form.goodsForm().cards()).stream()
-                .flatMap(card -> entries(card.targets()).stream())
-                .map(target -> PolicyFormValidation.id(target.goodsId()))
-                .distinct()
-                .sorted()
-                .toList();
-    }
-
-    private Map<Long, ApplicantCatalogResponse> readGoods(List<Long> ids) {
-        var result = new HashMap<Long, ApplicantCatalogResponse>();
-        for (int offset = 0; offset < ids.size(); offset += 500) {
-            var batch = ids.subList(offset, Math.min(offset + 500, ids.size()));
-            for (var item : catalog.findForPolicy(batch)) {
-                result.put(item.id(), ApplicantCatalogResponse.from(item));
-            }
-        }
-        return result;
+        return new PolicyLateSubmission(
+                reason,
+                formatTime(at),
+                formatTime(entry.getStartTime()),
+                recipient.getId().toString(),
+                recipient.getName());
     }
 
     private void requireCompleteCommonConfigurations(PolicyDraftRequest form) {
@@ -656,20 +549,8 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
                 && item.rom().equals(target.rom());
     }
 
-    private PolicyApply owned(UserInfo owner, long id) {
-        var entry = policies.find(id, owner.getTenantKey(), owner.getId());
-        if (entry == null) {
-            throw new ApiException(HttpStatus.NOT_FOUND, "POLICY_NOT_FOUND", "未找到此申请。");
-        }
-        return entry;
-    }
-
-    private static boolean editable(PolicyApply entry) {
-        return "DRAFT".equals(entry.getStatus()) || "REJECTED".equals(entry.getStatus());
-    }
-
     private static void checkEditable(PolicyApply entry, Integer version) {
-        if (!editable(entry)) {
+        if (!PolicyDraftReader.editable(entry)) {
             throw conflict("POLICY_STATE_CONFLICT", "当前申请状态不允许保存或提交。");
         }
         checkVersion(entry, version);
@@ -685,8 +566,8 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
     }
 
     private void writeForm(PolicyApply entry, PolicyDraftRequest form) {
-        var ids = targetIds(form);
-        var category = selectedCategory(ids, readGoods(ids));
+        var ids = PolicyDraftReader.targetIds(form);
+        var category = selectedCategory(ids, drafts.readGoods(ids));
         entry.setBrandId(category == null ? null : Long.valueOf(category.brandId()));
         entry.setSeriesId(category == null ? null : Long.valueOf(category.seriesId()));
         entry.setChannelType(form.perspective());
@@ -694,6 +575,7 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
         entry.setWriteOffType(form.verifyType());
         entry.setSceneTypes(form.sceneTypes() == null ? null : encode(form.sceneTypes()));
         entry.setIsEstimated(form.estimated());
+        entry.setIsContentScene(form.contentScene());
         entry.setStartTime(PolicyFormValidation.time(form.startTime()));
         entry.setEndTime(PolicyFormValidation.time(form.endTime()));
         entry.setRemark(form.specialRemark());
@@ -715,45 +597,12 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
         return first;
     }
 
-    private PolicyDraftRequest readForm(PolicyApply entry) {
-        var scenes = PolicyScenes.read(json, entry.getSceneTypes());
-        var goods = decode(entry.getGoodsFormJson(), new TypeReference<GoodsForm>() {});
-        return new PolicyDraftRequest(
-                null,
-                entry.getChannelType(),
-                entries(decode(entry.getPlatforms(), new TypeReference<List<String>>() {})),
-                entry.getWriteOffType(),
-                scenes,
-                entry.getIsEstimated(),
-                formatTime(entry.getStartTime()),
-                formatTime(entry.getEndTime()),
-                entry.getRemark(),
-                entries(decode(entry.getAttachmentUrls(), new TypeReference<List<Link>>() {})),
-                goods == null ? new GoodsForm(List.of()) : goods);
-    }
-
     private String encode(Object value) {
         try {
             return json.writeValueAsString(value);
         } catch (JsonProcessingException error) {
             throw new IllegalStateException("无法序列化政策内容", error);
         }
-    }
-
-    private <T> T decode(String value, TypeReference<T> type) {
-        if (value == null) {
-            return null;
-        }
-        try {
-            return json.readValue(value, type);
-        } catch (JsonProcessingException error) {
-            throw new IllegalStateException("无法读取已保存的政策内容", error);
-        }
-    }
-
-    // 对外单号使用已有申请 ID，最少六位；不截断大 ID，也不改变内部创建幂等标识。
-    static String policyNumber(long id) {
-        return String.format(Locale.ROOT, "ZC-%06d", id);
     }
 
     private static String creationCode(UserInfo owner, String key) {
@@ -774,14 +623,6 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
         return token.toString().replace("-", "").toUpperCase(Locale.ROOT);
     }
 
-    static String formatTime(LocalDateTime value) {
-        return value == null ? null : value.format(PolicyFormValidation.TIME);
-    }
-
-    static LocalDateTime now() {
-        return LocalDateTime.now(SHANGHAI).truncatedTo(ChronoUnit.SECONDS);
-    }
-
     static PolicyResponse response(PolicyApply entry) {
         return response(entry, null);
     }
@@ -789,7 +630,7 @@ class PolicyApplyServiceImpl implements PolicyApplyService {
     private static PolicyResponse response(PolicyApply entry, String reviewStage) {
         return new PolicyResponse(
                 entry.getId().toString(),
-                policyNumber(entry.getId()),
+                PolicyNumber.format(entry.getId()),
                 entry.getStatus(),
                 entry.getRecordVersion(),
                 entry.getCurrentVersion(),

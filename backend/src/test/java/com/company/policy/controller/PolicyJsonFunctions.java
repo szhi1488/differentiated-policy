@@ -33,6 +33,12 @@ public final class PolicyJsonFunctions {
         return node.isTextual() ? node.textValue() : value;
     }
 
+    public static Integer length(String value) throws JsonProcessingException {
+        if (value == null) return null;
+        var node = JSON.readTree(value);
+        return node.isContainerNode() ? node.size() : 1;
+    }
+
     // H2 缺少 MySQL JSON_CONTAINS，模拟平台字符串及附件嵌套对象的包含判断。
     public static boolean contains(String array, String value) throws JsonProcessingException {
         return array != null

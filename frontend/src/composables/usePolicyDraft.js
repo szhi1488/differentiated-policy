@@ -8,14 +8,68 @@ import {
   savePolicyDraft,
   submitPolicy,
 } from '../api/policies'
-import { policyIsEditable, policyStatusLabel } from '../constants/policy'
+import { readPolicyReviewRound } from '../api/policy-reviews'
+import { POLICY_STATUS_LABELS, policyIsEditable, policyStatusLabel } from '../constants/policy'
 import { RequestError } from '../api/request'
-import { readSubmissionPreview } from '../utils/policy-applicability'
+import { ATTACHMENT_MAX_COUNT } from '../constants/attachments'
+import { readSubmissionPreview, restoreInterruptedDecisions } from '../utils/policy-applicability'
 import { createRequestId } from '../utils/request-id'
-import { policyDraft, restorePolicyForm } from '../utils/policy-draft'
+import {
+  matchesSavedDraft,
+  matchesSubmissionSnapshot,
+  matchesSubmittedRound,
+  policyDraft,
+  prepareDraftInputs,
+  restorePolicyForm,
+} from '../utils/policy-draft'
+import { isWriteOutcomeUnknown } from '../utils/request-outcome'
+import { mergeDraftEdits } from '../utils/policy-draft-merge'
 
-const uncertain = (error) =>
-  ['timeout', 'network', 'parse'].includes(error.kind) || error.status >= 500
+function readServerForm(detail) {
+  try {
+    return restorePolicyForm(detail)
+  } catch {
+    throw new RequestError('暂时无法读取完整的申请，请稍后重试。', 'parse')
+  }
+}
+
+async function previewWithPreviousAdjustments(id, recordVersion, changes, signal) {
+  if (!changes.length) {
+    return { preview: await previewPolicySubmission(id, recordVersion, signal) }
+  }
+  let preview
+  try {
+    preview = await previewPolicyAdjustments(id, recordVersion, changes, signal)
+  } catch (error) {
+    if (
+      signal.aborted ||
+      ![
+        'POLICY_ADJUSTMENT_CHANGED',
+        'POLICY_VALIDATION_FAILED',
+        'ATTACHMENT_INVALID',
+        'ATTACHMENT_NOT_FOUND',
+      ].includes(error.code)
+    ) {
+      throw error
+    }
+  }
+  // 上轮延期可能已过新截止。本单仍可按原日期补交，保留原调整供运营核对或移除。
+  if (!preview || preview.applicability.status === 'NO_EFFECTIVE_PERIOD') {
+    return { preview: await previewPolicySubmission(id, recordVersion, signal), needsReview: true }
+  }
+  const options = preview.applicability.adjustmentOptions ?? []
+  const needsReview = changes.some(
+    ({ target }) =>
+      !options.some(
+        (option) =>
+          option.target.policyId === target.policyId &&
+          option.target.auditLogId === target.auditLogId &&
+          option.target.previousEnd === target.previousEnd &&
+          option.target.recordVersion === target.recordVersion,
+      ),
+  )
+  return { preview, needsReview }
+}
 
 export function usePolicyDraft(form, confirming, attachments, refreshPlatforms) {
   const record = ref(null)
@@ -25,16 +79,23 @@ export function usePolicyDraft(form, confirming, attachments, refreshPlatforms) 
   const noticeType = ref('warning')
   const loadError = ref('')
   const conflict = ref(false)
+  const saveWarning = ref('')
+  const createNeedsCheck = ref(false)
   const busy = computed(
     () => loading.value || Boolean(writing.value) || Boolean(attachments?.attachmentsBusy.value),
   )
   const readOnly = computed(() => Boolean(record.value && !policyIsEditable(record.value.status)))
   const locked = computed(() => busy.value || readOnly.value || Boolean(loadError.value))
   const submissionPreview = ref(null)
+  const lateReason = ref('')
   let finishConfirmation
   let operation
   let pendingCreate
+  let pendingWrite
+  const pendingDeletes = new Map()
+  let interruptedConfirmation
   let savedForm = JSON.stringify(form.value)
+  let savedLateReason = ''
 
   function markSaved() {
     savedForm = JSON.stringify(form.value)
@@ -43,7 +104,10 @@ export function usePolicyDraft(form, confirming, attachments, refreshPlatforms) 
   function hasUnsavedChanges() {
     return (
       JSON.stringify(form.value) !== savedForm ||
+      lateReason.value !== savedLateReason ||
       Boolean(pendingCreate) ||
+      Boolean(pendingWrite) ||
+      Boolean(interruptedConfirmation) ||
       Boolean(attachments?.attachmentsFailed.value)
     )
   }
@@ -53,23 +117,164 @@ export function usePolicyDraft(form, confirming, attachments, refreshPlatforms) 
     noticeType.value = type
   }
 
+  function reportPartialSave(skipped) {
+    const notes = []
+    if (saveWarning.value) {
+      notes.push(saveWarning.value)
+    }
+    if (skipped.length) {
+      notes.push(skipped.join('、') + '未保存，请修改后再保存。')
+    }
+    if (attachments?.attachmentsFailed.value) {
+      notes.push('有文件上传失败，请重试或移除后再提交。')
+    }
+    if (notes.length) {
+      show('已保存其余草稿内容。' + notes.join(''))
+      return true
+    }
+    return false
+  }
+
   function confirmSubmission(decisions = null) {
     finishConfirmation?.(decisions)
     finishConfirmation = undefined
     submissionPreview.value = null
   }
 
+  function resetVerification() {
+    conflict.value = false
+    pendingWrite = undefined
+  }
+
   function clear() {
     confirmSubmission()
+    lateReason.value = ''
     operation?.abort()
     operation = undefined
     pendingCreate = undefined
+    pendingDeletes.clear()
+    createNeedsCheck.value = false
+    interruptedConfirmation = undefined
+    savedLateReason = ''
     record.value = null
     loading.value = false
     writing.value = ''
     loadError.value = ''
-    conflict.value = false
+    saveWarning.value = ''
+    resetVerification()
     show('')
+  }
+
+  function useServerContent(detail) {
+    const restored = readServerForm(detail)
+    lateReason.value = ['REJECTED', 'WITHDRAWN'].includes(detail.status)
+      ? (detail.lateSubmission?.reason ?? '')
+      : ''
+    savedLateReason = lateReason.value
+    form.value = restored
+    attachments?.restore(restored.attachments)
+    record.value = detail
+    loadError.value = ''
+    saveWarning.value = ''
+    pendingCreate = undefined
+    createNeedsCheck.value = false
+    interruptedConfirmation = undefined
+    resetVerification()
+    markSaved()
+  }
+
+  async function recoverDraft(signal, retry = false) {
+    const previous = record.value
+    const detail = await readPolicy(previous.id, signal)
+    if (signal.aborted) {
+      return
+    }
+    if (
+      detail?.id !== previous.id ||
+      !Object.hasOwn(POLICY_STATUS_LABELS, detail.status) ||
+      !Number.isInteger(detail.recordVersion) ||
+      detail.recordVersion < previous.recordVersion ||
+      !Number.isInteger(detail.submissionVersion) ||
+      detail.submissionVersion < previous.submissionVersion
+    ) {
+      throw new Error('暂时无法读取这张申请，当前填写的内容已保留，请稍后重试。')
+    }
+    const restored = readServerForm(detail)
+    if (pendingWrite?.phase === 'submit' && matchesSubmittedRound(detail, previous)) {
+      const round = await readPolicyReviewRound(previous.id, detail.submissionVersion, signal)
+      if (signal.aborted) {
+        return
+      }
+      if (
+        round.currentSubmissionVersion === detail.submissionVersion &&
+        matchesSubmissionSnapshot(round.snapshot, pendingWrite)
+      ) {
+        if (
+          JSON.stringify(form.value) !== pendingWrite.localForm ||
+          lateReason.value !== pendingWrite.localReason ||
+          attachments?.attachmentsFailed.value
+        ) {
+          show('这张申请已提交。页面上后来填写的内容已保留，可到「我的提交」查看审核进度。')
+          return 'blocked'
+        }
+        record.value = detail
+        interruptedConfirmation = undefined
+        savedLateReason = lateReason.value
+        resetVerification()
+        show(`已核对，申请提交成功，${policyStatusLabel(detail)}。`, 'success')
+        return 'submitted'
+      }
+      show('这张申请已在其他页面提交，当前填写的内容已保留。')
+      return 'blocked'
+    }
+    if (pendingWrite?.phase === 'save' && matchesSavedDraft(detail, previous)) {
+      // 草稿没有写入回执编号，须同时核对本轮版本和原请求所写的全部业务字段。
+      const serverBody = policyDraft(restored)
+      if (JSON.stringify(serverBody) === JSON.stringify(pendingWrite.body)) {
+        record.value = detail
+        savedForm = pendingWrite.form
+        attachments?.markBound(restored.attachments)
+        saveWarning.value = pendingWrite.warning
+        resetVerification()
+        return 'saved'
+      }
+    }
+    if (!retry) {
+      return
+    }
+    if (
+      !policyIsEditable(detail.status) ||
+      detail.status !== previous.status ||
+      detail.submissionVersion !== previous.submissionVersion
+    ) {
+      show('这张申请已进入其他状态，当前填写的内容已保留。请到「我的提交」查看。')
+      return 'blocked'
+    }
+    if (detail.recordVersion === previous.recordVersion) {
+      resetVerification()
+      return
+    }
+    const merged = mergeDraftEdits(JSON.parse(savedForm), form.value, restored)
+    savedForm = JSON.stringify(restored)
+    record.value = detail
+    form.value = merged.display
+    attachments?.reconcile(merged.display.attachments, restored.attachments)
+    resetVerification()
+    if (merged.conflicts.length) {
+      const fields = merged.conflicts.filter((label) => label !== '附件文件')
+      const hints = []
+      if (fields.length) {
+        hints.push(
+          fields.join('、') +
+            '在其他页面也有改动，本次未保存这里填写的值。如要采用当前输入，请再点「保存草稿」。',
+        )
+      }
+      if (merged.conflicts.includes('附件文件')) {
+        hints.push('附件合计超过 ' + ATTACHMENT_MAX_COUNT + ' 个，请移除多余文件后保存。')
+      }
+      saveWarning.value = hints.join('')
+    }
+    return merged
   }
 
   async function load(id, force = false, revisionRound, signal) {
@@ -96,8 +301,11 @@ export function usePolicyDraft(form, confirming, attachments, refreshPlatforms) 
     try {
       const detail = await readPolicy(id, controller.signal)
       if (!controller.signal.aborted) {
+        if (detail?.id !== id) {
+          throw new Error('未能读取原申请，请重新核对。')
+        }
         if (revisionRound) {
-          if (detail.id !== id || detail.submissionVersion !== revisionRound) {
+          if (detail.submissionVersion !== revisionRound) {
             throw new Error('单据轮次已变更，此链接无法修改当前申请。')
           }
           if (detail.status !== 'REJECTED') {
@@ -105,7 +313,6 @@ export function usePolicyDraft(form, confirming, attachments, refreshPlatforms) 
           }
           // 此处已核对当前归属、轮次及退回状态。服务端版本有变化时先保留本地输入。
           if (
-            !force &&
             record.value?.id === id &&
             record.value.submissionVersion === revisionRound &&
             record.value.status === 'REJECTED'
@@ -120,13 +327,7 @@ export function usePolicyDraft(form, confirming, attachments, refreshPlatforms) 
             }
           }
         }
-        form.value = restorePolicyForm(detail)
-        attachments?.restore(form.value.attachments)
-        record.value = detail
-        loadError.value = ''
-        conflict.value = false
-        pendingCreate = undefined
-        markSaved()
+        useServerContent(detail)
         return true
       }
     } catch (error) {
@@ -147,12 +348,48 @@ export function usePolicyDraft(form, confirming, attachments, refreshPlatforms) 
     return false
   }
 
-  async function persist(action) {
-    if (locked.value || confirming.value || conflict.value) {
+  async function storeDraft(body, snapshot, alreadySaved, signal) {
+    if (!record.value) {
+      pendingCreate ??= { key: createRequestId(), body, form: snapshot }
+      const original = pendingCreate
+      const created = await createPolicyDraft(original.body, original.key, signal)
+      if (signal.aborted) {
+        return
+      }
+      if (!matchesSavedDraft(created)) {
+        throw new RequestError('首次保存响应缺少原草稿版本。', 'parse')
+      }
+      record.value = created
+      savedForm = original.form
+      pendingCreate = undefined
+      createNeedsCheck.value = false
+      alreadySaved = JSON.stringify(original.body) === JSON.stringify(body)
+    }
+    if (alreadySaved) {
       return
     }
-    if (attachments?.attachmentsFailed.value) {
-      show('有文件上传失败，请重试或移除后再保存或提交。')
+    const current = record.value
+    const saved = await savePolicyDraft(
+      current.id,
+      { ...body, recordVersion: current.recordVersion },
+      signal,
+    )
+    if (signal.aborted) {
+      return
+    }
+    if (!matchesSavedDraft(saved, current)) {
+      throw new RequestError('保存响应缺少原草稿的新版本。', 'parse')
+    }
+    record.value = { ...saved, endAdjustments: current.endAdjustments }
+  }
+
+  async function persist(action) {
+    if (
+      locked.value ||
+      confirming.value ||
+      (conflict.value && !record.value) ||
+      (action === 'submit' && (createNeedsCheck.value || saveWarning.value))
+    ) {
       return
     }
     const controller = new AbortController()
@@ -160,81 +397,129 @@ export function usePolicyDraft(form, confirming, attachments, refreshPlatforms) 
     writing.value = action
     show('')
     let phase = 'save'
+    let sentDraft
+    let sentSubmission
     try {
-      if (record.value) {
-        const current = record.value
-        const saved = await savePolicyDraft(
-          current.id,
-          policyDraft(form.value, current.recordVersion),
+      let body
+      let merged
+      let skipped
+      let retriedSave = false
+      for (;;) {
+        let receiptSaved = false
+        if (conflict.value) {
+          phase = 'read'
+          const result = await recoverDraft(controller.signal, true)
+          if (controller.signal.aborted || result === 'blocked') {
+            return
+          }
+          if (result === 'submitted') {
+            return action === 'submit' ? true : 'submitted'
+          }
+          merged = typeof result === 'object' ? result : null
+          receiptSaved = result === 'saved'
+          retriedSave = true
+        }
+        phase = 'save'
+        const previous = record.value ? savedForm : pendingCreate?.form
+        const baseline = previous ? JSON.parse(previous) : undefined
+        const prepared = prepareDraftInputs(merged?.writable ?? form.value, baseline)
+        const { writable } = prepared
+        skipped = prepared.skipped
+        body = policyDraft(writable)
+        const snapshot = JSON.stringify(writable)
+        const warning = merged?.conflicts.length ? saveWarning.value : ''
+        const alreadySaved =
+          (merged || receiptSaved) && JSON.stringify(policyDraft(baseline)) === JSON.stringify(body)
+        sentDraft = { phase, body, form: snapshot, warning, skipped }
+        try {
+          await storeDraft(body, snapshot, alreadySaved, controller.signal)
+        } catch (error) {
+          const stale = ['POLICY_VERSION_CONFLICT', 'POLICY_STATE_CONFLICT'].includes(error.code)
+          if (!record.value || !stale || retriedSave || controller.signal.aborted) {
+            throw error
+          }
+          conflict.value = true
+          continue
+        }
+        if (controller.signal.aborted) {
+          return
+        }
+        savedForm = snapshot
+        attachments?.markBound(writable.attachments)
+        saveWarning.value = warning
+        break
+      }
+      if (reportPartialSave(skipped)) {
+        return
+      }
+      if (action === 'save') {
+        return true
+      }
+      if (merged) {
+        show('草稿已保存，其他页面的修改已合入。请确认当前表单后提交。')
+        return
+      }
+      if (
+        body.goodsForm.cards.some((card) =>
+          card.subsidyPlans.some(
+            (plan) => plan.subsidyMode === 'RATIO' && plan.maxSubsidyAmount === null,
+          ),
+        )
+      ) {
+        show('草稿已保存。请填写每台补贴上限。')
+        return
+      }
+      if (form.value.channel === 'RETAIL' && typeof form.value.contentScene !== 'boolean') {
+        show('草稿已保存。请选择是否为内容场。')
+        return
+      }
+      let changed = false
+      // 保存只返回版本摘要。退回或撤回后，重提使用上轮调整重新计算当前交叉时段。
+      const submittedAdjustments = ['REJECTED', 'WITHDRAWN'].includes(record.value.status)
+        ? (record.value.endAdjustments ?? [])
+        : []
+      let previousAdjustments = interruptedConfirmation?.endAdjustments ?? submittedAdjustments
+      let retriedDirect = false
+      let lateRetry = null
+      let submitted
+      while (true) {
+        phase = 'preview'
+        const { id, recordVersion } = record.value
+        const { preview, needsReview } = await previewWithPreviousAdjustments(
+          id,
+          recordVersion,
+          previousAdjustments,
           controller.signal,
         )
         if (controller.signal.aborted) {
           return
         }
-        record.value = { ...saved, endAdjustments: current.endAdjustments }
-      } else {
-        const body = policyDraft(form.value)
-        pendingCreate ??= { key: createRequestId(), body }
-        const original = pendingCreate.body
-        const created = await createPolicyDraft(original, pendingCreate.key, controller.signal)
-        if (controller.signal.aborted) {
-          return
-        }
-        record.value = created
-        pendingCreate = undefined
-        if (JSON.stringify(original) !== JSON.stringify(body)) {
-          const saved = await savePolicyDraft(
-            created.id,
-            { ...body, recordVersion: created.recordVersion },
-            controller.signal,
-          )
-          if (controller.signal.aborted) {
-            return
-          }
-          record.value = saved
-        }
-      }
-      if (controller.signal.aborted) {
-        return
-      }
-      markSaved()
-      attachments?.markBound()
-      if (action === 'save') {
-        return true
-      }
-      let changed = false
-      // 驳回后保存只返回版本摘要，仍须用上次正式提交的批量调整重新核对本轮。
-      let previousAdjustments =
-        record.value.status === 'REJECTED' ? (record.value.endAdjustments ?? []) : []
-      let retriedDirect = false
-      let submitted
-      while (true) {
-        phase = 'preview'
-        const { id, recordVersion } = record.value
-        const preview = await previewPolicySubmission(id, recordVersion, controller.signal)
-        if (controller.signal.aborted) {
-          return
-        }
-        const scopePreview = readSubmissionPreview(preview)
-        const request = { recordVersion }
+        const scopePreview = readSubmissionPreview(
+          interruptedConfirmation && !needsReview
+            ? {
+                ...preview,
+                restoredDecisions: restoreInterruptedDecisions(interruptedConfirmation, preview),
+              }
+            : preview,
+        )
+        let confirmedApplicability = preview.applicability
+        let lateSubmission = preview.lateSubmission
+        // 仅发生迟交时，已经确认的选择仍绑定原预览编号，提交仍会由服务端重新核验。
+        const keepChoices =
+          lateRetry &&
+          !needsReview &&
+          lateSubmission?.required &&
+          (lateRetry.confirmationToken
+            ? lateRetry.confirmationToken === preview.confirmationToken
+            : !scopePreview)
+        const request = keepChoices ? { ...lateRetry } : { recordVersion }
         const options = preview.applicability.adjustmentOptions || []
-        if (scopePreview || previousAdjustments.length) {
-          const changedTargets = previousAdjustments.some(
-            ({ target }) =>
-              !options.some(
-                (option) =>
-                  option.target.policyId === target.policyId &&
-                  option.target.auditLogId === target.auditLogId &&
-                  option.target.previousEnd === target.previousEnd &&
-                  option.target.recordVersion === target.recordVersion,
-              ),
-          )
-          if (changedTargets) {
-            show(
-              '原调整目标已失去调整资格或实际截止已变化，请核对最新截止时间并移除不可调整的政策。',
-              'warning',
-            )
-          }
+        if (
+          scopePreview ||
+          previousAdjustments.length ||
+          lateSubmission?.required ||
+          (!changed && interruptedConfirmation)
+        ) {
           const recalculate = async (changes) => {
             const adjusted = await previewPolicyAdjustments(
               id,
@@ -242,8 +527,12 @@ export function usePolicyDraft(form, confirming, attachments, refreshPlatforms) 
               changes,
               controller.signal,
             )
+            const scopes = readSubmissionPreview(adjusted)
+            confirmedApplicability = adjusted.applicability
+            lateSubmission = adjusted.lateSubmission
             return {
-              ...(readSubmissionPreview(adjusted) || { scopes: [], ranges: [] }),
+              ...(scopes || { scopes: [], ranges: [] }),
+              lateSubmission,
               confirmationToken: adjusted.confirmationToken,
               options: adjusted.applicability.adjustmentOptions || [],
             }
@@ -251,10 +540,17 @@ export function usePolicyDraft(form, confirming, attachments, refreshPlatforms) 
           const decisions = await new Promise((resolve) => {
             finishConfirmation = resolve
             submissionPreview.value = {
-              ...(scopePreview ?? { scopes: [], ranges: [] }),
-              changed: changed || changedTargets,
-              previousAdjustments,
-              options,
+              ...((!keepChoices && scopePreview) || { scopes: [], ranges: [] }),
+              lateSubmission,
+              changed: changed || needsReview || Boolean(lateRetry && !keepChoices),
+              previousAdjustments: keepChoices ? [] : previousAdjustments,
+              savedAdjustmentFileIds: [
+                ...submittedAdjustments,
+                ...(interruptedConfirmation?.endAdjustments ?? []),
+              ].flatMap((change) => (change.attachmentInfo ?? []).map((file) => file.id)),
+              adjustmentsNeedReview: Boolean(needsReview),
+              confirmationToken: preview.confirmationToken,
+              options: keepChoices || (!scopePreview && !previousAdjustments.length) ? [] : options,
               recalculate,
             }
           })
@@ -266,14 +562,19 @@ export function usePolicyDraft(form, confirming, attachments, refreshPlatforms) 
             return
           }
           retriedDirect = false
-          previousAdjustments = decisions.endAdjustments ?? []
-          if (Array.isArray(decisions)) {
-            if (scopePreview) {
-              request.confirmationToken = preview.confirmationToken
-              request.decisions = decisions
+          if (!keepChoices) {
+            previousAdjustments = decisions.endAdjustments ?? []
+            if (Array.isArray(decisions)) {
+              if (scopePreview) {
+                request.confirmationToken = preview.confirmationToken
+                request.decisions = decisions
+              }
+            } else {
+              Object.assign(request, decisions)
             }
-          } else {
-            Object.assign(request, decisions)
+          }
+          if (lateSubmission?.required) {
+            request.lateReason = lateReason.value.trim()
           }
         } else if (changed) {
           // 新预览已无交集时仍可直提；范围连续变化时把控制权交回申请人。
@@ -284,32 +585,70 @@ export function usePolicyDraft(form, confirming, attachments, refreshPlatforms) 
           retriedDirect = true
         }
         phase = 'submit'
+        sentSubmission = {
+          phase,
+          id,
+          submissionVersion: record.value.submissionVersion + 1,
+          request,
+          body,
+          previewSnapshot: preview.snapshot,
+          localForm: savedForm,
+          localReason: lateReason.value,
+        }
+        const confirmedInput = {
+          applicability: confirmedApplicability,
+          decisions: request.decisions ?? [],
+          endAdjustments: request.endAdjustments ?? [],
+        }
         try {
           submitted = await submitPolicy(id, request, controller.signal)
           if (
-            submitted?.id !== id ||
+            !matchesSubmittedRound(submitted, record.value) ||
             submitted.status !== 'PENDING' ||
-            submitted.submissionVersion !== record.value.submissionVersion + 1
+            submitted.recordVersion !== recordVersion + 1
           ) {
             throw new RequestError('提交响应缺少本轮待审核结果。', 'parse')
           }
           break
         } catch (error) {
+          if (controller.signal.aborted) {
+            return
+          }
+          interruptedConfirmation =
+            confirmedInput.decisions.length || confirmedInput.endAdjustments.length
+              ? confirmedInput
+              : undefined
+          if (isWriteOutcomeUnknown(error)) {
+            throw error
+          }
+          if (
+            !lateRetry &&
+            [
+              'POLICY_LATE_REASON_REQUIRED',
+              'POLICY_LATE_REASON_INVALID',
+              'POLICY_LATE_RECIPIENT_UNAVAILABLE',
+            ].includes(error.code)
+          ) {
+            lateRetry = request
+            continue
+          }
           if (
             ![
               'POLICY_COVERAGE_CHANGED',
               'POLICY_CONFIRMATION_REQUIRED',
               'POLICY_ADJUSTMENT_CHANGED',
-            ].includes(error.code) ||
-            controller.signal.aborted
+            ].includes(error.code)
           ) {
             throw error
           }
           changed = true
+          lateRetry = null
         }
       }
       if (!controller.signal.aborted) {
         record.value = submitted
+        interruptedConfirmation = undefined
+        savedLateReason = lateReason.value
         show(
           submitted.reviewStage
             ? `申请已提交，${policyStatusLabel(submitted)}。`
@@ -322,61 +661,72 @@ export function usePolicyDraft(form, confirming, attachments, refreshPlatforms) 
       if (controller.signal.aborted) {
         return
       }
-      if (error.code === 'POLICY_RETURN_TO_EDIT' || error.code === 'POLICY_NO_EFFECTIVE_PERIOD') {
-        show(error.message)
-        return
-      }
       if (error.code === 'POLICY_PLATFORM_FORBIDDEN') {
         void refreshPlatforms?.()
       }
-      if (!record.value && !uncertain(error) && error.status !== 409) {
+      const unknown = (phase === 'submit' || phase === 'save') && isWriteOutcomeUnknown(error)
+      if (
+        error.status === 409 &&
+        (['POLICY_VERSION_CONFLICT', 'POLICY_STATE_CONFLICT', 'POLICY_CREATE_CONFLICT'].includes(
+          error.code,
+        ) ||
+          !error.code)
+      ) {
+        conflict.value = true
+      }
+      if (!record.value && !createNeedsCheck.value && !unknown && !conflict.value) {
         pendingCreate = undefined
       }
-      if (phase === 'submit' && uncertain(error)) {
-        const saved = record.value
+      if (unknown && record.value) {
+        conflict.value = true
+        pendingWrite = phase === 'submit' ? sentSubmission : sentDraft
         try {
-          const detail = await readPolicy(saved.id, controller.signal)
+          const result = await recoverDraft(controller.signal)
           if (controller.signal.aborted) {
             return
           }
-          if (
-            !policyIsEditable(detail.status) &&
-            detail.submissionVersion === saved.submissionVersion + 1 &&
-            detail.recordVersion >= saved.recordVersion + 1
-          ) {
-            record.value = detail
-            show(
-              detail.reviewStage
-                ? `已核对，申请提交成功，${policyStatusLabel(detail)}。`
-                : '已核对，申请提交成功。',
-              'success',
-            )
-            return true
+          if (result === 'submitted') {
+            return action === 'submit' ? true : 'submitted'
+          }
+          if (result === 'blocked') {
+            return
+          }
+          if (result === 'saved') {
+            if (reportPartialSave(sentDraft.skipped)) {
+              return
+            }
+            if (JSON.stringify(form.value) !== savedForm) {
+              show('已保存上次发出的草稿，页面上还有未保存的修改。')
+              return
+            }
+            if (action === 'save') {
+              return true
+            }
+            show('草稿已保存。请再次点「提交申请」继续。')
+            return
           }
         } catch {
           if (controller.signal.aborted) {
             return
           }
         }
-      }
-      if (
-        error.code === 'POLICY_VERSION_CONFLICT' ||
-        error.code === 'POLICY_STATE_CONFLICT' ||
-        error.code === 'POLICY_CREATE_CONFLICT' ||
-        (phase !== 'preview' && record.value && uncertain(error))
-      ) {
-        conflict.value = true
+      } else if (unknown && pendingCreate) {
+        createNeedsCheck.value = true
       }
       show(
         phase === 'preview'
           ? '草稿已保存。' + error.message
-          : uncertain(error)
+          : unknown
             ? record.value
-              ? '请求结果待核对。当前输入已保留，可读取服务端版本核对状态。'
-              : '首次保存结果待核对。再次保存会使用同一个创建标识。'
-            : phase === 'submit'
-              ? `草稿已保存。提交失败，${error.message}`
-              : error.message,
+              ? '暂时无法确认操作结果。当前填写的内容已保留，请稍后重试。'
+              : '暂时无法确认草稿是否已保存，请再点一次「保存草稿」。'
+            : conflict.value && !record.value
+              ? `${error.message} 请到「我的提交」查看原申请。`
+              : phase === 'save' && conflict.value
+                ? '这张草稿正在其他页面修改。当前填写的内容已保留，请稍后再保存。'
+                : phase === 'submit'
+                  ? `草稿已保存。提交失败，${error.message}`
+                  : error.message,
         'error',
       )
     } finally {
@@ -387,6 +737,25 @@ export function usePolicyDraft(form, confirming, attachments, refreshPlatforms) 
     }
   }
 
+  async function checkDeletion(id, error, signal) {
+    try {
+      const detail = await readPolicy(id, signal)
+      if (
+        detail?.id === id &&
+        Object.hasOwn(POLICY_STATUS_LABELS, detail.status) &&
+        Number.isInteger(detail.submissionVersion) &&
+        Number.isInteger(detail.recordVersion)
+      ) {
+        return false
+      }
+    } catch (cause) {
+      if (cause.status === 404 && cause.code === 'POLICY_NOT_FOUND') {
+        return isWriteOutcomeUnknown(error)
+      }
+    }
+    return null
+  }
+
   async function deleteDraft(id, recordVersion) {
     if (busy.value || confirming.value) {
       return false
@@ -395,29 +764,34 @@ export function usePolicyDraft(form, confirming, attachments, refreshPlatforms) 
     operation = controller
     writing.value = 'delete'
     try {
-      await deletePolicyDraft(id, recordVersion, controller.signal)
-      return !controller.signal.aborted
-    } catch (error) {
+      let error = pendingDeletes.get(id)
+      if (!error) {
+        try {
+          await deletePolicyDraft(id, recordVersion, controller.signal)
+          return !controller.signal.aborted
+        } catch (cause) {
+          if (controller.signal.aborted) {
+            return false
+          }
+          if (cause.status !== 409 && !isWriteOutcomeUnknown(cause)) {
+            throw cause
+          }
+          error = cause
+        }
+      }
+      const deleted = await checkDeletion(id, error, controller.signal)
       if (controller.signal.aborted) {
         return false
       }
-      if (uncertain(error)) {
-        try {
-          await readPolicy(id, controller.signal)
-        } catch (verificationError) {
-          if (
-            !controller.signal.aborted &&
-            verificationError.status === 404 &&
-            verificationError.code === 'POLICY_NOT_FOUND'
-          ) {
-            return true
-          }
-        }
+      if (deleted === null) {
+        pendingDeletes.set(id, error)
+      } else {
+        pendingDeletes.delete(id)
       }
-      if (!controller.signal.aborted) {
-        throw error
+      if (deleted) {
+        return true
       }
-      return false
+      throw error
     } finally {
       if (operation === controller) {
         operation = undefined
@@ -429,6 +803,7 @@ export function usePolicyDraft(form, confirming, attachments, refreshPlatforms) 
   return {
     record,
     submissionPreview,
+    lateReason,
     confirmSubmission,
     loading,
     busy,
@@ -437,6 +812,8 @@ export function usePolicyDraft(form, confirming, attachments, refreshPlatforms) 
     locked,
     loadError,
     conflict,
+    saveWarning,
+    createNeedsCheck,
     notice,
     noticeType,
     clear,

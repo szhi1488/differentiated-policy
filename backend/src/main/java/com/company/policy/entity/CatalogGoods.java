@@ -14,7 +14,6 @@ public record CatalogGoods(
         String seriesName,
         long spuId,
         String modelName,
-        String edition,
         String ram,
         String rom,
         long colorId,

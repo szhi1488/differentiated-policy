@@ -27,6 +27,7 @@ const policyTime = computed(() =>
           end-label="政策到期时间"
           popper-class="policy-date-popper"
         />
+        <span class="policy-detail-hint">补交已结束的政策时，请填写原起止时间。</span>
       </el-form-item>
       <el-form-item label="特别备注">
         <el-input

@@ -63,15 +63,28 @@ export function saveRole(id, body, signal) {
 export function readPlatformOwners(signal) {
   return request(usersPath + '/platform-assignments', { signal })
 }
+function platformTeamPath({ perspective, platformCode }) {
+  return `${usersPath}/platform-assignments/${encodeURIComponent(perspective)}/${encodeURIComponent(platformCode)}`
+}
 export function updatePlatformTeam(team, members, signal) {
+  return write(platformTeamPath(team), 'PUT', { expectedVersion: team.version, members }, signal)
+}
+export function readDelegations(team, signal) {
+  return request(platformTeamPath(team) + '/delegations', { signal })
+}
+export function startDelegation(team, backupUserId, endAt, signal) {
   return write(
-    usersPath +
-      '/platform-assignments/' +
-      encodeURIComponent(team.perspective) +
-      '/' +
-      encodeURIComponent(team.platformCode),
-    'PUT',
-    { expectedVersion: team.version, members },
+    platformTeamPath(team) + '/delegations',
+    'POST',
+    { expectedVersion: team.version, backupUserId, endAt },
+    signal,
+  )
+}
+export function endDelegation(team, id, signal) {
+  return write(
+    platformTeamPath(team) + '/delegations/' + encodeURIComponent(id) + '/end',
+    'POST',
+    { expectedVersion: team.version },
     signal,
   )
 }

@@ -14,7 +14,8 @@ public interface PolicyFeishuSender {
     static String deliveryAction(long policyId, String queueAction, JsonNode payload) {
         if (policyId == 0
                 && "GROUP_MESSAGE".equals(queueAction)
-                && ExecutionNotices.EXPIRY_REMINDER.equals(payload.path("kind").asText()))
+                && (ExecutionNotices.EXPIRY_REMINDER.equals(payload.path("kind").asText())
+                        || ExecutionNotices.LATE_SUBMISSION.equals(payload.path("kind").asText())))
             return "SEND_CARD";
         return queueAction;
     }

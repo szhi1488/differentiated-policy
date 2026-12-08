@@ -24,6 +24,10 @@ public interface CatalogAccess {
     /** 核验商品中心查询权并返回可读品牌。具备目录维护权限时返回 null。 */
     List<String> readableGoodsBrands(CurrentUserResponse session);
 
+    /** 核验批量销售状态的权限。指定品牌时先核对分工。返回可操作的品牌，null 表示全目录，确认时锁定有效授权。 */
+    List<String> requireGoodsStatusBrands(
+            CurrentUserResponse session, String brandName, boolean forUpdate);
+
     /** 返回当前账号可处理的吉客云品牌，指定品牌时校验其在本人范围内。 */
     List<String> sourceBrandNames(UserInfo account, String requestedBrand);
 

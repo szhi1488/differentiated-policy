@@ -32,6 +32,10 @@ public class AuthorizationServiceImpl implements AuthorizationService {
                     new Permission("policy.read.platform_submitted", "负责平台已提交政策"),
                     new Permission("policy.read.company_submitted", "全公司正式政策"),
                     new Permission("policy.purchase.decide_assigned", "本轮指派采购终审"),
+                    new Permission(
+                            RoleAccessMapper.MANAGE_APPROVED_POLICIES,
+                            "整轮撤销已批政策及办理随单终止（采购、管理员固定权限）",
+                            true),
                     new Permission("policy.product.decide_assigned", "本轮指派产品初审"),
                     new Permission("policy.product.read_own_decisions", "本人初审记录"),
                     new Permission("subsidy.read.company", "机型补贴查询（采购按负责品牌）"),
@@ -129,6 +133,10 @@ public class AuthorizationServiceImpl implements AuthorizationService {
                 || input.permissions().stream().anyMatch(p -> p == null || !ALL.contains(p)))
             throw invalid("请核对岗位编码、名称和权限。");
         var perms = new TreeSet<>(input.permissions());
+        if (perms.remove(RoleAccessMapper.MANAGE_APPROVED_POLICIES)
+                && !"PURCHASE".equals(input.roleCode())
+                && !"ADMIN".equals(input.roleCode()))
+            throw invalid("整轮撤销已批政策及办理随单终止属于采购、管理员的固定权限。");
         var operator = current(actor);
         if (!operator.permissions().containsAll(perms)) throw forbidden("只能配置本人有权授予的权限。");
         String code = input.roleCode(), name = input.roleName().strip();
@@ -159,7 +167,7 @@ public class AuthorizationServiceImpl implements AuthorizationService {
             actors.add(actor.getId());
             for (long id : actors) users.lockUser(tenant, id);
             platforms.lockAssignedTeams(tenant, roleId);
-            for (long id : affected) platformAccess.reconcile(tenant, id, actor.getId());
+            for (long id : affected) platformAccess.reconcile(tenant, id, actor);
         }
         return view(tenant, roles.lock(tenant, roleId));
     }

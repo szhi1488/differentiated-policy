@@ -18,7 +18,15 @@ export function listReviewerCandidates({ reviewGroup, name, department, page, pa
 }
 
 export function saveReviewSettings(body, signal) {
-  return request(settings, {
+  return saveSettings(settings, body, signal)
+}
+
+export function saveLateRecipient(body, signal) {
+  return saveSettings(`${settings}/late-recipient`, body, signal)
+}
+
+function saveSettings(path, body, signal) {
+  return request(path, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),

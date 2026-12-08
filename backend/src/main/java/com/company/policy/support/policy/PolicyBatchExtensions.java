@@ -11,6 +11,7 @@ import com.company.policy.entity.UserInfo;
 import com.company.policy.mapper.CatalogGoodsMapper;
 import com.company.policy.mapper.PolicyReviewMapper;
 import com.company.policy.mapper.PolicyTimeChangeMapper;
+import com.company.policy.service.PolicyExecutionAccess;
 import com.company.policy.vo.ApplicantCatalogResponse;
 import com.company.policy.vo.PolicyApplicability.Group;
 import com.company.policy.vo.PolicyResponse.Snapshot;
@@ -20,7 +21,6 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import org.springframework.http.HttpStatus;
@@ -34,18 +34,21 @@ public class PolicyBatchExtensions {
     private final CatalogGoodsMapper catalog;
     private final PolicySnapshotCodec codec;
     private final ObjectMapper json;
+    private final PolicyExecutionAccess executionAccess;
 
     public PolicyBatchExtensions(
             PolicyTimeChangeMapper history,
             PolicyReviewMapper reviews,
             CatalogGoodsMapper catalog,
             PolicySnapshotCodec codec,
-            ObjectMapper json) {
+            ObjectMapper json,
+            PolicyExecutionAccess executionAccess) {
         this.history = history;
         this.reviews = reviews;
         this.catalog = catalog;
         this.codec = codec;
         this.json = json;
+        this.executionAccess = executionAccess;
     }
 
     public List<Snapshot> extensionProposals(PolicyApply parent, PolicyConsent consent) {
@@ -81,7 +84,8 @@ public class PolicyBatchExtensions {
                             form.verifyType(),
                             form.sceneTypes(),
                             form.estimated(),
-                            PolicyApplicabilityEvaluator.time(
+                            form.contentScene(),
+                            PolicyTimes.formatTime(
                                     PolicyFormValidation.time(change.target().previousEnd())
                                             .plusSeconds(1)),
                             change.endTime(),
@@ -178,18 +182,26 @@ public class PolicyBatchExtensions {
         }
     }
 
-    public List<PolicyTimeChange> approve(
-            PolicyApply parent, Snapshot request, UserInfo admin, LocalDateTime approved) {
+    /** 预览和落账共用目标轮次、执行时段、改期方向和已冻结选单。 */
+    public record Planned(PolicyTimeChange change, Snapshot source, PolicyAuditLog log) {}
+
+    public List<Planned> planApproval(
+            PolicyApply parent,
+            Snapshot request,
+            UserInfo admin,
+            LocalDateTime approved,
+            boolean lock) {
         if (request.consent() == null || request.consent().endAdjustments().isEmpty())
             return List.of();
-        return saveApproved(
+        return plan(
                 parent,
                 request.consent().endAdjustments(),
                 request.consent(),
                 admin,
                 approved,
                 null,
-                null);
+                null,
+                lock);
     }
 
     /** 写入顺序与用户核对顺序一致；事务由独立提交或采购终审统一管理。 */
@@ -201,31 +213,65 @@ public class PolicyBatchExtensions {
             LocalDateTime approved,
             String requestKey,
             String requestHash) {
+        return persist(
+                plan(parent, changes, confirmed, actor, approved, requestKey, requestHash, true));
+    }
+
+    private List<Planned> plan(
+            PolicyApply parent,
+            List<EndAdjustment> changes,
+            PolicyConsent confirmed,
+            UserInfo actor,
+            LocalDateTime approved,
+            String requestKey,
+            String requestHash,
+            boolean lock) {
         var aliases = new HashMap<String, String>();
         for (var change : changes)
             if (PolicyEndTimes.isExtension(change))
                 aliases.put(extensionKey(parent, change), change.target().policyId());
 
-        var saved = new ArrayList<PolicyTimeChange>();
+        var planned = new ArrayList<Planned>();
         for (var change : changes) {
             var target = change.target();
             var policyId = PolicyFormValidation.id(target.policyId());
-            var original = history.original(parent.getTenantKey(), policyId);
+            var original =
+                    lock
+                            ? history.original(parent.getTenantKey(), policyId)
+                            : reviews.find(policyId, parent.getTenantKey());
             var before = PolicyFormValidation.time(target.previousEnd());
             if (original == null
+                    || !"APPROVED".equals(original.getStatus())
                     || !before.equals(original.getEndTime())
-                    || !Objects.equals(original.getRecordVersion(), target.recordVersion()))
+                    || !Objects.equals(original.getRecordVersion(), target.recordVersion())
+                    || history.closed(
+                            parent.getTenantKey(), policyId, original.getCurrentVersion()))
                 throw changed();
             var requested = PolicyFormValidation.time(change.endTime());
             boolean extension = PolicyEndTimes.isExtension(change);
-            if (!extension && approved.isAfter(before)) throw changed();
-            var actualEnd =
-                    !extension && requested.isBefore(approved)
-                            ? approved.minusSeconds(1)
-                            : requested;
-            var effective = extension ? before.plusSeconds(1) : actualEnd.plusSeconds(1);
-            if (extension && effective.isBefore(approved)) effective = approved;
-            if (extension && actualEnd.isBefore(effective)) throw changed();
+            if (approved.isAfter(extension ? requested : before)) throw changed();
+            var effective = (extension ? before : requested).plusSeconds(1);
+
+            String direction = extension ? "EXTEND" : "SHORTEN";
+            var sourceRounds =
+                    reviews.coverageSnapshots(
+                            parent.getTenantKey(),
+                            List.of(PolicyFormValidation.id(target.auditLogId())));
+            if (sourceRounds.size() != 1) throw changed();
+            var log = sourceRounds.get(0);
+            if (!Objects.equals(log.getPolicyId(), policyId)
+                    || log.getVersion() != original.getCurrentVersion()
+                    || log.getAuditTime() == null) throw changed();
+            var snapshot = approvedSource(log);
+            if (!extension) {
+                var start = PolicyFormValidation.time(snapshot.form().startTime());
+                if (requested.isBefore(start) || !requested.isAfter(approved)) {
+                    if (requestKey != null) throw managementConfirmation();
+                    if (!executionAccess.canManage(actor, original.getBrandId()))
+                        throw PolicyExecutionAccess.forbidden();
+                    direction = start.isAfter(approved) ? "CANCEL" : "TERMINATE";
+                }
+            }
 
             var item = new PolicyTimeChange();
             item.setTenantKey(parent.getTenantKey());
@@ -234,10 +280,10 @@ public class PolicyBatchExtensions {
             item.setAuditLogId(PolicyFormValidation.id(target.auditLogId()));
             item.setPreviousEnd(before);
             item.setRequestedEnd(requested);
-            item.setActualEnd(actualEnd);
+            item.setActualEnd(requested);
             item.setEffectiveAt(effective);
             item.setChangedAt(approved);
-            item.setDirection(extension ? "EXTEND" : "SHORTEN");
+            item.setDirection(direction);
             item.setReason(change.reason());
             item.setActorId(actor.getId());
             item.setActorName(actor.getName());
@@ -251,18 +297,46 @@ public class PolicyBatchExtensions {
                 item.setSourceVersion(parent.getCurrentVersion());
             }
             item.setAfterRecordVersion(original.getRecordVersion() + 1);
+            planned.add(new Planned(item, snapshot, log));
+        }
+        return planned;
+    }
+
+    public List<PolicyTimeChange> persist(List<Planned> planned) {
+        var saved = new ArrayList<PolicyTimeChange>();
+        for (var plan : planned) {
+            var item = plan.change();
             if (history.updateEnd(
-                                    item.getTenantKey(),
-                                    policyId,
-                                    original.getRecordVersion(),
-                                    before,
-                                    actualEnd,
-                                    approved)
-                            != 1
-                    || history.insert(item) != 1) throw changed();
+                            item.getTenantKey(),
+                            item.getPolicyId(),
+                            item.getAfterRecordVersion() - 1,
+                            item.getPreviousEnd(),
+                            item.getActualEnd(),
+                            item.getChangedAt())
+                    != 1) throw changed();
+            int inserted =
+                    PolicyExecutionState.status(item.getDirection()) == null
+                            ? history.insertAdjustment(item)
+                            : history.insertClosure(item);
+            if (inserted != 1) throw changed();
             saved.add(item);
         }
         return saved;
+    }
+
+    /** 记录实际办理时间。跨过办理期限或需改用撤销、终止时，重新核对本批。 */
+    public static void finishAt(List<Planned> planned, LocalDateTime at) {
+        for (var plan : planned) {
+            var row = plan.change();
+            var direction = row.getDirection();
+            if (at.isAfter(
+                    "EXTEND".equals(direction) ? row.getRequestedEnd() : row.getPreviousEnd()))
+                throw changed();
+            if (("CANCEL".equals(direction) && !at.isBefore(row.getEffectiveAt()))
+                    || ("SHORTEN".equals(direction) && !at.isBefore(row.getRequestedEnd())))
+                throw reviewConfirmation();
+            row.setChangedAt(at);
+        }
     }
 
     private static String extensionKey(PolicyApply parent, EndAdjustment change) {
@@ -315,8 +389,18 @@ public class PolicyBatchExtensions {
         }
     }
 
-    static String policyCode(long id) {
-        return String.format(Locale.ROOT, "ZC-%06d", id);
+    public static ApiException managementConfirmation() {
+        return new ApiException(
+                HttpStatus.CONFLICT,
+                "POLICY_EXECUTION_CONFIRMATION_REQUIRED",
+                "要撤销整轮，可由负责品牌的采购或管理员在「差异化政策」办理，已执行时段也会撤销。要按指定截止时间缩短原单，请将缩期随申请提交采购终审。");
+    }
+
+    public static ApiException reviewConfirmation() {
+        return new ApiException(
+                HttpStatus.CONFLICT,
+                "POLICY_EXECUTION_CONFIRMATION_REQUIRED",
+                "本次通过涉及关联原单的撤销或终止，请重新查看整单影响后确认。");
     }
 
     private static ApiException changed() {

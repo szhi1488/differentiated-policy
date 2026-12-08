@@ -22,6 +22,9 @@ public interface PolicyReviewNotifications {
             String summary,
             LocalDateTime at);
 
+    /** 撤回尚无签署的轮次，取消未发的邀请，按原卡和待办登记关闭动作。 */
+    void withdrawn(String tenant, long id, int version, LocalDateTime at);
+
     /** 结办当前节点，向下一位办理人登记提醒及待办，终审通过时登记群公告。 */
     void decided(
             String tenant,

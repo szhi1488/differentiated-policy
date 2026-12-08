@@ -42,7 +42,6 @@ public final class CatalogCleaningResponse {
             String spec,
             String colorName,
             List<String> colorCandidates,
-            String edition,
             String displayGoodsName,
             String displaySkuName,
             String code,

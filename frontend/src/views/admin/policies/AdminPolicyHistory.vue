@@ -6,7 +6,10 @@ import { AUDIT_STATUS_LABELS, AUDIT_STATUS_TYPES } from '../../../constants/poli
 import { policyTime } from '../../../utils/policy-adapter'
 import AdminPolicyDetail from './AdminPolicyDetail.vue'
 
-const props = defineProps({ policyId: { type: String, required: true } })
+const props = defineProps({
+  policyId: { type: String, required: true },
+  showStackRecords: Boolean,
+})
 const { page, pageSize, selectedLogId, list, snapshot, detail, refresh, readSnapshot } =
   useAdminPolicyHistory(toRef(props, 'policyId'))
 const { data: records, loading: listBusy, error: listError } = list
@@ -18,7 +21,11 @@ const time = (value) => policyTime(value).replace('T', ' ') || '—'
 </script>
 
 <template>
-  <section class="admin-policy-history" aria-label="审核记录">
+  <section
+    class="admin-policy-history"
+    :class="{ 'admin-policy-history--round': selectedLogId }"
+    aria-label="审核记录"
+  >
     <template v-if="!selectedLogId">
       <p v-if="listBusy" role="status">正在读取审核记录…</p>
       <el-alert v-else-if="listError" :title="listError.message" type="error" :closable="false">
@@ -39,23 +46,27 @@ const time = (value) => policyTime(value).replace('T', ' ') || '—'
               </el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="审核人" min-width="90">
-            <template #default="{ row }">{{ row.auditorName || '—' }}</template>
+          <el-table-column label="办理人" min-width="90">
+            <template #default="{ row }">
+              {{ row.withdrawnByName || row.auditorName || '—' }}
+            </template>
           </el-table-column>
-          <el-table-column label="审核时间" min-width="164">
-            <template #default="{ row }">{{ time(row.auditTime) }}</template>
+          <el-table-column label="办理时间" min-width="164">
+            <template #default="{ row }">{{ time(row.withdrawnAt ?? row.auditTime) }}</template>
           </el-table-column>
-          <el-table-column label="审核意见" min-width="220">
+          <el-table-column label="审核意见 / 撤回原因" min-width="220">
             <template #default="{ row }">
               <span class="admin-policy-note">
                 {{
-                  row.auditComment?.trim()
-                    ? row.auditComment
-                    : row.auditStatus === 'SUBMITTED'
-                      ? '待审核'
-                      : row.auditStatus === 'REJECTED'
-                        ? '未填写审核意见'
-                        : '—'
+                  row.auditStatus === 'WITHDRAWN'
+                    ? row.withdrawReason || '—'
+                    : row.auditComment?.trim()
+                      ? row.auditComment
+                      : row.auditStatus === 'SUBMITTED'
+                        ? '待审核'
+                        : row.auditStatus === 'REJECTED'
+                          ? '未填写审核意见'
+                          : '—'
                 }}
               </span>
             </template>
@@ -110,9 +121,11 @@ const time = (value) => policyTime(value).replace('T', ' ') || '—'
         <AdminPolicyDetail
           :key="selectedLogId"
           :detail="detail"
+          signed
           :round="round"
           :round-busy="roundBusy"
           :round-error="roundError"
+          :show-stack-records="showStackRecords"
           @retry-round="loadRound"
         />
       </template>

@@ -13,6 +13,10 @@ public class PolicyAuditLog {
     private String auditorName;
     private String auditComment;
     private LocalDateTime auditTime;
+    private String withdrawnByName;
+    private LocalDateTime withdrawnAt;
+    private String withdrawReason;
     private LocalDateTime createdAt;
     private String snapshotData;
+    private String originalFiledEnd;
 }

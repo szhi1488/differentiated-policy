@@ -12,6 +12,7 @@ import com.company.policy.vo.CatalogCleaningResponse.Results;
 import com.company.policy.vo.PageResponse;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
+import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
@@ -49,6 +50,7 @@ public class CatalogCleaningController {
 
     @GetMapping("/catalog/cleaning/jobs")
     @Operation(summary = "分页查看清洗记录", description = "页码从 1 开始，每页 1 至 100 条。")
+    @ApiResponse(responseCode = "200", description = "本人可见的清洗任务分页", useReturnTypeSchema = true)
     public PageResponse<Job> jobs(
             @RequestParam(defaultValue = "1") int page,
             @RequestParam(defaultValue = "10") int size,
@@ -58,7 +60,8 @@ public class CatalogCleaningController {
 
     @GetMapping("/catalog/cleaning/jobs/active")
     @Operation(summary = "查看本人品牌当前正在运行的清洗任务")
-    @ApiResponse(responseCode = "204", description = "当前没有本人可见的运行任务")
+    @ApiResponse(responseCode = "204", description = "当前没有本人可见的运行任务", content = @Content)
+    @ApiResponse(responseCode = "200", description = "当前正在运行的清洗任务", useReturnTypeSchema = true)
     public ResponseEntity<Job> active(HttpServletRequest request) {
         Job job = service.active(sessions.requireLogin(request).user());
         return job == null ? ResponseEntity.noContent().build() : ResponseEntity.ok(job);
@@ -66,6 +69,7 @@ public class CatalogCleaningController {
 
     @GetMapping("/catalog/cleaning/jobs/{id}")
     @Operation(summary = "查看指定清洗任务的进度和结果统计")
+    @ApiResponse(responseCode = "200", description = "清洗任务进度与数量", useReturnTypeSchema = true)
     public Job job(@PathVariable long id, HttpServletRequest request) {
         return service.job(sessions.requireLogin(request).user(), id);
     }
@@ -83,6 +87,7 @@ public class CatalogCleaningController {
     @Operation(
             summary = "预览本地来源商品及预计清洗数量",
             description = "品牌必填。关键词仅筛选预览表，预计清洗数量按品牌、建档日及是否包含未映射待审计算。")
+    @ApiResponse(responseCode = "200", description = "可见来源分页和预计清洗数量", useReturnTypeSchema = true)
     public Preview preview(
             @RequestParam String brandName,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE)
@@ -107,6 +112,7 @@ public class CatalogCleaningController {
             summary = "分页查询清洗结果及状态计数",
             description =
                     "关键词匹配商品名或货号。日期与 unknownDate 互斥。状态可选 PENDING、PASSED、REVIEW_REQUIRED、ERROR、EXCLUDED。")
+    @ApiResponse(responseCode = "200", description = "清洗结果分页及状态数量", useReturnTypeSchema = true)
     public Results results(
             @Parameter(description = "省略时包含 OPPO 手机和一加手机") @RequestParam(required = false)
                     String brandName,
@@ -130,7 +136,8 @@ public class CatalogCleaningController {
     }
 
     @GetMapping("/source-goods/{id}")
-    @Operation(summary = "查看来源七字段、清洗候选与当前规格颜色映射")
+    @Operation(summary = "查看来源原文、清洗候选与当前规格颜色映射", description = "待审核记录按当前原文返回归类结果及需要修正的原因。")
+    @ApiResponse(responseCode = "200", description = "来源详情及清洗候选", useReturnTypeSchema = true)
     public Detail detail(@PathVariable long id, HttpServletRequest request) {
         return service.detail(sessions.requireLogin(request).user(), id);
     }
@@ -138,7 +145,9 @@ public class CatalogCleaningController {
     @PostMapping("/source-goods/{id}/review")
     @Operation(
             summary = "通过审核或排除来源",
-            description = "两种操作均需 recordVersion。APPROVE 需要完整 target，EXCLUDE 无需 target。reason 可省略。")
+            description =
+                    "两种操作均需 recordVersion。APPROVE 需要完整 target，系列须与 goodsField4 一致，机型和配置须与通过 cateName、skuName 校验的政策名一致。政策名末尾带大写 A 时，modelName 使用带「（A）」的候选机型。颜色由采购确认。CORRECT_SOURCE 须在吉客云修正后重新导入清洗。EXCLUDE 无需 target。")
+    @ApiResponse(responseCode = "200", description = "审核后的来源及映射详情", useReturnTypeSchema = true)
     public Detail review(
             @PathVariable long id, @Valid @RequestBody Review body, HttpServletRequest request) {
         return service.review(sessions.requireLogin(request).user(), id, body);

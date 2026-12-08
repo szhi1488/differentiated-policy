@@ -8,8 +8,8 @@
         <relativePath />
     </parent>
     <groupId>com.company</groupId>
-    <artifactId>policy</artifactId>
-    <version>0.0.1-SNAPSHOT</version>
+    <artifactId>differentiated-policy</artifactId>
+    <version>0.0.2</version>
     <name>differentiated-policy</name>
     <properties>
         <java.version>17</java.version>
@@ -91,6 +91,13 @@
         </dependency>
     </dependencies>
     <build>
+        <!-- application.yml 的占位符由 Spring 启动时解析，IDEA 和 Maven 均原样复制资源。 -->
+        <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+                <filtering>false</filtering>
+            </resource>
+        </resources>
         <plugins>
             <plugin>
                 <groupId>org.springframework.boot</groupId>

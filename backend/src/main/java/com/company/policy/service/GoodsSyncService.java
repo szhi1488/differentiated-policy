@@ -4,8 +4,9 @@ import com.company.policy.dto.GoodsSyncRequest;
 import com.company.policy.vo.CurrentUserResponse;
 import com.company.policy.vo.GoodsSyncResponse;
 import com.company.policy.vo.GoodsSyncResponse.Overview;
+import com.company.policy.vo.GoodsSyncResponse.Source;
 import com.company.policy.vo.GoodsSyncResponse.SourceBrands;
-import com.company.policy.vo.GoodsSyncResponse.SourcePage;
+import com.company.policy.vo.PageResponse;
 import java.time.LocalDate;
 
 /** 管理吉客云源商品的分页导入和断点续跑，并提供已导入商品查询。 */
@@ -22,11 +23,11 @@ public interface GoodsSyncService {
     /** 核对版本后，从已保存的断点继续暂停的导入任务。 */
     GoodsSyncResponse resume(CurrentUserResponse session, long id, int version);
 
-    /** 核对版本后结束已暂停的导入任务。 */
+    /** 核对品牌和版本后取消排队、运行或暂停的导入，清除本批次的暂存商品。 */
     GoodsSyncResponse cancel(CurrentUserResponse session, long id, int version);
 
     /** 按品牌、建档日期和关键词分页查询已入库的源商品。 */
-    SourcePage sources(
+    PageResponse<Source> sources(
             CurrentUserResponse session,
             String brand,
             String keyword,
@@ -34,6 +35,6 @@ public interface GoodsSyncService {
             int page,
             int size);
 
-    /** 每次最多处理一页源商品，成功入库后保存导入进度和续拉游标。 */
+    /** 每次读取一页，暂存分页原文并更新游标，末阶段结束后在一个事务中发布整批商品。 */
     void processNextPage();
 }

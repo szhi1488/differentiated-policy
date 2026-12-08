@@ -1,13 +1,18 @@
 <script setup>
 import { usePolicySubmissionDetail } from '../../../composables/usePolicySubmissions'
-import { policyStatusLabel, POLICY_STATUS_TYPES, policyIsEditable } from '../../../constants/policy'
+import {
+  policyStatusLabel,
+  POLICY_STATUS_TYPES,
+  policyIsEditable,
+  policyCanWithdraw,
+} from '../../../constants/policy'
 import PolicySubmissionContent from './PolicySubmissionContent.vue'
 
 const props = defineProps({
   id: { type: String, required: true },
   editDisabled: { type: Boolean, default: false },
 })
-defineEmits(['edit'])
+defineEmits(['edit', 'withdraw'])
 
 const { detail, readDetail } = usePolicySubmissionDetail(props.id)
 const { data: application, loading, error } = detail
@@ -30,6 +35,15 @@ void readDetail()
         <el-tag :type="POLICY_STATUS_TYPES[application.status]">
           {{ policyStatusLabel(application) }}
         </el-tag>
+        <el-button
+          v-if="policyCanWithdraw(application)"
+          type="danger"
+          plain
+          :disabled="editDisabled"
+          @click="$emit('withdraw', application)"
+        >
+          撤回申请
+        </el-button>
         <el-button
           v-if="policyIsEditable(application.status)"
           type="primary"

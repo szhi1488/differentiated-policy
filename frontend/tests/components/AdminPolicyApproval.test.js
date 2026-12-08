@@ -9,10 +9,19 @@ import { reviewRound } from '../fixtures/policy-review-round'
 let wrapper
 afterEach(() => {
   wrapper?.unmount()
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
 })
 const button = (root, label) => root.findAll('button').find((node) => node.text() === label)
+const reviewReceipt = ({ decision, recordVersion, submissionVersion }) => ({
+  id: '5',
+  status: decision === 'APPROVE' ? 'APPROVED' : 'REJECTED',
+  recordVersion: recordVersion + 1,
+  submissionVersion,
+  reviewTime: '2026-11-23T12:10:00+08:00',
+  reviewStage: null,
+})
 
 async function openPurchaseLink(round) {
   const original = groupedPolicyDetail()
@@ -29,9 +38,11 @@ async function openPurchaseLink(round) {
       })
     }
     if (path === '/api/admin/policies/5/review' && options.method === 'POST') {
-      posts.push(JSON.parse(options.body))
-      Object.assign(round, { status: 'APPROVED', reviewStage: null, allowedActions: [] })
-      return Response.json({ id: '5' })
+      const body = JSON.parse(options.body)
+      posts.push(body)
+      const receipt = reviewReceipt(body)
+      Object.assign(round, receipt, { allowedActions: [] })
+      return Response.json(receipt)
     }
     return Response.json({ items: [], total: 0, counts: {} })
   })
@@ -45,10 +56,23 @@ async function openPurchaseLink(round) {
   return { posts, fetch }
 }
 
-it('采购待办直接在差异化政策中打开目标轮次，终审后回显已通过', async () => {
+it('采购待办打开目标轮次，取消会保留待审，确认通过只提交一次', async () => {
   const { posts } = await openPurchaseLink({ ...reviewRound(), reviewStage: 'PURCHASE_REVIEW' })
   expect(wrapper.get('[aria-label="政策详情内容"]').exists()).toBe(true)
   await button(wrapper, '通过').trigger('click')
+  await flushPromises()
+  expect(posts).toEqual([])
+  const confirmation = () => wrapper.get('[role="dialog"][aria-label="确认通过政策"]')
+  expect(confirmation().text()).toContain('ZC-000005')
+  expect(confirmation().text()).toContain('第 2 轮')
+  await button(confirmation(), '取消').trigger('click')
+  await flushPromises()
+  expect(posts).toEqual([])
+  expect(wrapper.get('[aria-label="政策详情内容"]').isVisible()).toBe(true)
+  await button(wrapper, '通过').trigger('click')
+  await flushPromises()
+  const confirm = button(confirmation(), '确认通过')
+  await Promise.all([confirm.trigger('click'), confirm.trigger('click')])
   await flushPromises()
   expect(posts).toEqual([
     { recordVersion: 4, submissionVersion: 2, decision: 'APPROVE', reviewRemark: null },
@@ -77,14 +101,20 @@ it('同单同轮调整参数顺序时保留驳回意见和正在提交的决定'
   expect(options.method).toBe('POST')
   expect(options.signal.aborted).toBe(false)
   expect(fetch.mock.calls).toHaveLength(reads + 1)
-  finish(Response.json({ id: '5' }))
+  finish(Response.json(reviewReceipt(JSON.parse(options.body))))
   await flushPromises()
 })
 
-it('关闭上一轮的过渡结束时仍显示刚切换的目标轮次', async () => {
-  const { fetch } = await openPurchaseLink({ ...reviewRound(), reviewStage: 'PURCHASE_REVIEW' })
+it('切换轮次后关闭上一轮的确认框，详情仍显示刚切换的目标轮次', async () => {
+  const { fetch, posts } = await openPurchaseLink({
+    ...reviewRound(),
+    reviewStage: 'PURCHASE_REVIEW',
+  })
   const detailDialog = () => wrapper.findAllComponents({ name: 'ElDialog' })[0]
   const oldDialog = detailDialog()
+  await button(wrapper, '通过').trigger('click')
+  await flushPromises()
+  expect(button(wrapper, '确认通过')).toBeDefined()
   oldDialog.vm.$emit('close')
   fetch.mockResolvedValueOnce(Response.json({ ...reviewRound(), submissionVersion: 1 }))
   await wrapper.setProps({
@@ -95,6 +125,8 @@ it('关闭上一轮的过渡结束时仍显示刚切换的目标轮次', async (
   await flushPromises()
   expect(detailDialog().props('modelValue')).toBe(true)
   expect(wrapper.text()).toContain('ZC-000005 · 第 1 轮')
+  expect(button(wrapper, '确认通过')).toBeUndefined()
+  expect(posts).toEqual([])
 })
 
 it.each([
@@ -108,6 +140,10 @@ it.each([
   })
   expect(wrapper.text()).toContain(prompt)
   expect(wrapper.text()).toContain('ZC-000005 · 第 2 轮')
+  await wrapper
+    .findAll('[role="tab"]')
+    .find((tab) => tab.text() === '本轮提交内容')
+    .trigger('click')
   expect(wrapper.text()).toContain('第2轮附件.pdf')
   expect(fetch.mock.calls.some(([path]) => path === '/api/admin/policies/5')).toBe(false)
   expect(button(wrapper, '通过')).toBeUndefined()
@@ -165,17 +201,25 @@ it.each(['缺失审核轮次', '已改期的获批原单'])('%s不会仅凭列�
   expect(calls.every(({ method }) => method === 'GET')).toBe(true)
 })
 
-async function openPolicy() {
-  const detail = groupedPolicyDetail()
+async function openPolicy({
+  detail = groupedPolicyDetail(),
+  review = () => Response.json({ message: '状态已变化' }, { status: 409 }),
+  readRound = () =>
+    Response.json({
+      ...reviewRound(),
+      recordVersion: detail.policy.recordVersion,
+      reviewStage: 'PURCHASE_REVIEW',
+    }),
+} = {}) {
   const fetch = vi.fn(async (path, options) => {
     if (options.method === 'POST') {
-      return Response.json({ message: '状态已变化' }, { status: 409 })
+      return review(options)
     }
     if (path === '/api/admin/policies/5') {
       return Response.json(detail)
     }
-    if (path === '/api/policy-reviews/5?submissionVersion=2') {
-      return Response.json({ ...reviewRound(), reviewStage: 'PURCHASE_REVIEW' })
+    if (path.startsWith('/api/policy-reviews/5?')) {
+      return readRound(path)
     }
     return Response.json({
       items: [{ ...detail.policy, perspective: 'RETAIL', platforms: ['JD'], applicant: '申请人' }],
@@ -193,6 +237,257 @@ async function openPolicy() {
   await flushPromises()
   return fetch
 }
+
+it.each([
+  ['POLICY_RECONFIRM_REQUIRED', '需重新确认政策范围', '重叠时段'],
+  ['POLICY_NO_EFFECTIVE_PERIOD', '本轮已无可生效时段', '原申报时段'],
+])('%s 时显示本轮的退回原因，采购确认驳回才提交决定', async (code, title, explanation) => {
+  const writes = []
+  await openPolicy({
+    review(options) {
+      const body = JSON.parse(options.body)
+      writes.push(body)
+      return body.decision === 'APPROVE'
+        ? Response.json({ code, message: '本轮需要重提' }, { status: 409 })
+        : Response.json(reviewReceipt(body))
+    },
+  })
+  await button(wrapper, '驳回').trigger('click')
+  await flushPromises()
+  await wrapper.get('textarea').setValue('请运营核对本轮活动')
+  await button(wrapper, '取消').trigger('click')
+  await flushPromises()
+  await button(wrapper, '通过').trigger('click')
+  await flushPromises()
+  await button(wrapper, '确认通过').trigger('click')
+  await flushPromises()
+
+  const notice = wrapper.get('.admin-policy-approval')
+  expect(notice.text()).toContain(title)
+  expect(notice.text()).toContain(explanation)
+  expect(notice.text()).toMatch(/ZC-000005\s*·\s*第 2 轮/)
+  expect(button(notice, '确认通过')).toBeUndefined()
+  expect(button(notice, '重新读取政策')).toBeUndefined()
+  if (code === 'POLICY_NO_EFFECTIVE_PERIOD') {
+    await button(notice, '返回详情').trigger('click')
+    await flushPromises()
+    const detail = wrapper.get('.admin-policy-dialog')
+    expect(detail.text()).toContain(title)
+    expect(button(detail, '通过')).toBeUndefined()
+    await button(detail, '去驳回').trigger('click')
+  } else {
+    await button(notice, '去驳回').trigger('click')
+  }
+  await flushPromises()
+  const rejection = wrapper.get('.admin-policy-rejection')
+  expect(rejection.get('textarea').element.value).toBe('请运营核对本轮活动')
+  const overlap = code === 'POLICY_RECONFIRM_REQUIRED'
+  const instruction =
+    '部分申报时段与其他政策重叠，仍有叠加选项需要确认。请打开原申请，逐段确认执行哪些政策、是否叠加，再重新提交。'
+  if (overlap) {
+    expect(rejection.text()).toContain(instruction)
+  } else {
+    expect(rejection.text()).not.toContain(instruction)
+  }
+  expect(writes.map((write) => write.decision)).toEqual(['APPROVE'])
+  const confirm = button(rejection, '确认驳回')
+  await Promise.all([confirm.trigger('click'), confirm.trigger('click')])
+  await flushPromises()
+  expect(writes).toHaveLength(2)
+  expect(writes[1]).toEqual({
+    recordVersion: 4,
+    submissionVersion: 2,
+    decision: 'REJECT',
+    reviewRemark: overlap ? instruction + '\n请运营核对本轮活动' : '请运营核对本轮活动',
+  })
+})
+
+it.each([
+  [
+    '请求超时',
+    ({ signal }) =>
+      new Promise((_, reject) =>
+        signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), {
+          once: true,
+        }),
+      ),
+  ],
+  ['网络中断', () => Promise.reject(new TypeError('connection lost'))],
+  ['响应无法解析', () => new Response('{')],
+  ['回执缺少轮次', () => Response.json({ id: '5' })],
+  ['服务暂时不可用', () => Response.json({}, { status: 503 })],
+  ['版本冲突', () => Response.json({ message: '版本冲突' }, { status: 409 })],
+])('%s后重开审核仍保留意见，复核成功后才允许再次确认', async (scenario, failedReview) => {
+  const detail = groupedPolicyDetail()
+  let readUnavailable = false
+  const writes = []
+  const fetch = await openPolicy({
+    detail,
+    review(options) {
+      writes.push(JSON.parse(options.body))
+      if (writes.length === 1) {
+        readUnavailable = true
+        return failedReview(options)
+      }
+      return Response.json(reviewReceipt(writes[1]))
+    },
+    readRound() {
+      return readUnavailable
+        ? Response.json({ message: '暂时无法读取本轮' }, { status: 503 })
+        : Response.json({
+            ...reviewRound(),
+            reviewStage: 'PURCHASE_REVIEW',
+            recordVersion: detail.policy.recordVersion,
+          })
+    },
+  })
+  await button(wrapper, '驳回').trigger('click')
+  await flushPromises()
+  await wrapper.get('textarea').setValue('请核对第二轮补贴')
+  if (scenario === '请求超时') {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  }
+  await button(wrapper, '确认驳回').trigger('click')
+  if (scenario === '请求超时') {
+    await vi.advanceTimersByTimeAsync(25_000)
+    vi.useRealTimers()
+  }
+  await flushPromises()
+  expect(writes).toHaveLength(1)
+  await button(wrapper, '取消').trigger('click')
+  wrapper.findAllComponents({ name: 'ElDialog' })[0].vm.$emit('update:modelValue', false)
+  await flushPromises()
+  readUnavailable = false
+  detail.policy.recordVersion = 7
+  await wrapper.get('[aria-label="审核政策 ZC-000005"]').trigger('click')
+  await flushPromises()
+  window.dispatchEvent(new Event('focus'))
+  await flushPromises()
+  expect(button(wrapper, '驳回').element.disabled).toBe(true)
+  expect(wrapper.text()).toContain(scenario === '版本冲突' ? '版本冲突' : '终审结果待核对')
+  expect(wrapper.text()).toContain('请核对第二轮补贴')
+  await button(wrapper, '驳回').trigger('click')
+  expect(writes).toHaveLength(1)
+
+  readUnavailable = true
+  await button(wrapper, '重新读取政策').trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('暂时无法读取本轮')
+  expect(wrapper.text()).toContain('请核对第二轮补贴')
+  readUnavailable = false
+  const before = fetch.mock.calls.length
+  await button(wrapper, '重新读取政策').trigger('click')
+  await flushPromises()
+  expect(fetch.mock.calls.slice(before).map(([path]) => path)).toContain(
+    '/api/policy-reviews/5?submissionVersion=2',
+  )
+  await button(wrapper, '驳回').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('textarea').element.value).toBe('请核对第二轮补贴')
+  expect(writes).toHaveLength(1)
+  await button(wrapper, '确认驳回').trigger('click')
+  await flushPromises()
+  expect(writes[1]).toEqual({
+    recordVersion: 7,
+    submissionVersion: 2,
+    decision: 'REJECT',
+    reviewRemark: '请核对第二轮补贴',
+  })
+})
+
+it('确认响应丢失但原轮已获批时，自动读回签署状态并退出办理', async () => {
+  const detail = groupedPolicyDetail()
+  let handled = false
+  const fetch = await openPolicy({
+    detail,
+    review() {
+      handled = true
+      Object.assign(detail.policy, { status: 'APPROVED', recordVersion: 5, reviewable: false })
+      return Promise.reject(new TypeError('connection lost'))
+    },
+    readRound() {
+      return Response.json({
+        ...reviewRound(),
+        status: detail.policy.status,
+        recordVersion: detail.policy.recordVersion,
+        reviewStage: handled ? null : 'PURCHASE_REVIEW',
+        allowedActions: handled ? [] : ['APPROVE', 'REJECT'],
+      })
+    },
+  })
+  await button(wrapper, '通过').trigger('click')
+  await flushPromises()
+  await button(wrapper, '确认通过').trigger('click')
+  await flushPromises()
+  expect(wrapper.findAllComponents({ name: 'ElDialog' })[1].props('modelValue')).toBe(false)
+  expect(button(wrapper, '通过')).toBeUndefined()
+  expect(wrapper.get('[aria-label="政策详情内容"]').text()).toContain('当前执行内容')
+  expect(wrapper.text()).not.toContain('终审结果待核对')
+  expect(fetch.mock.calls.filter(([, options]) => options.method === 'POST')).toHaveLength(1)
+})
+
+it('列表终审遇到冲突又有新轮时，重读原轮的实际结果，意见不带到新轮', async () => {
+  const detail = groupedPolicyDetail()
+  const original = { ...reviewRound(), reviewStage: 'PURCHASE_REVIEW' }
+  const writes = []
+  const fetch = await openPolicy({
+    detail,
+    review(options) {
+      writes.push(JSON.parse(options.body))
+      Object.assign(original, {
+        status: 'REJECTED',
+        reviewStage: null,
+        allowedActions: [],
+        currentSubmissionVersion: 3,
+        recordVersion: null,
+      })
+      detail.policy.submissionVersion = 3
+      detail.policy.recordVersion = 7
+      detail.audit = { ...detail.audit, submissionVersion: 3 }
+      detail.snapshot.submissionVersion = 3
+      return Response.json({ message: '版本冲突' }, { status: 409 })
+    },
+    readRound(path) {
+      return Response.json(
+        path.endsWith('=2')
+          ? original
+          : {
+              ...original,
+              status: 'PENDING',
+              submissionVersion: 3,
+              recordVersion: 7,
+              reviewStage: 'PURCHASE_REVIEW',
+              allowedActions: ['APPROVE', 'REJECT'],
+            },
+      )
+    },
+  })
+  await button(wrapper, '驳回').trigger('click')
+  await flushPromises()
+  await wrapper.get('textarea').setValue('第二轮的意见')
+  const before = fetch.mock.calls.length
+  await button(wrapper, '确认驳回').trigger('click')
+  await flushPromises()
+  window.dispatchEvent(new Event('focus'))
+  await flushPromises()
+  const reads = fetch.mock.calls
+    .slice(before)
+    .filter(([, options]) => options.method !== 'POST')
+    .map(([path]) => path)
+  expect(reads).toContain('/api/policy-reviews/5?submissionVersion=2')
+  expect(reads).not.toContain('/api/policy-reviews/5?submissionVersion=3')
+  expect(wrapper.text()).toContain('ZC-000005 · 第 2 轮')
+  expect(wrapper.text()).toContain('第二轮的意见')
+  expect(wrapper.findAllComponents({ name: 'ElDialog' })[1].props('modelValue')).toBe(false)
+  expect(writes).toHaveLength(1)
+  wrapper.findAllComponents({ name: 'ElDialog' })[0].vm.$emit('update:modelValue', false)
+  await flushPromises()
+  await wrapper.get('[aria-label="审核政策 ZC-000005"]').trigger('click')
+  await flushPromises()
+  await button(wrapper, '驳回').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('textarea').element.value).toBe('')
+})
 
 it.each(['查看', '审核'])('%s先显示申请商品与附件，轮次失败后可以单独重读资格', async (mode) => {
   const detail = groupedPolicyDetail()
@@ -240,16 +535,17 @@ it.each(['查看', '审核'])('%s先显示申请商品与附件，轮次失败�
   expect(fetch.mock.calls.filter(([path]) => path === '/api/admin/policies/5')).toHaveLength(1)
 })
 
-it.each(['通过', '驳回'])('管理员根据本轮申请内容直接%s，冲突后重新读取', async (action) => {
+it.each(['通过', '驳回'])('采购确认%s后提交本轮决定，冲突后重新读取', async (action) => {
   const fetch = await openPolicy()
   expect(wrapper.text()).toContain('机型及补贴信息')
   expect(wrapper.text()).not.toMatch(/覆盖预览|生效范围|覆盖结果/)
   await button(wrapper, action).trigger('click')
+  await flushPromises()
+  expect(fetch.mock.calls.some(([, options]) => options.method === 'POST')).toBe(false)
   if (action === '驳回') {
-    await flushPromises()
     await wrapper.get('textarea').setValue('请修改补贴')
-    await button(wrapper, '确认驳回').trigger('click')
   }
+  await button(wrapper, `确认${action}`).trigger('click')
   await flushPromises()
   const writes = fetch.mock.calls.filter(([, options]) => options.method === 'POST')
   expect(writes).toHaveLength(1)
@@ -324,6 +620,8 @@ it('采购从当前轮查看初审签署人和同组结办，迟到的终审自�
   expect(members()).toContain('同组他人已处理')
   await button(wrapper, '通过').trigger('click')
   await flushPromises()
+  await button(wrapper, '确认通过').trigger('click')
+  await flushPromises()
   expect(members()).toContain('采购同事')
   expect(members()).toContain('已批准')
   expect(button(wrapper, '通过')).toBeUndefined()
@@ -350,8 +648,9 @@ it.each(['列表过期', '连续聚焦'])(
       'fetch',
       vi.fn(async (path, options) => {
         if (options.method === 'POST') {
-          posts.push(JSON.parse(options.body))
-          return Response.json({ id: '5' })
+          const body = JSON.parse(options.body)
+          posts.push(body)
+          return Response.json(reviewReceipt(body))
         }
         if (path === '/api/admin/policies/5') {
           if (pause) {
@@ -417,6 +716,8 @@ it.each(['列表过期', '连续聚焦'])(
     await openReview()
     await flushPromises()
     await button(wrapper, '通过').trigger('click')
+    await flushPromises()
+    await button(wrapper, '确认通过').trigger('click')
     await flushPromises()
     expect(posts).toEqual([
       { recordVersion: 5, submissionVersion: 3, decision: 'APPROVE', reviewRemark: null },

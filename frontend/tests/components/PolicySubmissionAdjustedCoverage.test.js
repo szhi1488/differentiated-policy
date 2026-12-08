@@ -2,7 +2,10 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { ElDatePicker } from 'element-plus'
 import { afterEach, expect, it, vi } from 'vitest'
-import { readSubmissionPreview } from '../../src/utils/policy-applicability'
+import {
+  readSubmissionPreview,
+  restoreInterruptedDecisions,
+} from '../../src/utils/policy-applicability'
 import PolicySubmissionCoverage from '../../src/views/apply/components/PolicySubmissionCoverage.vue'
 import { matchedPreview } from '../fixtures/policy-applicability'
 
@@ -26,6 +29,7 @@ const option = {
 // 延期的拟议区间沿用原单补贴。服务端按每个底层时段接收决定。
 function applicability({ billion = false, end = previousEnd, continuesPrevious = true } = {}) {
   const result = matchedPreview(billion, '27')
+  result.effectiveFrom = beginning
   const item = result.scopes[0]
   const [application, existing] = item.policies
   Object.assign(application, {
@@ -84,8 +88,12 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 
-async function render(result, additionalProps = {}) {
-  const preview = readSubmissionPreview({ applicability: result, confirmationToken: '已核对' })
+async function render(result, additionalProps = {}, restoredDecisions = []) {
+  const preview = readSubmissionPreview({
+    applicability: result,
+    confirmationToken: '已核对',
+    restoredDecisions,
+  })
   wrapper = mount(PolicySubmissionCoverage, {
     props: { preview: { ...preview, ...additionalProps } },
     attachTo: document.body,
@@ -102,6 +110,121 @@ async function submit() {
   await button('确认提交').trigger('click')
   return wrapper.emitted('confirm')[0][0]
 }
+
+it('回填随单延期的两段决定，继续按原单显示，提交时使用本次预览凭证', async () => {
+  const result = applicability({ end: extended })
+  const { scope } = result.scopes[0]
+  const decisions = [
+    { scope, through: previousEnd, choice: 'SELECT', selectedPolicyIds: ['27'] },
+    { scope, through: applicationEnd, choice: 'SELECT', selectedPolicyIds: [extensionId] },
+  ]
+  const adjustments = [{ target: option.target, endTime: extended, reason: '延续活动' }]
+  await render(
+    result,
+    {
+      options: [option],
+      previousAdjustments: adjustments,
+      adjustmentsNeedReview: false,
+      confirmationToken: '当前调整预览',
+    },
+    decisions,
+  )
+  expect(wrapper.find('.policy-end-dialog').exists()).toBe(false)
+  expect(ranges()).toHaveLength(1)
+  expect(checkbox(ranges()[0], '27').element.checked).toBe(true)
+  expect(checkbox(ranges()[0], '30').element.checked).toBe(false)
+  expect(await submit()).toEqual({
+    confirmationToken: '当前调整预览',
+    endAdjustments: adjustments,
+    decisions,
+  })
+})
+
+it('连续延期段仅部分可回填时，保留前一段，变化的段单独确认', async () => {
+  const result = applicability({ end: extended })
+  const { scope } = result.scopes[0]
+  await render(result, {}, [
+    { scope, through: previousEnd, choice: 'SELECT', selectedPolicyIds: ['27'] },
+  ])
+  expect(ranges()).toHaveLength(2)
+  expect(checkbox(ranges()[0], '27').element.checked).toBe(true)
+  expect(ranges()[1].find('input:checked').exists()).toBe(false)
+  expect(button('确认整单并提交').element.disabled).toBe(true)
+})
+
+it('同配置不同颜色分别回填和修改之前的选择', async () => {
+  const result = applicability()
+  const first = result.scopes[0]
+  const second = structuredClone(first)
+  second.scope.goodsId = '8002'
+  for (const policy of second.policies) {
+    Object.assign(policy.selections[0].products[0], { goodsId: '8002', colorName: '墨黑' })
+  }
+  result.scopes.push(second)
+  const previous = [
+    { scope: first.scope, through: previousEnd, choice: 'SELECT', selectedPolicyIds: ['27'] },
+    { scope: second.scope, through: previousEnd, choice: 'SELECT', selectedPolicyIds: ['30'] },
+  ]
+  await render(result, {}, previous)
+  expect(ranges()).toHaveLength(2)
+  expect(checkbox(ranges()[0], '27').element.checked).toBe(true)
+  expect(checkbox(ranges()[1], '27').element.checked).toBe(false)
+  await checkbox(ranges()[1], '27').setValue(true)
+  expect(await submit()).toEqual([previous[0], { ...previous[1], selectedPolicyIds: ['27', '30'] }])
+})
+
+it('同一平台同一商品同一截止秒按渠道独立恢复、显示并回传', async () => {
+  const result = applicability()
+  const [retail] = result.scopes
+  retail.scope.platformCode = 'PDD'
+  const [billion] = applicability({ billion: true }).scopes
+  billion.policies[0].selections[0].cardType = 'COMMON'
+  billion.policies[0].selections[0].quantity = null
+  result.scopes.push(billion)
+  const previous = [retail, billion].map(({ scope }, index) => ({
+    scope,
+    through: previousEnd,
+    choice: 'SELECT',
+    selectedPolicyIds: [index === 0 ? '27' : '30'],
+  }))
+  const interrupted = { applicability: result, decisions: previous }
+  const changed = structuredClone(result)
+  changed.scopes[0].policies[0].selections[0].subsidy.fixedAmount = '0.01'
+  expect(restoreInterruptedDecisions(interrupted, { applicability: changed })).toEqual([
+    previous[1],
+  ])
+  await render(result, {}, previous)
+  expect(wrapper.findAll('.scope-platform h3').map((h) => h.text())).toEqual([
+    '零售渠道 · 拼多多',
+    '百亿渠道 · 拼多多',
+  ])
+  expect(wrapper.findAll('.scope-card')).toHaveLength(2)
+  const [retailRange, billionRange] = ranges()
+  expect(checkbox(retailRange, '27').element.checked).toBe(true)
+  expect(checkbox(retailRange, '30').element.checked).toBe(false)
+  expect(checkbox(billionRange, '27').element.checked).toBe(false)
+  expect(checkbox(billionRange, '30').element.checked).toBe(true)
+  await checkbox(billionRange, '27').setValue(true)
+  expect(await submit()).toEqual([previous[0], { ...previous[1], selectedPolicyIds: ['27', '30'] }])
+})
+
+it('百亿渠道回填原轮次勾选的部分候选', async () => {
+  const result = applicability({ billion: true })
+  const { scope, policies, segments } = result.scopes[0]
+  policies.push({ ...policies[1], policyId: '31', policyCode: 'ZC-000031' })
+  segments[0].eligiblePolicyIds.push('31')
+  const decision = {
+    scope,
+    through: previousEnd,
+    choice: 'SELECT',
+    selectedPolicyIds: ['27', '31'],
+  }
+  await render(result, {}, [decision])
+  expect(checkbox(ranges()[0], '27').element.checked).toBe(true)
+  expect(checkbox(ranges()[0], '31').element.checked).toBe(true)
+  expect(checkbox(ranges()[0], '30').element.checked).toBe(false)
+  expect(await submit()).toEqual([decision])
+})
 
 async function adjustAfterSelecting(adjusted, newEnd, reason) {
   vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-25T12:00:00+08:00'))
@@ -188,6 +311,19 @@ it('延期区间出现新的同组候选时，只需重新选择变化的区间'
   ])
 })
 
+it('重算将交集起点提前时，新增时段须重新选单', async () => {
+  const adjusted = applicability({ end: shortened })
+  adjusted.effectiveFrom = '2026-12-31T23:59:59+08:00'
+  adjusted.scopes[0].segments[0].from = adjusted.effectiveFrom
+  for (const policy of adjusted.scopes[0].policies) {
+    policy.effectiveFrom = adjusted.effectiveFrom
+  }
+  await adjustAfterSelecting(adjusted, shortened, '调整活动时段')
+  expect(ranges()[0].text()).toContain('2026-12-31 23:59:59')
+  expect(ranges()[0].find('input:checked').exists()).toBe(false)
+  expect(button('确认整单并提交').element.disabled).toBe(true)
+})
+
 it('同配置三件商品共用一次勾选，六个商品时段各自提交', async () => {
   const result = applicability({ end: extended })
   const [first] = result.scopes
@@ -261,25 +397,27 @@ it.each([
   ).toThrow('适用范围预览不完整，请重新预览。')
 })
 
-it.each(['27', 'STACK'])('百亿延期交接处选 %s 一次，两个原始时段都收到对应决定', async (value) => {
+it.each([false, true])('百亿延期交接只勾选一次并按段转换延期标识（叠加：%s）', async (stack) => {
   const result = applicability({ end: extended, billion: true })
   await render(result)
   expect(ranges()).toHaveLength(1)
   const [range] = ranges()
   expect(
     range
-      .findAll('input[type="radio"]')
+      .findAll('input[type="checkbox"]')
       .map((node) => node.element.value)
       .sort(),
-  ).toEqual(['27', '30', 'STACK'])
-  await checkbox(range, value).setValue()
+  ).toEqual(['27', '30'])
+  await checkbox(range, '27').setValue(true)
+  if (stack) {
+    await checkbox(range, '30').setValue(true)
+  }
   expect(await submit()).toEqual(
     result.scopes[0].segments.map(({ through, eligiblePolicyIds }) => ({
       scope: result.scopes[0].scope,
       through,
-      ...(value === 'STACK'
-        ? { choice: 'STACK' }
-        : { choice: 'CHOOSE_ONE', policyId: eligiblePolicyIds[1] }),
+      choice: 'SELECT',
+      selectedPolicyIds: stack ? [...eligiblePolicyIds].sort() : [eligiblePolicyIds[1]],
     })),
   )
 })

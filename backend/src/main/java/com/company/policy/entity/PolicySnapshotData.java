@@ -13,7 +13,8 @@ public record PolicySnapshotData(
         Form form,
         List<Goods> goods,
         @JsonInclude(JsonInclude.Include.NON_NULL) PolicyConsent consent,
-        @JsonInclude(JsonInclude.Include.NON_DEFAULT) boolean wholeConfigurationSelection) {
+        @JsonInclude(JsonInclude.Include.NON_DEFAULT) boolean wholeConfigurationSelection,
+        @JsonInclude(JsonInclude.Include.NON_NULL) PolicyLateSubmission lateSubmission) {
     public record Form(
             Integer recordVersion,
             String perspective,
@@ -21,6 +22,7 @@ public record PolicySnapshotData(
             String verifyType,
             List<String> sceneTypes,
             Boolean estimated,
+            Boolean contentScene,
             String startTime,
             String endTime,
             String specialRemark,
@@ -41,6 +43,7 @@ public record PolicySnapshotData(
 
     public record Target(String spuId, String ram, String rom, String goodsId) {}
 
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public record SubsidyPlan(
             String key,
             String subsidyMode,
@@ -59,7 +62,6 @@ public record PolicySnapshotData(
             String seriesName,
             String spuId,
             String modelName,
-            String edition,
             String ram,
             String rom,
             String goodsName,

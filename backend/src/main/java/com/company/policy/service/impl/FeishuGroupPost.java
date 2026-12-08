@@ -9,21 +9,15 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 
-/** 构建群公告富文本，按飞书实际接收的完整消息请求计算字节数。 */
+/** 构建普通群消息富文本和飞书消息请求，按实际请求计算政策群卡的字节数。 */
 final class FeishuGroupPost {
     static final int MAX_MESSAGE_BYTES = 30_000;
 
     private FeishuGroupPost() {}
 
-    static boolean fits(
-            ObjectMapper json,
-            String chatId,
-            String summary,
-            List<String> mentionOpenIds,
-            String uuid) {
-        var content = content(json, summary, mentionOpenIds);
+    static boolean cardFits(ObjectMapper json, String chatId, JsonNode card, String uuid) {
         try {
-            return json.writeValueAsBytes(messageRequest(chatId, "post", content, uuid)).length
+            return json.writeValueAsBytes(messageRequest(chatId, "interactive", card, uuid)).length
                     <= MAX_MESSAGE_BYTES;
         } catch (JsonProcessingException invalid) {
             throw new Failure(Kind.PERMANENT, "飞书投递内容无法编码");

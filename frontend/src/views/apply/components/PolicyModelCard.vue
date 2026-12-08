@@ -39,7 +39,6 @@ const modelGroups = computed(() => {
         key,
         spuId: item.spuId,
         path: [item.brand, item.series, item.model].join(' / '),
-        version: item.version,
         configurations: new Map(),
       })
     }
@@ -98,10 +97,6 @@ const modelGroups = computed(() => {
                 {{ catalogConfigLabel(item.config) }}
               </el-tag>
             </dd>
-          </div>
-          <div v-if="group.version">
-            <dt>版本</dt>
-            <dd>{{ group.version }}</dd>
           </div>
           <div v-if="special">
             <dt>颜色</dt>

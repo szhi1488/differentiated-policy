@@ -1,7 +1,5 @@
 package com.company.policy.service.impl;
 
-import static com.company.policy.service.impl.PolicyApplyServiceImpl.now;
-
 import com.company.policy.mapper.PolicyDeliveryMapper;
 import com.company.policy.mapper.PolicyDeliveryMapper.Item;
 import com.company.policy.mapper.PolicyDeliveryMapper.TrialCard;
@@ -10,6 +8,7 @@ import com.company.policy.service.PolicyFeishuSender;
 import com.company.policy.service.PolicyFeishuSender.Delivery;
 import com.company.policy.service.PolicyFeishuSender.Failure;
 import com.company.policy.service.PolicyFeishuSender.Kind;
+import com.company.policy.support.policy.PolicyTimes;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -27,13 +26,16 @@ class PolicyDeliveryWorkerImpl implements PolicyDeliveryWorker {
     private final TransactionTemplate tx;
     private final ObjectMapper json;
     private final PolicyFeishuSender sender;
+    private final PolicyTimes policyTimes;
 
     PolicyDeliveryWorkerImpl(
             @Value("${feishu.tenant-key:}") String tenant,
             PolicyDeliveryMapper queue,
             TransactionTemplate tx,
             ObjectMapper json,
-            PolicyFeishuSender sender) {
+            PolicyFeishuSender sender,
+            PolicyTimes policyTimes) {
+        this.policyTimes = policyTimes;
         this.tenant = tenant;
         this.queue = queue;
         this.tx = tx;
@@ -57,7 +59,7 @@ class PolicyDeliveryWorkerImpl implements PolicyDeliveryWorker {
         var claim =
                 tx.execute(
                         ignored -> {
-                            var at = now();
+                            var at = policyTimes.now();
                             return claim(queue.next(tenant, at), owner, at);
                         });
         return deliver(claim);
@@ -72,7 +74,7 @@ class PolicyDeliveryWorkerImpl implements PolicyDeliveryWorker {
         var claim =
                 tx.execute(
                         ignored -> {
-                            var at = now();
+                            var at = policyTimes.now();
                             var id = queue.nextTrialCard(tenant, row, at);
                             return claim(id, owner, at);
                         });
@@ -117,7 +119,7 @@ class PolicyDeliveryWorkerImpl implements PolicyDeliveryWorker {
         var item = claim.delivery();
         tx.executeWithoutResult(
                 ignored -> {
-                    var at = now();
+                    var at = policyTimes.now();
                     if (queue.finish(item.id(), claim.owner(), "SENT", receipt, at, null, null) == 0
                             && !acceptLateReceipt(item, receipt, at)) return;
                     attachTask(item.action(), item.memberId(), receipt);
@@ -170,6 +172,16 @@ class PolicyDeliveryWorkerImpl implements PolicyDeliveryWorker {
         boolean uncertain =
                 "SENDING".equals(item.deliveryStatus()) || "UNKNOWN".equals(item.deliveryStatus());
         boolean guardedCreate = !isClosing(action);
+        if (create
+                && uncertain
+                && "SUBMITTED".equals(item.eventKey())
+                && !active(item)
+                && queue.hasWithdrawalClosure(id)) {
+            if (payload.path("requiresWriteGuard").asBoolean()
+                    && !payload.hasNonNull("requestFingerprint"))
+                return stop(id, false, "本轮已撤回，原邀请尚未通过发送前核验。", "CANCELLED");
+            return awaitWithdrawalReceipt(item, payload, at);
+        }
         if (guardedCreate && uncertain && !payload.hasNonNull("requestFingerprint")) {
             if (!payload.path("requiresWriteGuard").asBoolean())
                 return stop(id, true, "投递缺少写前指纹，请核对原请求是否送达。", "UNKNOWN");
@@ -244,6 +256,48 @@ class PolicyDeliveryWorkerImpl implements PolicyDeliveryWorker {
         return new Claim(delivery, owner, item.attempts() + 1, uncertain, first);
     }
 
+    // 撤回后的领取只核对原请求的回执。迟到响应和已核实的 GUID 会提前唤醒关闭动作。
+    private Claim awaitWithdrawalReceipt(Item item, ObjectNode payload, LocalDateTime at) {
+        String key =
+                PolicyFeishuSender.idempotencyKey(
+                        tenant,
+                        item.policyId(),
+                        item.version(),
+                        item.eventKey(),
+                        item.actionType(),
+                        item.recipientKey());
+        LocalDateTime deadline = null;
+        if (item.attempts() > 0
+                && payload.hasNonNull("requestFingerprint")
+                && payload.hasNonNull("requestRecipient")) {
+            try {
+                deadline =
+                        creationDeadline(
+                                item.actionType(),
+                                LocalDateTime.parse(payload.path("firstAttemptAt").asText()));
+            } catch (java.time.format.DateTimeParseException invalid) {
+                // 首次请求时间无效时，请运维凭原飞书记录核对。
+            }
+        }
+        boolean waiting = deadline != null && at.isBefore(deadline);
+        payload.put("withdrawalReceiptState", waiting ? "WAITING" : "MANUAL");
+        payload.put("withdrawalReceiptKey", key);
+        if ("SEND_CARD".equals(item.actionType()) && payload.hasNonNull("requestRecipient")) {
+            payload.put(
+                    "withdrawalCardMarker",
+                    PolicyFeishuSender.noticeElementId(
+                            payload.get("requestRecipient").asText(),
+                            key,
+                            item.recipientKey(),
+                            item.policyId(),
+                            item.version()));
+        }
+        String message = waiting ? "本轮已撤回，等待原邀请回执。原投递编号 " : "本轮已撤回，需人工核对原飞书回执。原投递编号 ";
+        queue.awaitWithdrawalReceipt(
+                item.id(), waiting ? deadline : null, message + key, payload.toString());
+        return COMPLETED_LOCALLY;
+    }
+
     private Claim stop(long id, boolean uncertain, String reason, String status) {
         queue.stopLocked(id, uncertain ? "UNKNOWN" : status, reason);
         return COMPLETED_LOCALLY;
@@ -272,8 +326,11 @@ class PolicyDeliveryWorkerImpl implements PolicyDeliveryWorker {
 
     // 飞书按创建标识去重，保留网络时间余量；原 ID 上的更新和结办可安全重放。
     static boolean withinWindow(String action, LocalDateTime first, LocalDateTime at) {
-        return isClosing(action)
-                || at.isBefore(first.plusMinutes(action.equals("CREATE_TASK") ? 4 : 55));
+        return isClosing(action) || at.isBefore(creationDeadline(action, first));
+    }
+
+    private static LocalDateTime creationDeadline(String action, LocalDateTime first) {
+        return first.plusMinutes("CREATE_TASK".equals(action) ? 4 : 55);
     }
 
     private void failed(Claim claim, Failure failure) {
@@ -282,7 +339,7 @@ class PolicyDeliveryWorkerImpl implements PolicyDeliveryWorker {
                 failure.kind() != Kind.PERMANENT
                         && failure.kind() != Kind.OBSOLETE
                         && claim.attempt() < MAX_ATTEMPTS;
-        var next = now().plusSeconds(1L << claim.attempt());
+        var next = policyTimes.now().plusSeconds(1L << claim.attempt());
         if (uncertain && !withinWindow(claim.delivery().action(), claim.firstAttempt(), next))
             retry = false;
         String status =
@@ -308,7 +365,7 @@ class PolicyDeliveryWorkerImpl implements PolicyDeliveryWorker {
                         throw new IllegalStateException("无法核对迟到回执。", invalid);
                     }
                     if (late != null) {
-                        queue.recordLateReceipt(item.id(), late, now());
+                        queue.recordLateReceipt(item.id(), late, policyTimes.now());
                         attachTask(item.action(), item.memberId(), late);
                     } else {
                         queue.finish(

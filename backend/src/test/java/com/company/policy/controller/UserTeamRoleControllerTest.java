@@ -104,7 +104,30 @@ class UserTeamRoleControllerTest {
 
     @Test
     void teamRequiresOneQualifiedSubmitterAndAStaleVersionCannotReplaceIt() throws Exception {
+        mvc.perform(get("/api/admin/users/platform-candidates").session(admin))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.total").value(2))
+                .andExpect(
+                        jsonPath("$.items[*].id")
+                                .value(org.hamcrest.Matchers.containsInAnyOrder("2", "3")));
+        mvc.perform(
+                        write(
+                                put(TEAM),
+                                Map.of(
+                                        "expectedVersion",
+                                        0,
+                                        "members",
+                                        List.of(Map.of("userId", "1", "memberKind", "SUBMITTER")))))
+                .andExpect(status().isBadRequest());
         mvc.perform(team(0, "MEMBER", "MEMBER")).andExpect(status().isBadRequest());
+        mvc.perform(
+                        team(0, "SUBMITTER")
+                                .content(
+                                        """
+                        {"expectedVersion":0,"members":[{"userId":2,"memberKind":"SUBMITTER"}]}
+                        """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
         mvc.perform(team(0, "SUBMITTER", "SUBMITTER")).andExpect(status().isBadRequest());
         mvc.perform(team(0, "SUBMITTER", "MEMBER", "MEMBER")).andExpect(status().isBadRequest());
         mvc.perform(team(0, "SUBMITTER", "MEMBER")).andExpect(status().isNoContent());
@@ -131,11 +154,27 @@ class UserTeamRoleControllerTest {
         verify(notices).platformChanged(TENANT, JD, 3L, null);
         assertThat(jdbc.queryForList("SELECT user_id FROM user_platform_assignment", Long.class))
                 .containsExactly(2L);
+        mvc.perform(get("/api/admin/users/platform-candidates").session(admin))
+                .andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].id").value("2"));
     }
 
     @Test
-    void customRolesUnionRefreshesExistingSessionAndPermissionRemovalDemotesSubmitter()
-            throws Exception {
+    void permissionRemovalDemotesSubmitterAndRoleReplacementRefreshesTheSession() throws Exception {
+        var employee = session(2);
+        mvc.perform(team(0, "SUBMITTER", "MEMBER")).andExpect(status().isNoContent());
+        setOperationsPermissions(List.of("policy.read.platform_submitted"));
+        assertThat(
+                        jdbc.queryForList(
+                                "SELECT member_kind FROM user_platform_assignment ORDER BY user_id",
+                                String.class))
+                .containsExactly("MEMBER", "MEMBER");
+        mvc.perform(
+                        get("/api/admin/users/platform-candidates")
+                                .session(admin)
+                                .param("keyword", "同事"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.total").value(2));
         var template =
                 new java.util.HashMap<String, Object>(
                         Map.of(
@@ -155,58 +194,38 @@ class UserTeamRoleControllerTest {
         mvc.perform(
                         write(
                                 patch("/api/admin/users/2/roles"),
-                                Map.of(
-                                        "expectedVersion",
-                                        1,
-                                        "roleCodes",
-                                        List.of("CHANNEL", "PRODUCT_OPS"))))
+                                Map.of("expectedVersion", 1, "roleCodes", List.of("CHANNEL"))))
                 .andExpect(status().isOk());
-        var employee = session(2);
+        assertThat(jdbc.queryForList("SELECT user_id FROM user_platform_assignment", Long.class))
+                .containsExactly(3L);
         mvc.perform(get("/api/auth/session").session(employee))
                 .andExpect(status().isOk())
                 .andExpect(
+                        jsonPath("$.user.roleCodes")
+                                .value(org.hamcrest.Matchers.contains("CHANNEL")))
+                .andExpect(
                         jsonPath(
                                 "$.user.permissions",
-                                org.hamcrest.Matchers.hasItems(
-                                        "policy.apply",
-                                        "policy.product.decide_assigned",
-                                        "policy.product.read_own_decisions")));
-        mvc.perform(team(0, "SUBMITTER", "MEMBER")).andExpect(status().isNoContent());
+                                org.hamcrest.Matchers.hasItem("policy.apply")));
         template.put("permissions", List.of("policy.read.platform_submitted"));
         template.put("expectedVersion", 1);
         mvc.perform(write(put("/api/admin/roles/" + id), template)).andExpect(status().isOk());
         mvc.perform(write(put("/api/admin/roles/" + id), template))
                 .andExpect(status().isConflict());
-        assertThat(
-                        jdbc.queryForList(
-                                "SELECT member_kind FROM user_platform_assignment ORDER BY user_id",
-                                String.class))
-                .containsExactly("MEMBER", "MEMBER");
         mvc.perform(get("/api/auth/session").session(employee))
                 .andExpect(
                         jsonPath(
                                 "$.user.permissions",
                                 org.hamcrest.Matchers.not(
                                         org.hamcrest.Matchers.hasItem("policy.apply"))));
-        mvc.perform(
-                        get("/api/admin/users/platform-candidates")
-                                .session(admin)
-                                .param("keyword", "同事"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.total").value(3));
-        mvc.perform(
-                        write(
-                                patch("/api/admin/users/2/roles"),
-                                Map.of("expectedVersion", 2, "roleCodes", List.of())))
-                .andExpect(status().isOk());
         assertThat(identities.saveVerifiedIdentity(TENANT, "open-2", null, "新姓名", null).roleCodes())
-                .isEmpty();
+                .containsExactly("CHANNEL");
         assertThat(jdbc.queryForList("SELECT user_id FROM user_platform_assignment", Long.class))
                 .containsExactly(3L);
     }
 
     @Test
-    void subsidyOnlyMemberCanBeAssignedToReadSubsidiesAndCatalogNoticesCheckTheSpecificAction()
+    void subsidyOnlyOperatorsKeepReadSeatsAndCatalogNoticesCheckTheSpecificAction()
             throws Exception {
         var custom =
                 Map.of(
@@ -224,15 +243,117 @@ class UserTeamRoleControllerTest {
                                 patch("/api/admin/users/2/roles"),
                                 Map.of("expectedVersion", 1, "roleCodes", List.of("REGIONAL"))))
                 .andExpect(status().isOk());
+        mvc.perform(team(0, "MEMBER", "SUBMITTER")).andExpect(status().isBadRequest());
+        mvc.perform(get("/api/admin/users/platform-candidates").session(admin))
+                .andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].id").value("3"));
+        assertThat(audience.recipients(TENANT, List.of(2L), "catalog.clean")).hasSize(1);
+        assertThat(audience.recipients(TENANT, List.of(2L), "catalog.import")).isEmpty();
+        mvc.perform(
+                        write(
+                                patch("/api/admin/users/2/roles"),
+                                Map.of("expectedVersion", 2, "roleCodes", List.of("OPERATIONS"))))
+                .andExpect(status().isOk());
         mvc.perform(team(0, "MEMBER", "SUBMITTER")).andExpect(status().isNoContent());
-        mvc.perform(team(1, "SUBMITTER", "MEMBER")).andExpect(status().isBadRequest());
+        setOperationsPermissions(List.of("subsidy.read.platform"));
+        assertThat(
+                        jdbc.queryForList(
+                                "SELECT member_kind FROM user_platform_assignment ORDER BY user_id",
+                                String.class))
+                .containsExactly("MEMBER", "MEMBER");
+        mvc.perform(team(2, "SUBMITTER", "MEMBER")).andExpect(status().isBadRequest());
         mvc.perform(
                         get("/api/admin/users/platform-candidates")
                                 .session(admin)
                                 .param("keyword", "同事2"))
                 .andExpect(jsonPath("$.items[0].id").value("2"))
                 .andExpect(jsonPath("$.items[0].canSubmit").value(false));
-        assertThat(audience.recipients(TENANT, List.of(2L), "catalog.clean")).hasSize(1);
-        assertThat(audience.recipients(TENANT, List.of(2L), "catalog.import")).isEmpty();
+    }
+
+    @Test
+    void executionManagementIsFixedForProcurementAndCannotBeGrantedToAnotherRole()
+            throws Exception {
+        var purchaseId =
+                jdbc.queryForObject(
+                        "SELECT id FROM sys_role WHERE tenant_key=? AND role_code='PURCHASE'",
+                        Long.class,
+                        TENANT);
+        String permission = "policy.execution.manage";
+        mvc.perform(get("/api/admin/roles").session(admin))
+                .andExpect(
+                        jsonPath("$.permissions[?(@.code == 'policy.execution.manage')].fixed")
+                                .value(org.hamcrest.Matchers.contains(true)));
+        mvc.perform(
+                        write(
+                                put("/api/admin/roles/{id}", purchaseId),
+                                Map.of(
+                                        "roleCode",
+                                        "PURCHASE",
+                                        "roleName",
+                                        "采购",
+                                        "enabled",
+                                        true,
+                                        "permissions",
+                                        List.of(),
+                                        "expectedVersion",
+                                        1)))
+                .andExpect(status().isOk())
+                .andExpect(
+                        jsonPath("$.permissions")
+                                .value(org.hamcrest.Matchers.contains(permission)));
+        mvc.perform(
+                        write(
+                                post("/api/admin/roles"),
+                                Map.of(
+                                        "roleCode",
+                                        "REPORTS",
+                                        "roleName",
+                                        "报表员",
+                                        "enabled",
+                                        true,
+                                        "permissions",
+                                        List.of(permission))))
+                .andExpect(status().isBadRequest());
+        mvc.perform(
+                        write(
+                                put("/api/admin/roles/{id}", purchaseId),
+                                Map.of(
+                                        "roleCode",
+                                        "PURCHASE",
+                                        "roleName",
+                                        "采购",
+                                        "enabled",
+                                        false,
+                                        "permissions",
+                                        List.of(permission),
+                                        "expectedVersion",
+                                        2)))
+                .andExpect(status().isOk());
+        mvc.perform(get("/api/auth/session").session(session(4)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.user.permissions").isEmpty());
+    }
+
+    private void setOperationsPermissions(List<String> permissions) throws Exception {
+        var id =
+                jdbc.queryForObject(
+                        "SELECT id FROM sys_role WHERE tenant_key=? AND role_code='OPERATIONS'",
+                        Long.class,
+                        TENANT);
+        mvc.perform(
+                        write(
+                                put("/api/admin/roles/" + id),
+                                Map.of(
+                                        "roleCode",
+                                        "OPERATIONS",
+                                        "roleName",
+                                        "运营",
+                                        "enabled",
+                                        true,
+                                        "expectedVersion",
+                                        1,
+                                        "permissions",
+                                        permissions)))
+                .andExpect(status().isOk());
     }
 }

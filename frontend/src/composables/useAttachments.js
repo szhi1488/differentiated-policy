@@ -34,6 +34,17 @@ export function useAttachments({
     )
   }
 
+  function boundFile(attachment) {
+    return {
+      id: attachment.id,
+      file: null,
+      attachment: { ...attachment },
+      status: 'uploaded',
+      bound: true,
+      error: '',
+    }
+  }
+
   function restore(attachments = []) {
     revision++
     operation?.abort()
@@ -45,21 +56,28 @@ export function useAttachments({
       // 草稿或历史轮次已绑定的文件由服务端保护，清理不影响下一份表单。
       void Promise.allSettled(removed.map((file) => deleteAttachment(file.attachment.id)))
     }
-    files.value = attachments.map((attachment) => ({
-      id: attachment.id,
-      file: null,
-      attachment: { ...attachment },
-      status: 'uploaded',
-      bound: true,
-      error: '',
-    }))
+    files.value = attachments.map(boundFile)
     attachmentNotice.value = ''
   }
 
-  function markBound() {
-    files.value.forEach((entry) => {
-      entry.bound = Boolean(entry.attachment)
-    })
+  function markBound(saved) {
+    const boundIds = saved && new Set(saved.map((item) => item.id))
+    for (const entry of files.value) {
+      if (entry.attachment) {
+        entry.bound = !boundIds || boundIds.has(entry.attachment.id)
+      }
+    }
+  }
+
+  function reconcile(visible, saved) {
+    const current = new Map(
+      files.value.filter((entry) => entry.attachment).map((entry) => [entry.attachment.id, entry]),
+    )
+    files.value = [
+      ...visible.map((item) => current.get(item.id) ?? boundFile(item)),
+      ...files.value.filter((entry) => !entry.attachment),
+    ]
+    markBound(saved)
   }
 
   async function upload(entry) {
@@ -174,6 +192,7 @@ export function useAttachments({
     attachmentsFailed,
     restore,
     markBound,
+    reconcile,
     attachmentNotice,
     attachmentsBusy,
     addFiles,

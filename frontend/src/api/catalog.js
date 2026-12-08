@@ -151,6 +151,19 @@ export function updateCatalogGood(id, product, expectedVersion) {
   })
 }
 
+export function previewCatalogGoodsStatus(scope, signal) {
+  return post(goodsPath + '/status-batch/preview', scope, signal)
+}
+
+export function updateCatalogGoodsStatus(scope, expectedVersion, signal) {
+  return request(goodsPath + '/status-batch', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...scope, expectedVersion }),
+    signal,
+  })
+}
+
 export function deleteCatalogGood(id) {
   return request(goodsPath + '/' + encodeURIComponent(id), { method: 'DELETE' })
 }
@@ -159,8 +172,8 @@ export function readApplicantGoods(filters, signal) {
   return getPage('/api/catalog/goods', filters, signal)
 }
 
-export function readApplicantCatalogOptions(signal) {
-  return request('/api/catalog/options', { signal })
+export function readApplicantCatalogOptions(filters, signal) {
+  return getPage('/api/catalog/options', filters, signal)
 }
 
 export function readApplicantSubsidyOptions(signal) {

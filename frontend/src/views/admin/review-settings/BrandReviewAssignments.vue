@@ -1,13 +1,12 @@
 <script setup>
-import { computed, nextTick, shallowRef } from 'vue'
+import { computed } from 'vue'
 import AppIcon from '../../../components/AppIcon.vue'
-import ReviewerPicker from './ReviewerPicker.vue'
 
 const props = defineProps({
   brand: { type: Object, required: true },
   disabled: Boolean,
 })
-const emit = defineEmits(['assign', 'updateMode'])
+const emit = defineEmits(['edit', 'updateMode'])
 const fixedMode = computed(() => ['OPPO手机', '一加手机'].includes(props.brand.brandName))
 const stages = computed(() => {
   const brand = props.brand
@@ -38,28 +37,16 @@ const stages = computed(() => {
   ]
 })
 
-const editing = shallowRef(null)
 function assignmentTitle(stage, row) {
   return [props.brand.brandName, stage.bySeries ? row.scope : '全部系列', stage.label].join(' · ')
 }
 function openPicker(stage, row, trigger) {
-  editing.value = {
+  emit('edit', {
     title: assignmentTitle(stage, row),
     group: stage.group,
     seriesId: stage.bySeries ? row.seriesId : undefined,
-    reviewer: row.reviewer,
     trigger,
-  }
-}
-function closePicker() {
-  const trigger = editing.value?.trigger
-  editing.value = null
-  nextTick(() => trigger?.focus({ preventScroll: true }))
-}
-function confirmReviewer(reviewer) {
-  const { group, seriesId } = editing.value
-  emit('assign', { group, seriesId, reviewer })
-  closePicker()
+  })
 }
 </script>
 
@@ -147,15 +134,6 @@ function confirmReviewer(reviewer) {
         </tbody>
       </table>
     </div>
-
-    <ReviewerPicker
-      v-if="editing"
-      :group="editing.group"
-      :model-value="editing.reviewer"
-      :title="editing.title"
-      @select="confirmReviewer"
-      @close="closePicker"
-    />
   </div>
 </template>
 

@@ -16,12 +16,12 @@ public record GoodsSyncResponse(
         Phase syncPhase,
         @Schema(allowableValues = {"QUEUED", "RUNNING", "PAUSED", "SUCCEEDED", "CANCELLED"})
                 String status,
-        int pageCount,
-        long readCount,
-        long contentCount,
+        @Schema(description = "已保存进度的页数，含用于结束阶段的空页") int pageCount,
+        @Schema(description = "成功暂存的来源行累计数，含重复 SKU，取消后保留") long readCount,
+        @Schema(description = "进行中或暂停时为已暂存的不同 SKU 数，成功后为正式处理的不同 SKU 数，取消后为零") long contentCount,
         String errorCode,
         boolean canResume,
-        int recordVersion) {
+        @Schema(description = "操作版本。暂停、继续、取消或成功入库时递增") int recordVersion) {
     public static GoodsSyncResponse from(GoodsSyncJob job) {
         return new GoodsSyncResponse(
                 job.getId().toString(),
@@ -81,6 +81,4 @@ public record GoodsSyncResponse(
                     item.getCleanStatus());
         }
     }
-
-    public record SourcePage(List<Source> items, long total) {}
 }

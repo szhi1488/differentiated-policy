@@ -128,13 +128,12 @@ const { cursorAt, zoom, setCursor, setZoom } = useSubsidyTimelineNavigation(
   },
   () => result.value?.selection.params,
 )
-// 移动指针时跟随用户点选的平台和申报商品。百亿的采用名单始终属于整组配置。
+// 移动指针时跟随用户点选的平台和申报商品。
 function relatedScope(a, b) {
   return (
     a.channel === b.channel &&
     a.platformCode === b.platformCode &&
-    (a.channel === 'BILLION' ||
-      a.trackId === b.trackId ||
+    (a.trackId === b.trackId ||
       a.goods.some((item) => b.goods.some((other) => other.id === item.id)))
   )
 }
@@ -147,7 +146,7 @@ const selected = computed(() => {
   if (part?.scopes?.length) {
     const scopes = part.scopes.map(({ scope }) => scope)
     const first = scopes[0]
-    const byGoods = first.channel === 'RETAIL' && scopes.length > 1
+    const byGoods = scopes.length > 1
     return {
       ...first,
       goods: row.segment.goods,
@@ -177,26 +176,26 @@ const upcoming = computed(() => {
   if (!scope) {
     return []
   }
-  // 百亿同配置的各颜色行共用一次审核。后续安排按原审核时段列一次。
-  const starts = new Set()
-  return periods.filter((s) => {
-    if (!relatedScope(scope, s)) {
-      return false
-    }
-    if (s.channel !== 'BILLION') {
-      return true
-    }
-    if (starts.has(s.startAt)) {
-      return false
-    }
-    starts.add(s.startAt)
-    return true
-  })
+  return periods.filter((segment) => relatedScope(scope, segment))
 })
 watch(policyRows, (rows) => {
-  if (inspectedPolicy.value) {
-    inspectedPolicy.value = rows.find((row) => row.key === inspectedPolicy.value.key) ?? null
+  const previous = inspectedPolicy.value
+  if (!previous) {
+    return
   }
+  // 改金额会改变图行的分组键。刷新后按同一轮次、平台和申报商品找回正在核对的明细。
+  const goodsIds = new Set(previous.plan.goods.map((goods) => goods.id))
+  const matches = rows.filter(
+    ({ plan, segment }) =>
+      plan.auditLogId === previous.plan.auditLogId &&
+      segment.channel === previous.segment.channel &&
+      segment.platformCode === previous.segment.platformCode &&
+      plan.cardType === previous.plan.cardType &&
+      plan.goods.length === goodsIds.size &&
+      plan.goods.every((goods) => goodsIds.has(goods.id)),
+  )
+  inspectedPolicy.value =
+    matches.find((row) => row.key === previous.key) ?? (matches.length === 1 ? matches[0] : null)
 })
 async function selectPolicy(row, at) {
   inspectedPolicy.value = row
@@ -208,6 +207,14 @@ async function selectPolicy(row, at) {
     panel.scrollIntoView({ block: 'start' })
     panel.focus({ preventScroll: true })
   }
+}
+function selectBoundary(channel, at) {
+  const rows = rowsByChannel.value[channel]
+  const activeAtBoundary = (row) => row.parts.some((part) => timelineContainsAt(part, at))
+  if (!rows.includes(inspectedPolicy.value) || !activeAtBoundary(inspectedPolicy.value)) {
+    inspectedPolicy.value = rows.find(activeAtBoundary) ?? null
+  }
+  setCursor(at)
 }
 function reset() {
   resetFilters()
@@ -237,8 +244,8 @@ function reset() {
             <el-option v-for="name in brands" :key="name" :label="name" :value="name" />
           </el-select>
         </el-form-item>
-        <el-form-item label="机型 / 版本" class="model-subsidy-model-field">
-          <el-select v-model="modelId" aria-label="机型及版本" filterable>
+        <el-form-item label="机型" class="model-subsidy-model-field">
+          <el-select v-model="modelId" aria-label="机型" filterable>
             <el-option
               v-for="item in modelOptions"
               :key="item.spuId"
@@ -366,7 +373,10 @@ function reset() {
                 <AppIcon name="legend" class="ratio" :size="14" />
                 比例补贴
               </span>
-              <span v-if="channel.code === 'RETAIL'" class="model-subsidy-estimate">预估政策</span>
+              <template v-if="channel.code === 'RETAIL'">
+                <span class="model-subsidy-estimate">预估政策</span>
+                <span class="model-subsidy-content-scene">内容场</span>
+              </template>
               <span>
                 <i class="model-subsidy-fill-key used" aria-hidden="true"></i>
                 采用
@@ -391,6 +401,7 @@ function reset() {
             :zoom="zoom"
             :label="`${channel.title}，${result.selection.label}。点击色块查看完整明细。`"
             @select-policy="selectPolicy"
+            @select-boundary="selectBoundary(channel.code, $event)"
             @cursor-change="setCursor"
             @zoom-change="setZoom"
           />
@@ -407,6 +418,9 @@ function reset() {
         :includes-future="result.selection.params.dateTo + 'T23:59:59' > result.asOf"
         :at="cursorAt"
         :scope-label="inspectedPolicy?.segment.label"
+        :configuration-label="result.selection.label"
+        :configuration-goods="result.configurationGoods"
+        :rows="policyRows"
       />
     </div>
   </section>

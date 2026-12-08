@@ -25,7 +25,15 @@ export function reviewRound() {
     policyCode: 'ZC-000005',
     submissionVersion: 2,
     selections: [
-      { ...selection, subsidy: { subsidyMode: 'RATIO', ratio: '12.50', priceBase: 'HAND_PRICE' } },
+      {
+        ...selection,
+        subsidy: {
+          subsidyMode: 'RATIO',
+          ratio: '12.50',
+          priceBase: 'HAND_PRICE',
+          maxSubsidyAmount: '130.00',
+        },
+      },
     ],
   }
   snapshot.consent = {
@@ -81,7 +89,14 @@ export function reviewRound() {
     changes: [
       {
         perspective: 'RETAIL',
-        scope: { platformCode: 'JD', goodsId: '100' },
+        scope: {
+          perspective: 'RETAIL',
+          platformCode: 'JD',
+          goodsId: '100',
+          spuId: null,
+          ram: null,
+          rom: null,
+        },
         kind: 'STACK',
         from,
         through,

@@ -25,10 +25,13 @@ import com.company.policy.mapper.UserPlatformMapper;
 import com.company.policy.support.policy.PolicyBatchExtensions;
 import com.company.policy.support.policy.PolicyConfirmation;
 import com.company.policy.support.policy.PolicyFormValidation;
+import com.company.policy.support.policy.PolicyNumber;
 import com.company.policy.support.policy.PolicySnapshotCodec;
+import com.company.policy.support.policy.PolicyTimes;
 import com.company.policy.vo.ApplicantCatalogResponse;
 import com.company.policy.vo.PolicyResponse.Snapshot;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Clock;
 import java.time.LocalDateTime;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
@@ -47,7 +50,8 @@ class PolicyWorkflowRouteTest {
                     mock(UserPlatformMapper.class),
                     snapshots,
                     mock(PolicyBatchExtensions.class),
-                    new ObjectMapper());
+                    new ObjectMapper(),
+                    new PolicyTimes(Clock.systemUTC()));
     private final PolicyApply entry = new PolicyApply();
     private final PolicyAuditLog approved = new PolicyAuditLog();
     private final Snapshot proposed = snapshot("128", "LOCAL_SUB", true);
@@ -73,7 +77,8 @@ class PolicyWorkflowRouteTest {
                         anyList(),
                         anyBoolean()))
                 .thenReturn(List.of(42L));
-        when(reviews.coverageSnapshots("company", List.of(42L))).thenReturn(List.of(approved));
+        when(reviews.coverageSnapshotsAt("company", List.of(42L), SUBMISSION))
+                .thenReturn(List.of(approved));
     }
 
     @Test
@@ -114,7 +119,7 @@ class PolicyWorkflowRouteTest {
                         "ZC-000128",
                         "到手价",
                         "5%",
-                        "上限 30 元",
+                        "每台补贴上限 30 元",
                         "数量 0 台")
                 .doesNotContain("合计");
     }
@@ -131,7 +136,8 @@ class PolicyWorkflowRouteTest {
 
     @Test
     void aDisappearingApprovedRoundRequiresReconfirmation() {
-        when(reviews.coverageSnapshots("company", List.of(42L))).thenReturn(List.of());
+        when(reviews.coverageSnapshotsAt("company", List.of(42L), SUBMISSION))
+                .thenReturn(List.of());
         assertThatThrownBy(() -> coverage.workflowRoute(entry, proposed, SUBMISSION))
                 .isInstanceOfSatisfying(
                         ApiException.class,
@@ -143,7 +149,7 @@ class PolicyWorkflowRouteTest {
     void missingSnapshotDatesInAdjustmentCandidatesRequireReconfirmation() {
         var row =
                 new PolicyReviewMapper.AdjustmentCandidate(
-                        96L, 42L, "RETAIL", SUBMISSION.minusDays(1), 7L, "[\"JD\"]", 3, null, null);
+                        96L, 42L, "RETAIL", 7L, "[\"JD\"]", 3, null, null);
         when(reviews.adjustmentCandidates("company", 7L, SUBMISSION, "2026-11-23", 1L, 3L))
                 .thenReturn(List.of(row));
         assertThatThrownBy(() -> coverage.workflowRoute(entry, proposed, SUBMISSION))
@@ -156,8 +162,8 @@ class PolicyWorkflowRouteTest {
     private static Snapshot snapshot(String id, String scene, boolean ratio) {
         var subsidy =
                 ratio
-                        ? new SubsidyPlan("plan", "RATIO", null, null, "5.00", "HAND_PRICE")
-                        : new SubsidyPlan("plan", "FIXED", "20.00", "30.00", null, null);
+                        ? new SubsidyPlan("plan", "RATIO", null, "30.00", "5.00", "HAND_PRICE")
+                        : new SubsidyPlan("plan", "FIXED", "20.00", null, null, null);
         var target = new Target("81", "12GB", "256GB", "8001");
         var assignments =
                 PLATFORMS.stream()
@@ -179,6 +185,7 @@ class PolicyWorkflowRouteTest {
                         "SALES",
                         List.of(scene),
                         false,
+                        false,
                         "2026-12-01T00:00:00+08:00",
                         "2026-12-05T23:59:59+08:00",
                         null,
@@ -193,7 +200,6 @@ class PolicyWorkflowRouteTest {
                         "Reno",
                         "81",
                         "Reno17 Pro",
-                        null,
                         "12GB",
                         "256GB",
                         "Reno17 Pro 浮光白",
@@ -201,7 +207,7 @@ class PolicyWorkflowRouteTest {
                         true);
         return new Snapshot(
                 id,
-                PolicyApplyServiceImpl.policyNumber(Long.parseLong(id)),
+                PolicyNumber.format(Long.parseLong(id)),
                 "7",
                 "申请人",
                 1,

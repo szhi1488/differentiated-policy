@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { flushPromises, mount, RouterLinkStub } from '@vue/test-utils'
-import { ElCheckboxGroup, ElMessage, ElSelect } from 'element-plus'
+import { ElCheckboxGroup, ElMessage, ElOption, ElSelect } from 'element-plus'
 import { afterEach, expect, it, vi } from 'vitest'
 import RoleManagementPage from '../../src/views/admin/users/RoleManagementPage.vue'
 import PlatformPoliciesPage from '../../src/views/apply/PlatformPoliciesPage.vue'
@@ -80,6 +80,55 @@ it('新角色按勾选的权限创建，后续编辑保持岗位编码并校验�
   })
 })
 
+it('角色管理显示采购的固定撤销权限，创建其他角色时也不能手动勾选', async () => {
+  const code = 'policy.execution.manage'
+  await open(RoleManagementPage, () => ({
+    roles: [
+      { id: '2', roleCode: 'PURCHASE', roleName: '采购', enabled: true, permissions: [code] },
+    ],
+    permissions: [
+      { code, name: '整轮撤销已批政策及办理随单终止（采购、管理员固定权限）', fixed: true },
+    ],
+  }))
+  await button('编辑').trigger('click')
+  const checkbox = () => wrapper.get('.el-checkbox-group input[type=checkbox]').element
+  expect(checkbox().checked).toBe(true)
+  expect(checkbox().disabled).toBe(true)
+  await button('关闭').trigger('click')
+  await flushPromises()
+  await button('创建角色').trigger('click')
+  expect(checkbox().checked).toBe(false)
+  expect(checkbox().disabled).toBe(true)
+})
+
+it('百亿拼多多成员可以在平台政策里筛选百亿淘宝单', async () => {
+  const pdd = { perspective: 'BILLION', platformCode: 'PDD' }
+  const taobao = { perspective: 'BILLION', platformCode: 'TAOBAO' }
+  const queries = []
+  await open(
+    PlatformPoliciesPage,
+    (url) => {
+      if (url.pathname === '/api/policies/platforms') {
+        return url.searchParams.get('usage') === 'SHARED' ? [pdd, taobao] : [pdd]
+      }
+      queries.push(Object.fromEntries(url.searchParams))
+      return { items: [], total: 0, page: 1, pageSize: 20 }
+    },
+    {
+      ElSelect: { name: 'ElSelect', props: ['modelValue'], template: '<div><slot /></div>' },
+      ElOption: true,
+    },
+  )
+  const platform = wrapper.findAllComponents(ElSelect)[0]
+  expect(platform.findAllComponents(ElOption).map((option) => option.props('value'))).toEqual([
+    'BILLION/PDD',
+    'BILLION/TAOBAO',
+  ])
+  platform.vm.$emit('update:modelValue', 'BILLION/TAOBAO')
+  await flushPromises()
+  expect(queries.at(-1)).toMatchObject(taobao)
+})
+
 it('平台成员从共享详情查看本轮初审和采购进度，使用本轮共享附件地址', async () => {
   const seen = []
   const item = {
@@ -133,7 +182,7 @@ it('平台成员从共享详情查看本轮初审和采购进度，使用本轮�
   )
   expect(seen[0].pathname).toBe('/api/policies/shared')
   expect(seen.find((url) => url.pathname.endsWith('/platforms')).searchParams.get('usage')).toBe(
-    'READ',
+    'SHARED',
   )
   wrapper.findAllComponents(ElSelect)[0].vm.$emit('update:modelValue', 'RETAIL/JD')
   await flushPromises()

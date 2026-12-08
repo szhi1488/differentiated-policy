@@ -4,6 +4,7 @@ const permissions = {
     'catalog.import',
     'catalog.clean',
     'policy.purchase.decide_assigned',
+    'policy.execution.manage',
     'subsidy.read.company',
   ],
   PRODUCT_OPS: ['policy.product.decide_assigned', 'policy.product.read_own_decisions'],

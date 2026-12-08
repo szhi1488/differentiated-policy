@@ -1,8 +1,8 @@
 <script setup>
-import { computed, reactive, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   CATEGORY_PATH_FIELD,
-  GOODS_CLEAN_RESULTS,
+  cleaningResultLabel,
   RAW_GOODS_FIELDS,
 } from '../../../constants/catalog'
 
@@ -25,34 +25,49 @@ const targetFields = [
   ['spec', '配置'],
   ['colorName', '颜色'],
 ]
-const target = reactive({})
+const candidate = computed(() => props.detail?.candidate)
 const row = computed(() => props.detail?.result)
-const reviewable = computed(() => row.value?.status === 'REVIEW_REQUIRED')
-const exclusionOnly = computed(() => row.value?.suggestedAction === 'EXCLUDE')
+const colorDraft = ref(null)
+const colorName = computed({
+  get: () => colorDraft.value?.color ?? candidate.value?.colorName ?? '',
+  set: (color) => {
+    colorDraft.value = { sourceId: row.value.id, color }
+  },
+})
+const reviewable = computed(
+  () => row.value?.status === 'REVIEW_REQUIRED' && Boolean(candidate.value),
+)
+const correctSource = computed(
+  () => reviewable.value && row.value?.suggestedAction === 'CORRECT_SOURCE',
+)
+const canConfirmColor = computed(
+  () => !correctSource.value && row.value?.suggestedAction !== 'EXCLUDE',
+)
 const canReview = computed(
   () => reviewable.value && !props.loading && !props.conflict && !props.busy,
 )
 const canApprove = computed(
   () =>
-    canReview.value && !exclusionOnly.value && targetFields.every(([key]) => target[key]?.trim()),
+    canReview.value &&
+    canConfirmColor.value &&
+    candidate.value?.seriesName &&
+    candidate.value?.modelName &&
+    candidate.value?.spec &&
+    colorName.value.trim(),
 )
 
-watch(
-  () => props.detail,
-  (value) => {
-    if (value) {
-      for (const [key] of targetFields) {
-        target[key] = value.candidate?.[key] ?? ''
-      }
-    }
-  },
-)
+watch([() => props.open, row], ([open, current]) => {
+  if (!open || (current && current.id !== colorDraft.value?.sourceId)) {
+    colorDraft.value = null
+  }
+})
 
 function approve() {
   if (canApprove.value) {
+    const { seriesName, modelName, spec } = candidate.value
     emit('review', {
       decision: 'APPROVE',
-      target: Object.fromEntries(targetFields.map(([key]) => [key, target[key].trim()])),
+      target: { seriesName, modelName, spec, colorName: colorName.value.trim() },
     })
   }
 }
@@ -67,7 +82,7 @@ function reject() {
 <template>
   <el-dialog
     :model-value="open"
-    :title="reviewable ? '审核商品' : '查看商品'"
+    :title="correctSource ? '核对来源差异' : reviewable ? '审核商品' : '查看商品'"
     width="min(680px, calc(100vw - 24px))"
     class="cleaning-detail-dialog"
     :close-on-click-modal="false"
@@ -81,6 +96,13 @@ function reject() {
       <el-button link type="primary" @click="emit('reload')">重新读取</el-button>
     </div>
     <template v-else-if="row">
+      <el-alert
+        v-if="correctSource"
+        title="请在吉客云核对并修正来源字段，重新导入后再清洗。"
+        type="warning"
+        :closable="false"
+        show-icon
+      />
       <el-descriptions title="来源原文" :column="1" border size="small" class="cleaning-original">
         <el-descriptions-item v-for="[key, label] in originalFields" :key="key" :label="label">
           {{ detail.original?.[key] || '—' }}
@@ -94,13 +116,10 @@ function reject() {
         class="cleaning-detail-section"
       >
         <el-descriptions-item label="处理结果">
-          {{ GOODS_CLEAN_RESULTS[row.status]?.label ?? row.status }}
+          {{ cleaningResultLabel(row) }}
         </el-descriptions-item>
         <el-descriptions-item v-for="[key, label] in targetFields" :key="key" :label="label">
           {{ row[key] || (key === 'colorName' && row.colorCandidates?.join(' / ')) || '—' }}
-        </el-descriptions-item>
-        <el-descriptions-item v-if="detail.candidate?.edition" label="商品版本">
-          {{ detail.candidate.edition }}
         </el-descriptions-item>
         <el-descriptions-item v-if="detail.goodsId" label="标准商品 ID">
           {{ detail.goodsId }}
@@ -119,13 +138,14 @@ function reject() {
       </el-descriptions>
       <section v-if="reviewable" class="cleaning-detail-section" aria-label="审核">
         <el-form
+          v-if="canConfirmColor"
           class="cleaning-review-fields"
           label-position="top"
           :disabled="busy"
           @submit.prevent
         >
-          <el-form-item v-for="[key, label] in targetFields" :key="key" :label="label" required>
-            <el-input v-model="target[key]" :aria-label="label" maxlength="64" />
+          <el-form-item label="确认颜色" required>
+            <el-input v-model="colorName" aria-label="颜色" maxlength="64" />
           </el-form-item>
         </el-form>
         <el-alert
@@ -136,7 +156,7 @@ function reject() {
           show-icon
         />
         <el-button v-if="conflict" link type="primary" @click="emit('reload')">
-          重新读取候选并重填
+          重新读取候选
         </el-button>
       </section>
     </template>

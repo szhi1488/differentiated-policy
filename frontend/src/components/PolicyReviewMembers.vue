@@ -34,7 +34,9 @@ function memberLabel(member, stage) {
   if (props.round.status === 'PENDING' && props.round.reviewStage === stage) {
     return '待办理'
   }
-  return props.round.reviewStage === 'PRODUCT_REVIEW' && stage === 'PURCHASE_REVIEW'
+  return props.round.status === 'PENDING' &&
+    props.round.reviewStage === 'PRODUCT_REVIEW' &&
+    stage === 'PURCHASE_REVIEW'
     ? '待初审通过'
     : '本轮未办理'
 }
@@ -56,10 +58,22 @@ function memberLabel(member, stage) {
           {{ time(round.submittedAt) }}
         </time>
       </li>
+      <li v-if="round.status === 'WITHDRAWN'">
+        <h4>申请人撤回</h4>
+        <strong>{{ round.withdrawnByName }}</strong>
+        <time v-if="round.withdrawnAt" :datetime="round.withdrawnAt">
+          {{ time(round.withdrawnAt) }}
+        </time>
+        <p v-if="round.withdrawReason" class="member-reason">
+          撤回原因：{{ round.withdrawReason }}
+        </p>
+      </li>
       <li
         v-for="group in groups"
         :key="group.stage"
-        :aria-current="round.reviewStage === group.stage ? 'step' : undefined"
+        :aria-current="
+          round.status === 'PENDING' && round.reviewStage === group.stage ? 'step' : undefined
+        "
       >
         <h4>{{ REVIEW_STAGE_LABELS[group.stage] }}</h4>
         <p v-if="!group.members?.length">本轮无指派成员</p>

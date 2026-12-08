@@ -1,5 +1,6 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
 import { parseReviewTarget } from '../utils/review-link'
+import { queryDate, queryText } from '../utils/query'
 import { workspaceDestination } from '../utils/workspace-route'
 import { authSession } from '../composables/useAuthSession'
 
@@ -50,6 +51,10 @@ export function createWorkspaceRouter(history = createWebHashHistory(), session 
         path: '/admin/catalog/cleaning',
         name: 'catalog-cleaning',
         component: () => import('../views/admin/catalog/CatalogCleaningPage.vue'),
+        props: (route) => ({
+          initialBrand: queryText(route.query.brandName),
+          initialCreatedDate: queryDate(route.query.createdDate),
+        }),
       },
       {
         path: '/admin/catalog/center',

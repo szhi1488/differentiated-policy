@@ -62,7 +62,7 @@ public final class PolicyWorkflowProposals {
         var target = change.target();
         return new Adjustment(
                 target,
-                PolicyBatchExtensions.policyCode(PolicyFormValidation.id(target.policyId())),
+                PolicyNumber.format(PolicyFormValidation.id(target.policyId())),
                 change.endTime(),
                 PolicyEndTimes.isExtension(change),
                 true);

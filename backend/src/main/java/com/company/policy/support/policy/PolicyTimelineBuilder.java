@@ -1,5 +1,7 @@
 package com.company.policy.support.policy;
 
+import static com.company.policy.support.policy.PolicyTimes.formatTime;
+
 import com.company.policy.dto.PolicyDraftRequest.SubsidyPlan;
 import com.company.policy.support.policy.PolicyApplicabilityEvaluator.Round;
 import com.company.policy.support.policy.PolicyApplicabilityEvaluator.Window;
@@ -19,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.function.Function;
 
 /** 按配置解开已通过快照，以政策和逐段决定的边界回放实际适用名单。 */
 public final class PolicyTimelineBuilder {
@@ -30,23 +33,32 @@ public final class PolicyTimelineBuilder {
     public PolicyTimelineBuilder(
             String channel,
             Collection<String> platforms,
-            long spuId,
-            String ram,
-            String rom,
             List<Long> goods,
+            LocalDateTime from,
+            LocalDateTime through,
+            LocalDateTime asOf) {
+        this(channel, scopes(channel, platforms, goods), from, through, asOf);
+    }
+
+    public PolicyTimelineBuilder(
+            String channel,
+            List<Scope> scopes,
             LocalDateTime from,
             LocalDateTime through,
             LocalDateTime asOf) {
         this.channel = channel;
         this.query = new Window(from, through);
         this.asOf = asOf;
+        evaluator = new PolicyApplicabilityEvaluator(channel, scopes, asOf);
+    }
+
+    private static List<Scope> scopes(
+            String channel, Collection<String> platforms, List<Long> goods) {
         var scopes = new ArrayList<Scope>();
         for (var code : new TreeSet<>(platforms)) {
-            if (channel.equals("RETAIL")) {
-                for (var id : goods) scopes.add(new Scope(code, id, null, null, null));
-            } else scopes.add(new Scope(code, null, spuId, ram, rom));
+            for (var id : goods) scopes.add(Scope.forGoods(channel, code, id));
         }
-        evaluator = new PolicyApplicabilityEvaluator(channel, scopes, asOf);
+        return scopes;
     }
 
     public void include(
@@ -58,8 +70,23 @@ public final class PolicyTimelineBuilder {
         evaluator.includeTimeChange(auditId, change);
     }
 
+    public void includeFiledEnd(String id, LocalDateTime end) {
+        evaluator.includeFiledEnd(id, end);
+    }
+
+    public void completeFiledEnds(Function<List<Long>, Map<String, LocalDateTime>> lookup) {
+        evaluator.completeFiledEnds(lookup);
+    }
+
     public List<Track> tracks() {
         var groups = new LinkedHashMap<TrackKey, List<Track>>();
+        for (var track : goodsTracks()) collect(groups, track);
+        return groups.values().stream().map(PolicyTimelineBuilder::merge).toList();
+    }
+
+    /** 财经取数逐件保留实际采用和排除的区间，页面可继续合并同配置的颜色。 */
+    public List<Track> goodsTracks() {
+        var result = new ArrayList<Track>();
         for (var scope : evaluator.scopes()) {
             var rounds = evaluator.roundsFor(scope);
             if (rounds.isEmpty()) continue;
@@ -69,16 +96,16 @@ public final class PolicyTimelineBuilder {
             if (!window.from().isAfter(asOf) && window.through().isAfter(asOf)) {
                 events.computeIfAbsent(asOf.plusSeconds(1), k -> new Event());
             }
-            collect(groups, track(scope.platformCode(), rounds, events, scope.goodsId()));
+            result.add(track(scope.platformCode(), rounds, events, scope.goodsId()));
         }
-        return groups.values().stream().map(PolicyTimelineBuilder::merge).toList();
+        return result;
     }
 
     private Window displayWindow(List<Round> rounds) {
         LocalDateTime start = null;
         LocalDateTime end = null;
         for (var round : rounds) {
-            var span = round.visibleWindow();
+            var span = round.window();
             if (span.intersect(query).expired()) continue;
             if (start == null || span.from().isBefore(start)) start = span.from();
             if (end == null || span.through().isAfter(end)) end = span.through();
@@ -90,22 +117,13 @@ public final class PolicyTimelineBuilder {
     }
 
     private static final class Event {
-        final List<Round> show = new ArrayList<>();
-        final List<Round> hide = new ArrayList<>();
         final List<Round> enter = new ArrayList<>();
         final List<Round> leave = new ArrayList<>();
     }
 
-    private static TreeMap<LocalDateTime, Event> events(List<Round> rounds, Window window) {
+    private TreeMap<LocalDateTime, Event> events(List<Round> rounds, Window window) {
         var events = new TreeMap<LocalDateTime, Event>();
         for (var round : rounds) {
-            var visible = round.visibleWindow().intersect(window);
-            if (!visible.expired()) {
-                events.computeIfAbsent(visible.from(), k -> new Event()).show.add(round);
-                events.computeIfAbsent(visible.through().plusSeconds(1), k -> new Event())
-                        .hide
-                        .add(round);
-            }
             var active = round.window().intersect(window);
             if (active.expired()) continue;
             events.computeIfAbsent(active.from(), k -> new Event()).enter.add(round);
@@ -121,6 +139,12 @@ public final class PolicyTimelineBuilder {
                 if (!interval.expired()) {
                     events.computeIfAbsent(interval.from(), k -> new Event());
                     events.computeIfAbsent(interval.through().plusSeconds(1), k -> new Event());
+                    // 被选择的单已撤销或缩期时，剩余政策也可能在其原报截止的下一秒恢复。
+                    var expiry = evaluator.decisionExpires(decision);
+                    if (expiry != null
+                            && expiry.isAfter(interval.from())
+                            && !expiry.isAfter(interval.through()))
+                        events.computeIfAbsent(expiry, k -> new Event());
                 }
             }
         }
@@ -131,20 +155,17 @@ public final class PolicyTimelineBuilder {
             String platform,
             List<Round> rounds,
             TreeMap<LocalDateTime, Event> events,
-            Long goodsId) {
+            long goodsId) {
         var segments = new ArrayList<Segment>();
         var plannedSegments = new ArrayList<Segment>();
-        var visible = new TreeSet<>(PolicyApplicabilityEvaluator.NEWEST);
         var active = new TreeSet<>(PolicyApplicabilityEvaluator.NEWEST);
         var seen = new LinkedHashSet<String>();
         var adoptedInQuery = new LinkedHashSet<String>();
         for (var item : events.entrySet()) {
             var event = item.getValue();
-            visible.removeAll(event.hide);
-            visible.addAll(event.show);
             active.removeAll(event.leave);
             active.addAll(event.enter);
-            if (visible.isEmpty() && active.isEmpty()) continue;
+            if (active.isEmpty()) continue;
             var at = item.getKey();
             var next = events.higherKey(at);
             var adopted =
@@ -152,7 +173,7 @@ public final class PolicyTimelineBuilder {
                             .map(p -> p.auditLogId())
                             .toList();
             var excluded =
-                    visible.stream()
+                    active.stream()
                             .map(r -> r.policy().auditLogId())
                             .filter(id -> !adopted.contains(id))
                             .toList();
@@ -165,13 +186,13 @@ public final class PolicyTimelineBuilder {
             String end =
                     !at.isAfter(asOf)
                                     && next.isAfter(asOf)
-                                    && visible.stream()
+                                    && active.stream()
                                             .anyMatch(r -> r.window().through().isAfter(asOf))
                             ? null
-                            : time(next);
+                            : formatTime(next);
             append(
                     at.isAfter(asOf) ? plannedSegments : segments,
-                    new Segment(time(at), end, adopted, excluded));
+                    new Segment(formatTime(at), end, adopted, excluded));
         }
         var periodsByAudit = new LinkedHashMap<String, List<Round>>();
         for (var round : rounds) {
@@ -185,7 +206,7 @@ public final class PolicyTimelineBuilder {
             var round = periods.get(0);
             var p = round.policy();
             boolean matches =
-                    periods.stream().anyMatch(r -> !r.visibleWindow().intersect(query).expired());
+                    periods.stream().anyMatch(r -> !r.window().intersect(query).expired());
             if (!seen.contains(entry.getKey())
                     && !(matches
                             && periods.stream().anyMatch(r -> r.window().through().isAfter(asOf))))
@@ -196,20 +217,21 @@ public final class PolicyTimelineBuilder {
                             p.policyCode(),
                             p.auditLogId(),
                             p.submissionVersion(),
-                            time(round.original().from()),
-                            time(round.original().through()),
+                            formatTime(round.original().from()),
+                            formatTime(round.original().through()),
                             p.effectiveThrough(),
                             p.approvedAt(),
                             p.verifyType(),
                             p.sceneTypes(),
                             round.estimated(),
+                            round.contentScene(),
                             matches || adoptedInQuery.contains(p.auditLogId()),
                             p.selections()));
         }
         return new Track(
                 channel,
                 platform,
-                goodsId == null ? List.of() : List.of(goodsId.toString()),
+                List.of(Long.toString(goodsId)),
                 policies,
                 segments,
                 plannedSegments);
@@ -313,6 +335,7 @@ public final class PolicyTimelineBuilder {
                             p.verifyType(),
                             p.sceneTypes(),
                             p.estimated(),
+                            p.contentScene(),
                             p.matchesQuery(),
                             selections));
         }
@@ -323,9 +346,5 @@ public final class PolicyTimelineBuilder {
                 merged,
                 first.segments(),
                 first.plannedSegments());
-    }
-
-    private static String time(LocalDateTime time) {
-        return time.format(PolicyFormValidation.TIME);
     }
 }

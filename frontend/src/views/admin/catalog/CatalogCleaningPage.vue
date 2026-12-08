@@ -4,14 +4,25 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/message-box/style/css'
 import WorkspacePageHeading from '../../../components/WorkspacePageHeading.vue'
-import { GOODS_CLEAN_JOB_LABELS, GOODS_CLEAN_RESULTS } from '../../../constants/catalog'
+import { canOpen } from '../../../constants/navigation'
+import {
+  cleaningResultLabel,
+  GOODS_CLEAN_JOB_LABELS,
+  GOODS_CLEAN_RESULTS,
+} from '../../../constants/catalog'
 import { useCatalogCleaning } from '../../../composables/useCatalogCleaning'
+import { authSession } from '../../../composables/useAuthSession'
 import { useCatalogSourceBrands } from '../../../composables/useCatalogSourceBrands'
 import CatalogBrandScopeNotice from './CatalogBrandScopeNotice.vue'
 import CatalogCleaningDetailDialog from './CatalogCleaningDetailDialog.vue'
 import CatalogCleaningJobProgress from './CatalogCleaningJobProgress.vue'
 import './catalog-cleaning.css'
 
+const props = defineProps({
+  initialBrand: { type: String, default: '' },
+  initialCreatedDate: { type: String, default: '' },
+})
+const canImport = computed(() => canOpen(authSession.user.value, 'catalog-sources'))
 const {
   names: brands,
   unassigned,
@@ -20,6 +31,7 @@ const {
 } = useCatalogSourceBrands()
 const {
   filters,
+  applied,
   tab,
   page,
   size,
@@ -47,7 +59,6 @@ const {
   history,
   historyPage,
   historySize,
-  openHistory,
   loadHistory,
   active,
   progressError,
@@ -62,29 +73,32 @@ const {
   review,
   reviewError,
   reviewConflict,
-} = useCatalogCleaning()
+} = useCatalogCleaning({ waitForScope: true })
 
 const defaultBrand = computed(() => (brands.value.length === 1 ? brands.value[0] : ''))
-watch(brands, (names, previous) => {
-  if (names.length === 1 || !names.includes(filters.brandName)) {
-    filters.brandName = defaultBrand.value
-  }
-  if (!names.includes(scope.brandName)) {
-    scope.brandName = defaultBrand.value
-  }
-  if (names.join() !== previous.join()) {
-    if (previous.length) {
-      detailId.value = ''
-      startOpen.value = false
-      historyOpen.value = false
-      active.value = null
-      submittedJob.value = null
-      reset(defaultBrand.value)
+watch(
+  [brands, () => props.initialBrand, () => props.initialCreatedDate],
+  ([names, requested, date], [previous, oldRequest, oldDate]) => {
+    if (names.join() === previous.join() && requested === oldRequest && date === oldDate) {
       return
     }
-    search()
-  }
-})
+    const allowed = names.includes(requested)
+    const brand = allowed ? requested : defaultBrand.value
+    detailId.value = ''
+    startOpen.value = false
+    historyOpen.value = false
+    if (active.value && !names.includes(active.value.brandName)) {
+      active.value = null
+    }
+    if (submittedJob.value && !names.includes(submittedJob.value.brandName)) {
+      submittedJob.value = null
+    }
+    scope.brandName = brand
+    if (names.length || previous.length) {
+      reset(brand, allowed && date ? date : null)
+    }
+  },
+)
 const { data: resultPage, loading: tableLoading, error: tableError } = table
 const { data: previewData, loading: previewLoading, error: previewError } = preview
 const { data: historyData, loading: historyLoading, error: historyError } = history
@@ -94,13 +108,35 @@ const formatCount = new Intl.NumberFormat('zh-CN').format
 const tabs = [
   ['', '全部'],
   ['PENDING', '待清洗'],
-  ['REVIEW_REQUIRED', '待人工审核'],
+  ['REVIEW_REQUIRED', '待处理'],
   ['PASSED', '已通过'],
   ['ERROR', '技术失败'],
   ['EXCLUDED', '已排除'],
 ]
 const canStart = computed(() => !confirming.value && Boolean(confirmedScope()))
 const closeStart = computed(() => !confirming.value && action.value !== 'start')
+const firstImport = computed(() =>
+  Boolean(
+    brands.value.length &&
+    resultPage.value?.counts.ALL === 0 &&
+    applied.value.dateMode === 'ALL' &&
+    !applied.value.keyword &&
+    !tab.value,
+  ),
+)
+const resultScope = computed(() =>
+  [
+    applied.value.brandName || '全部可见品牌',
+    applied.value.dateMode === 'DATE'
+      ? applied.value.createdDate
+      : applied.value.dateMode === 'UNKNOWN'
+        ? '建档日未知'
+        : '全部建档日期',
+    applied.value.keyword ? '关键词「' + applied.value.keyword + '」' : '',
+  ]
+    .filter(Boolean)
+    .join(' · '),
+)
 
 function recognized(row) {
   const variant = [row.modelName, row.spec, row.colorName || row.colorCandidates?.join(' / ')]
@@ -114,6 +150,11 @@ function jobScope(job) {
     return '单条技术重试'
   }
   return job.createdDate || '该品牌全部已入库商品'
+}
+
+function showBrandReviews(brandName) {
+  reset(brandName)
+  selectTab('REVIEW_REQUIRED')
 }
 
 async function submitStart() {
@@ -165,12 +206,6 @@ async function submitReview(body) {
   <section class="catalog-cleaning" aria-labelledby="cleaning-title">
     <header class="cleaning-page-heading workspace-page-banner">
       <WorkspacePageHeading title="商品清洗与识别" icon="sync" heading-id="cleaning-title" />
-      <div class="cleaning-page-actions">
-        <el-button @click="openHistory">{{ active ? '清洗记录（进行中）' : '清洗记录' }}</el-button>
-        <el-button type="primary" :disabled="busy || !brands.length" @click="openStart">
-          开始清洗
-        </el-button>
-      </div>
     </header>
 
     <CatalogBrandScopeNotice
@@ -180,8 +215,50 @@ async function submitReview(body) {
       @retry="loadBrands"
     />
     <el-alert
-      v-if="actionError && !startOpen"
+      v-if="actionError && !startOpen && !historyOpen"
       :title="actionError"
+      type="error"
+      :closable="false"
+      show-icon
+    />
+    <section
+      v-if="active && brands.includes(active.brandName)"
+      class="cleaning-work-card"
+      aria-label="运行中的清洗任务"
+    >
+      <div class="cleaning-job-heading">
+        <h2>{{ active.brandName }} · {{ jobScope(active) }}</h2>
+        <el-button
+          v-if="active.resultCounts.REVIEW_REQUIRED"
+          type="primary"
+          link
+          @click="showBrandReviews(active.brandName)"
+        >
+          查看该品牌待处理商品
+        </el-button>
+      </div>
+      <CatalogCleaningJobProgress :job="active" />
+    </section>
+    <section
+      v-else-if="brands.length && !firstImport"
+      class="cleaning-work-card cleaning-work-summary"
+      aria-label="清洗安排"
+    >
+      <div>
+        <h2>
+          待清洗
+          <strong>{{ resultPage ? formatCount(resultPage.counts.PENDING ?? 0) : '—' }}</strong>
+          <small>条</small>
+        </h2>
+        <p>{{ resultScope }}</p>
+      </div>
+      <el-button type="primary" :disabled="busy || Boolean(active)" @click="openStart">
+        开始清洗
+      </el-button>
+    </section>
+    <el-alert
+      v-if="progressError && !startOpen && !historyOpen"
+      :title="progressError"
       type="error"
       :closable="false"
       show-icon
@@ -272,6 +349,27 @@ async function submitReview(body) {
         empty-text="暂无符合条件的商品"
         aria-label="清洗识别结果"
       >
+        <template #empty>
+          <div v-if="firstImport" class="cleaning-empty">
+            <strong>{{ applied.brandName || '当前品牌范围' }}还没有源商品</strong>
+            <span>
+              {{
+                canImport
+                  ? '从吉客云导入商品后，即可开始清洗。'
+                  : '请联系有导入权限的同事，从吉客云导入商品。'
+              }}
+            </span>
+            <el-button
+              v-if="canImport"
+              type="primary"
+              plain
+              @click="$router.push({ name: 'catalog-sources', query: { import: '1' } })"
+            >
+              去导入商品
+            </el-button>
+          </div>
+          <span v-else>暂无符合条件的商品</span>
+        </template>
         <el-table-column prop="brandName" label="品牌" width="102" />
         <el-table-column prop="goodsName" label="商品名称" min-width="230" show-overflow-tooltip />
         <el-table-column prop="goodsNo" label="货号" width="128" show-overflow-tooltip />
@@ -292,7 +390,7 @@ async function submitReview(body) {
                 ]
               "
             >
-              {{ GOODS_CLEAN_RESULTS[row.status]?.label ?? row.status }}
+              {{ cleaningResultLabel(row) }}
             </el-tag>
           </template>
         </el-table-column>
@@ -309,12 +407,18 @@ async function submitReview(body) {
               重试
             </el-button>
             <el-button type="primary" link @click="openDetail(row)">
-              {{ row.status === 'REVIEW_REQUIRED' ? '审核' : '查看' }}
+              {{
+                row.status === 'REVIEW_REQUIRED'
+                  ? row.suggestedAction === 'CORRECT_SOURCE'
+                    ? '查看差异'
+                    : '审核'
+                  : '查看'
+              }}
             </el-button>
           </template>
         </el-table-column>
       </el-table>
-      <footer v-if="resultPage" class="cleaning-pagination">
+      <footer v-if="resultPage?.total" class="cleaning-pagination">
         <span>共 {{ formatCount(total) }} 条</span>
         <el-pagination
           v-model:current-page="page"
@@ -332,7 +436,7 @@ async function submitReview(body) {
 
     <el-dialog
       v-model="startOpen"
-      title="开始清洗"
+      :title="submittedJob ? '清洗任务' : '预览清洗范围'"
       width="min(1060px, calc(100vw - 24px))"
       class="cleaning-dialog"
       :close-on-click-modal="false"
@@ -388,12 +492,12 @@ async function submitReview(body) {
           </div>
           <el-checkbox v-model="scope.includeReviews">同时重新识别未建立映射的待审商品</el-checkbox>
           <div v-if="previewReady" class="cleaning-preview-heading">
-            <h3>商品预览</h3>
+            <h3>范围内商品</h3>
             <div class="cleaning-preview-search">
               <el-input
                 v-model="previewSearch"
                 aria-label="预览商品关键词"
-                placeholder="商品名称或货号"
+                placeholder="在预览中查商品名或货号"
                 maxlength="128"
                 clearable
                 @clear="searchPreview"
@@ -437,12 +541,12 @@ async function submitReview(body) {
             </el-table-column>
             <el-table-column label="状态" width="112">
               <template #default="{ row }">
-                {{ GOODS_CLEAN_RESULTS[row.status]?.label ?? row.status }}
+                {{ cleaningResultLabel(row) }}
               </template>
             </el-table-column>
           </el-table>
           <div v-if="previewData" class="cleaning-pagination">
-            <span>预览共 {{ formatCount(previewData.total) }} 条</span>
+            <span>预览列表 {{ formatCount(previewData.total) }} 条</span>
             <el-pagination
               v-model:current-page="previewPage"
               :page-size="previewSize"
@@ -455,7 +559,7 @@ async function submitReview(body) {
           </div>
         </template>
         <el-alert
-          v-if="actionError"
+          v-if="actionError && !historyOpen"
           :title="actionError"
           type="error"
           :closable="false"
@@ -480,7 +584,7 @@ async function submitReview(body) {
               :loading="action === 'start'"
               @click="submitStart"
             >
-              清洗
+              开始清洗
             </el-button>
           </div>
         </div>
@@ -493,6 +597,7 @@ async function submitReview(body) {
       width="min(900px, calc(100vw - 24px))"
       class="cleaning-dialog"
     >
+      <el-alert v-if="actionError" :title="actionError" type="error" :closable="false" show-icon />
       <template v-if="active">
         <div class="cleaning-job-heading">
           <strong>{{ active.brandName }} · {{ jobScope(active) }}</strong>
@@ -533,7 +638,7 @@ async function submitReview(body) {
           <template #default="{ row }">
             通过
             {{ (row.resultCounts?.AUTO_PASSED ?? 0) + (row.resultCounts?.MANUAL_PASSED ?? 0) }} ·
-            自动排除 {{ row.resultCounts?.EXCLUDED ?? 0 }} · 待审
+            自动排除 {{ row.resultCounts?.EXCLUDED ?? 0 }} · 待处理
             {{ row.resultCounts?.REVIEW_REQUIRED ?? 0 }} · 失败 {{ row.resultCounts?.ERROR ?? 0 }} ·
             跳过 {{ row.resultCounts?.SKIPPED ?? 0 }}
           </template>

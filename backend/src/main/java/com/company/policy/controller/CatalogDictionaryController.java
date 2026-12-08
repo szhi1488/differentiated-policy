@@ -36,6 +36,7 @@ public class CatalogDictionaryController {
 
     @GetMapping
     @Operation(summary = "读取品牌、系列和颜色及其引用状态")
+    @ApiResponse(responseCode = "200", description = "品牌、系列和颜色的目录及引用状态", useReturnTypeSchema = true)
     public List<CatalogDictionaryEntry> list(HttpServletRequest request) {
         return dictionary.list(sessions.requireLogin(request).user());
     }

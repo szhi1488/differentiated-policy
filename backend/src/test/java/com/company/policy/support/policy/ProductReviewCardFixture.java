@@ -21,7 +21,7 @@ public final class ProductReviewCardFixture {
         var segment =
                 PolicyExecutionChange.compare(
                         "RETAIL",
-                        new Scope("JD", 8L, null, null, null),
+                        Scope.forGoods("RETAIL", "JD", 8L),
                         LocalDateTime.of(2026, 12, 1, 0, 0),
                         LocalDateTime.of(2026, 12, 4, 23, 59, 59),
                         List.of(original),
@@ -41,7 +41,7 @@ public final class ProductReviewCardFixture {
 
     private static Policy policy(
             long id, int version, boolean proposed, String scene, String amount) {
-        var product = new Product("8", "Reno", "黑", "2", "Reno", null, "8GB", "128GB");
+        var product = new Product("8", "Reno", "黑", "2", "Reno", "8GB", "128GB");
         var subsidy = new SubsidyPlan("a", "FIXED", amount, null, null, null);
         return new Policy(
                 Long.toString(id),

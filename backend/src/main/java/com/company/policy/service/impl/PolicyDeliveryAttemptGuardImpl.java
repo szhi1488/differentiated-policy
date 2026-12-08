@@ -1,12 +1,11 @@
 package com.company.policy.service.impl;
 
-import static com.company.policy.service.impl.PolicyApplyServiceImpl.now;
-
 import com.company.policy.mapper.PolicyDeliveryMapper;
 import com.company.policy.service.PolicyDeliveryAttemptGuard;
 import com.company.policy.service.PolicyFeishuSender.Delivery;
 import com.company.policy.service.PolicyFeishuSender.Failure;
 import com.company.policy.service.PolicyFeishuSender.Kind;
+import com.company.policy.support.policy.PolicyTimes;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -20,11 +19,12 @@ import org.springframework.transaction.annotation.Transactional;
 class PolicyDeliveryAttemptGuardImpl implements PolicyDeliveryAttemptGuard {
     private final PolicyDeliveryMapper queue;
     private final ObjectMapper json;
+    private final PolicyTimes policyTimes;
 
     @Transactional
     @Override
     public void prepare(Delivery item, String recipient, String fingerprint) {
-        var content = queue.lockBeforeSend(item.id(), item.leaseOwner(), now());
+        var content = queue.lockBeforeSend(item.id(), item.leaseOwner(), policyTimes.now());
         if (content == null) throw new Failure(Kind.RETRYABLE, "投递租约已失效，重新领取后核对。");
         ObjectNode payload;
         try {
@@ -44,7 +44,8 @@ class PolicyDeliveryAttemptGuardImpl implements PolicyDeliveryAttemptGuard {
                 && !PolicyDeliveryWorkerImpl.withinWindow(
                         item.action(),
                         LocalDateTime.parse(payload.path("firstAttemptAt").asText()),
-                        now())) throw new Failure(Kind.PERMANENT, "原请求结果未知且已超出安全重试时限，请先核对飞书回执。");
+                        policyTimes.now()))
+            throw new Failure(Kind.PERMANENT, "原请求结果未知且已超出安全重试时限，请先核对飞书回执。");
         if (item.uncertain()
                 && (!recipient.equals(payload.path("requestRecipient").asText())
                         || !fingerprint.equals(payload.path("requestFingerprint").asText())))

@@ -8,10 +8,13 @@ defineProps({
 })
 defineEmits(['update-subsidy', 'remove-subsidy'])
 
-const fixedFields = [
-  ['fixedAmount', '补贴金额', true],
-  ['maxAmount', '补贴上限', false],
-]
+const subsidyFields = {
+  FIXED: [['fixedAmount', '补贴金额', '元']],
+  RATIO: [
+    ['ratio', '补贴比例', '%'],
+    ['maxAmount', '每台补贴上限', '元'],
+  ],
+}
 </script>
 
 <template>
@@ -34,7 +37,10 @@ const fixedFields = [
         删除
       </el-button>
     </div>
-    <div class="policy-subsidy-fields">
+    <div
+      class="policy-subsidy-fields"
+      :class="{ 'policy-subsidy-fields--ratio': subsidy.mode === 'RATIO' }"
+    >
       <el-form-item label="补贴方式" required>
         <el-select
           :model-value="subsidy.mode"
@@ -45,52 +51,37 @@ const fixedFields = [
           <el-option value="RATIO" label="补贴比例" />
         </el-select>
       </el-form-item>
-      <template v-if="subsidy.mode === 'FIXED'">
-        <el-form-item
-          v-for="[field, label, required] in fixedFields"
-          :key="field"
-          :label="label"
-          :required="required"
+      <el-form-item
+        v-for="[field, label, unit] in subsidyFields[subsidy.mode]"
+        :key="field"
+        :label="label"
+        required
+      >
+        <el-input
+          :model-value="subsidy[field]"
+          :aria-label="`方案 ${position} ${label}`"
+          inputmode="decimal"
+          placeholder="0.00"
+          @update:model-value="$emit('update-subsidy', field, $event)"
         >
-          <el-input
-            :model-value="subsidy[field]"
-            :aria-label="`方案 ${position} ${label}`"
-            inputmode="decimal"
-            placeholder="0.00"
-            @update:model-value="$emit('update-subsidy', field, $event)"
-          >
-            <template #append>元</template>
-          </el-input>
-        </el-form-item>
-      </template>
-      <template v-else>
-        <el-form-item label="补贴比例" required>
-          <el-input
-            :model-value="subsidy.ratio"
-            :aria-label="`方案 ${position} 补贴比例`"
-            inputmode="decimal"
-            placeholder="0.00"
-            @update:model-value="$emit('update-subsidy', 'ratio', $event)"
-          >
-            <template #append>%</template>
-          </el-input>
-        </el-form-item>
-        <el-form-item label="计算基数" required>
-          <el-select
-            :model-value="subsidy.priceBase"
-            :aria-label="`方案 ${position} 计算基数`"
-            placeholder="请选择"
-            @update:model-value="$emit('update-subsidy', 'priceBase', $event)"
-          >
-            <el-option
-              v-for="[code, label] in PRICE_BASES"
-              :key="code"
-              :value="code"
-              :label="label"
-            />
-          </el-select>
-        </el-form-item>
-      </template>
+          <template #append>{{ unit }}</template>
+        </el-input>
+      </el-form-item>
+      <el-form-item v-if="subsidy.mode === 'RATIO'" label="计算基数" required>
+        <el-select
+          :model-value="subsidy.priceBase"
+          :aria-label="`方案 ${position} 计算基数`"
+          placeholder="请选择"
+          @update:model-value="$emit('update-subsidy', 'priceBase', $event)"
+        >
+          <el-option
+            v-for="[code, label] in PRICE_BASES"
+            :key="code"
+            :value="code"
+            :label="label"
+          />
+        </el-select>
+      </el-form-item>
     </div>
   </div>
 </template>

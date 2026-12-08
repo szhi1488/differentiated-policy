@@ -1,8 +1,10 @@
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
-import { readApplicantCatalogOptions, readApplicantGoods } from '../api/catalog'
+import { readApplicantGoods } from '../api/catalog'
 import { applicantGood } from '../utils/policy-draft'
 import { catalogConfigLabel } from '../utils/catalog-dictionary'
 import { policyConfigurationKey } from '../utils/policy-form'
+import { useLatestQuery } from './useLatestQuery'
+import { usePolicyGoodsOptions } from './usePolicyGoodsOptions'
 
 const PAGE_SIZE = 20
 const CONFIG_PAGE_SIZE = 100
@@ -20,14 +22,19 @@ export function usePolicyGoodsPicker(props) {
   const keyword = ref('')
   const search = ref('')
   const page = ref(1)
+  const catalog = usePolicyGoodsOptions({
+    brandId,
+    seriesId,
+    spuId,
+    config,
+    lockedScope: props.lockedScope,
+    cache: props.optionsCache ?? new Map(),
+  })
+  const list = useLatestQuery()
   const total = ref(0)
-  const rows = ref([])
-  const options = ref(null)
-  const optionsError = ref('')
-  const listError = ref('')
+  const rows = computed(() => list.data.value?.items ?? [])
+  const filters = computed(() => ({ ...scope(), keyword: search.value }))
   const selectionError = ref('')
-  const optionsBusy = ref(false)
-  const listBusy = ref(false)
   const selecting = ref(false)
   const commonGoods = shallowRef(new Map())
   const specifiedGood = shallowRef(new Map())
@@ -36,32 +43,17 @@ export function usePolicyGoodsPicker(props) {
   const added = computed(() => new Set(special.value ? props.specifiedIds : props.addedKeys))
   const isBlocked = (item) =>
     !special.value && props.blockedConfigurations.has(policyConfigurationKey(item))
-  const brands = computed(() => options.value?.brands ?? [])
-  const series = computed(() =>
-    (options.value?.series ?? []).filter(
-      (item) => !brandId.value || item.brandId === brandId.value,
-    ),
-  )
-  const models = computed(() =>
-    (options.value?.models ?? []).filter(
-      (item) =>
-        (!seriesId.value || item.seriesId === seriesId.value) &&
-        series.value.some(({ id }) => id === item.seriesId),
-    ),
-  )
+  const models = computed(() => catalog.models.value ?? [])
+  const modelNames = computed(() => new Map(models.value.map(({ id, name }) => [id, name])))
   const configs = computed(() =>
-    (options.value?.configurations ?? [])
-      .filter((item) =>
-        spuId.value ? item.spuId === spuId.value : models.value.some(({ id }) => id === item.spuId),
-      )
+    (catalog.configurations.value ?? [])
+      .filter((item) => spuId.value || modelNames.value.has(item.spuId))
       .map((item) => {
-        const model = models.value.find(({ id }) => id === item.spuId)
-        const name = model?.edition ? `${model.name}（${model.edition}）` : model?.name
         const capacity = catalogConfigLabel(
           `${item.ram.replace(/GB$/, '')}+${item.rom.replace(/GB$/, '')}`,
         )
         const disabled = isBlocked(item)
-        const label = spuId.value ? capacity : `${name} · ${capacity}`
+        const label = spuId.value ? capacity : `${modelNames.value.get(item.spuId)} · ${capacity}`
         return {
           key: policyConfigurationKey(item),
           label: disabled ? `${label}（已在其他卡片）` : label,
@@ -101,101 +93,44 @@ export function usePolicyGoodsPicker(props) {
     }
     page.value = 1
   }
-  let optionsRequest
-  let listRequest
   let selectionRequest
 
-  async function loadOptions() {
-    optionsRequest?.abort()
-    const controller = new AbortController()
-    optionsRequest = controller
-    optionsBusy.value = true
-    optionsError.value = ''
-    try {
-      const data = await readApplicantCatalogOptions(controller.signal)
-      if (!controller.signal.aborted) {
-        options.value = data
-        if (prefilledConfigs.size) {
-          if (!brands.value.some(({ id }) => id === brandId.value)) {
-            brandId.value = ''
-          }
-          if (!series.value.some(({ id }) => id === seriesId.value)) {
-            seriesId.value = ''
-          }
-          reconcileModel()
-        }
-      }
-    } catch (error) {
-      if (!controller.signal.aborted) {
-        optionsError.value = error.message
-      }
-    } finally {
-      if (optionsRequest === controller) {
-        optionsBusy.value = false
-      }
-    }
-  }
-
-  async function loadPage() {
-    listRequest?.abort()
-    const controller = new AbortController()
-    listRequest = controller
-    listBusy.value = true
-    listError.value = ''
-    rows.value = []
-    try {
+  function loadPage() {
+    return list.run(async (signal) => {
       const result = await readApplicantGoods(
-        {
-          ...scope(),
-          keyword: search.value,
-          page: page.value,
-          size: PAGE_SIZE,
-        },
-        controller.signal,
+        { ...filters.value, page: page.value, size: PAGE_SIZE },
+        signal,
       )
-      if (!controller.signal.aborted) {
-        total.value = result.total
-        const last = Math.max(1, Math.ceil(result.total / PAGE_SIZE))
-        if (page.value > last) {
-          page.value = last
-        } else {
-          rows.value = result.items.map(applicantGood)
-        }
-      }
-    } catch (error) {
-      if (!controller.signal.aborted) {
-        listError.value = error.message
-      }
-    } finally {
-      if (listRequest === controller) {
-        listBusy.value = false
-      }
-    }
+      return { total: result.total, items: result.items.map(applicantGood) }
+    })
   }
 
   function changeBrand(value) {
     if (props.lockedScope) {
       return
     }
-    brandId.value = value || ''
-    if (!series.value.some(({ id }) => id === seriesId.value)) {
+    const currentSeries = catalog.series.value.find(({ id }) => id === seriesId.value)
+    if (
+      value &&
+      ((brandId.value && value !== brandId.value) ||
+        (currentSeries && currentSeries.brandId !== value))
+    ) {
       seriesId.value = ''
+      spuId.value = ''
     }
-    reconcileModel()
+    brandId.value = value || ''
+    reconcileConfig()
   }
 
   function changeSeries(value) {
     if (props.lockedScope) {
       return
     }
-    seriesId.value = value || ''
-    reconcileModel()
-  }
-
-  function reconcileModel() {
-    if (!models.value.some(({ id }) => id === spuId.value)) {
+    const currentModel = models.value.find(({ id }) => id === spuId.value)
+    if (value && currentModel && currentModel.seriesId !== value) {
       spuId.value = ''
     }
+    seriesId.value = value || ''
     reconcileConfig()
   }
 
@@ -205,17 +140,27 @@ export function usePolicyGoodsPicker(props) {
   }
 
   function reconcileConfig() {
-    const available = new Set(configs.value.map(({ key }) => key))
     if (special.value) {
-      config.value = config.value.filter((key) => available.has(key))
+      config.value = config.value.filter(
+        (key) => key !== ALL_CONFIGS && (!spuId.value || key.startsWith(spuId.value + '/')),
+      )
     } else {
-      const chosen = new Set([...commonGoods.value.values()].map(policyConfigurationKey))
-      for (const item of props.existingGoods) {
-        if (!removed.value.has(item.id)) {
-          chosen.add(policyConfigurationKey(item))
-        }
-      }
-      config.value = [...chosen].filter((key) => available.has(key))
+      const chosen = [
+        ...commonGoods.value.values(),
+        ...props.existingGoods.filter((item) => !removed.value.has(item.id)),
+      ]
+      config.value = [
+        ...new Set(
+          chosen
+            .filter(
+              (item) =>
+                (!brandId.value || item.brandId === brandId.value) &&
+                (!seriesId.value || item.seriesId === seriesId.value) &&
+                (!spuId.value || item.spuId === spuId.value),
+            )
+            .map(policyConfigurationKey),
+        ),
+      ]
     }
     page.value = 1
     if (selectionError.value) {
@@ -232,8 +177,9 @@ export function usePolicyGoodsPicker(props) {
     selectionError.value = ''
     const all = config.value.includes(ALL_CONFIGS)
     // 回填的配置用于定位已选商品。主动新增或重选配置时才自动勾选该配置的商品。
+    const offered = selectedConfigKeys()
     const keys = new Set(
-      [...selectedConfigKeys()].filter(
+      [...offered].filter(
         (key) => !prefilledConfigs.has(key) && !props.blockedConfigurations.has(key),
       ),
     )
@@ -256,6 +202,9 @@ export function usePolicyGoodsPicker(props) {
           },
           controller.signal,
         )
+        if (controller.signal.aborted) {
+          return
+        }
         expected ??= result.total
         if (expected !== result.total) {
           throw new Error('在售商品已更新，请重试勾选此配置。')
@@ -267,15 +216,16 @@ export function usePolicyGoodsPicker(props) {
           break
         }
       }
-      if (controller.signal.aborted) {
-        return
-      }
       if (found.size !== expected) {
         throw new Error('在售商品已更新，请重试勾选此配置。')
       }
       const foundKeys = new Set([...found.values()].map(policyConfigurationKey))
-      if ([...keys].some((key) => !foundKeys.has(key))) {
-        throw new Error('所选配置的在售商品已变化，请重新选择配置。')
+      if (
+        [...keys].some((key) => !foundKeys.has(key)) ||
+        (all && [...foundKeys].some((key) => !offered.has(key)))
+      ) {
+        await catalog.refreshAfterCatalogChange()
+        throw new Error('在售配置已变化，请核对选项后重新勾选。')
       }
       const next = new Map(commonGoods.value)
       const nextRemoved = new Set(removed.value)
@@ -380,13 +330,31 @@ export function usePolicyGoodsPicker(props) {
     }
   }
 
-  watch([brandId, seriesId, spuId, config, search, page], loadPage, { immediate: true })
-  void loadOptions()
-  onScopeDispose(() => {
-    optionsRequest?.abort()
-    listRequest?.abort()
-    selectionRequest?.abort()
+  watch(catalog.models, (items) => {
+    if (items && spuId.value && !items.some(({ id }) => id === spuId.value)) {
+      changeModel('')
+    }
   })
+  watch(catalog.configurations, (items) => {
+    if (items && config.value.length && !config.value.includes(ALL_CONFIGS)) {
+      const available = new Set(items.map(policyConfigurationKey))
+      const valid = config.value.filter((key) => available.has(key))
+      if (valid.length !== config.value.length) {
+        config.value = valid
+      }
+    }
+  })
+  watch(filters, () => {
+    total.value = 0
+  })
+  watch([filters, page], loadPage, { immediate: true })
+  watch(list.data, (result) => {
+    if (result) {
+      total.value = result.total
+      page.value = Math.min(page.value, Math.max(1, Math.ceil(result.total / PAGE_SIZE)))
+    }
+  })
+  onScopeDispose(() => selectionRequest?.abort())
 
   return {
     mode,
@@ -400,15 +368,15 @@ export function usePolicyGoodsPicker(props) {
     page,
     total,
     rows,
-    brands,
-    series,
+    brands: catalog.brands,
+    series: catalog.series,
     models,
     configOptions,
-    optionsBusy,
-    listBusy,
+    optionsLoading: catalog.loading,
+    listBusy: list.loading,
     selecting,
-    optionsError,
-    listError,
+    optionsError: catalog.error,
+    listError: computed(() => list.error.value?.message ?? ''),
     selectionError,
     added,
     isBlocked,
@@ -420,7 +388,8 @@ export function usePolicyGoodsPicker(props) {
     changeConfig,
     toggle,
     applySearch,
-    loadOptions,
+    openOptions: catalog.openOptions,
+    loadOptions: catalog.loadOptions,
     loadPage,
     selectConfigurations,
     reselectGroups,

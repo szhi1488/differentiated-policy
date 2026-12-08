@@ -1,6 +1,5 @@
 package com.company.policy.service.impl;
 
-import static com.company.policy.service.impl.PolicyApplyServiceImpl.policyNumber;
 import static com.company.policy.support.policy.PolicyChangeDescription.platformLabel;
 
 import com.company.policy.dto.PolicyDraftRequest.Card;
@@ -10,9 +9,11 @@ import com.company.policy.dto.PolicyDraftRequest.Target;
 import com.company.policy.entity.PolicyConsent.EndAdjustment;
 import com.company.policy.entity.PolicyTimeChange;
 import com.company.policy.mapper.PolicyDeliveryAudienceMapper;
+import com.company.policy.mapper.PolicyDeliveryAudienceMapper.ApprovedRound;
 import com.company.policy.support.policy.PolicyChangeDescription;
 import com.company.policy.support.policy.PolicyExecutionChange;
 import com.company.policy.support.policy.PolicyFormValidation;
+import com.company.policy.support.policy.PolicyNumber;
 import com.company.policy.support.policy.PolicyRouteSummary;
 import com.company.policy.support.policy.PolicySnapshotCodec;
 import com.company.policy.vo.ApplicantCatalogResponse;
@@ -20,6 +21,7 @@ import com.company.policy.vo.ApplicantCatalogResponse.Configuration;
 import com.company.policy.vo.PolicyResponse.Snapshot;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -54,11 +56,51 @@ class PolicyApprovalMessage {
             String signer,
             String executionText,
             Predicate<String> fitsMessage) {
-        var round = audience.approvedRound(tenant, policyId, version);
-        if (round == null) throw new IllegalStateException("未找到群公告对应的获批轮次。");
+        var round = requireRound(audience.approvedRound(tenant, policyId, version));
         String summary =
                 format(snapshots.read(round.snapshotData()), round.productReviewer(), signer);
         if (StringUtils.hasText(executionText)) summary += "\n" + executionText;
+        return appendStacks(round, policyId, version, summary, "【叠加政策】", fitsMessage);
+    }
+
+    String started(
+            String tenant,
+            long policyId,
+            int version,
+            String actualPlatforms,
+            Predicate<String> fitsMessage) {
+        var round = requireRound(audience.executionRound(tenant, policyId, version));
+        var snapshot = snapshots.read(round.snapshotData());
+        if (!StringUtils.hasText(round.purchaseReviewer()))
+            throw new IllegalStateException("未能核对开始执行通知对应轮次的终审人。");
+        var heading =
+                heading("政策开始执行", snapshot, round.productReviewer(), round.purchaseReviewer());
+        String summary =
+                formDetails(
+                        snapshot, heading, null, new Start(actualPlatforms, round.currentEnd()));
+        if (!fitsMessage.test(summary)) {
+            return heading
+                    + "\n"
+                    + actualPlatforms
+                    + "\n实际截止（北京时间）："
+                    + TIME.format(round.currentEnd())
+                    + "\n完整商品、补贴和获批安排请在 ERP 本轮详情查看。";
+        }
+        return appendStacks(round, policyId, version, summary, "【叠加政策】\n本轮获批时确认的安排", fitsMessage);
+    }
+
+    private static ApprovedRound requireRound(ApprovedRound round) {
+        if (round == null) throw new IllegalStateException("未找到群公告对应的获批轮次。");
+        return round;
+    }
+
+    private String appendStacks(
+            ApprovedRound round,
+            long policyId,
+            int version,
+            String summary,
+            String sectionTitle,
+            Predicate<String> fitsMessage) {
         if (round.routeJson() == null) return summary;
         String id = Long.toString(policyId);
         PolicyRouteSummary route;
@@ -73,7 +115,7 @@ class PolicyApprovalMessage {
         if (stacks.isEmpty()) return summary;
         var ambiguousGoodsIds = PolicyChangeDescription.ambiguousCardGoodsIds(stacks);
         var groups = PolicyCardConfigurationGroups.group(stacks);
-        String prefix = summary + "\n\n【叠加政策】\n";
+        String prefix = summary + "\n\n" + sectionTitle + "\n";
         String fallback = prefix + omittedGroups(groups.size());
         if (!fitsMessage.test(fallback)) return summary;
         for (int i = 0; i < groups.size(); i++) {
@@ -147,8 +189,15 @@ class PolicyApprovalMessage {
                         change.getTenantKey(), change.getPolicyId(), change.getPolicyVersion());
         if (round == null) throw new IllegalStateException("未找到原单的获批快照。");
         var original = snapshots.read(round.snapshotData());
+        String title =
+                switch (change.getDirection()) {
+                    case "CANCEL" -> "政策已撤销";
+                    case "EXTEND" -> "政策已延期";
+                    case "SHORTEN" -> "政策截止已提前";
+                    default -> throw new IllegalArgumentException("该办理类型没有对应的群通知。");
+                };
         String heading =
-                ("EXTEND".equals(change.getDirection()) ? "政策已延期" : "政策截止已提前")
+                title
                         + " · "
                         + original.policyCode()
                         + "\n操作人："
@@ -156,25 +205,33 @@ class PolicyApprovalMessage {
                         + "　办理时间："
                         + TIME.format(change.getChangedAt());
         if (change.getSourcePolicyId() != null)
-            heading += "　发起单：" + policyNumber(change.getSourcePolicyId());
-        return formDetails(original, heading, change);
+            heading += "　发起单：" + PolicyNumber.format(change.getSourcePolicyId());
+        return formDetails(original, heading, change, null);
     }
 
     static String format(Snapshot snapshot, String productReviewer, String signer) {
-        String heading =
-                "采购终审通过 · "
-                        + snapshot.policyCode()
-                        + " · 第 "
-                        + snapshot.submissionVersion()
-                        + " 轮\n申请人："
-                        + snapshot.applicantName()
-                        + (productReviewer == null ? "" : "　运营初审人：" + productReviewer)
-                        + "　终审人："
-                        + signer;
-        return formDetails(snapshot, heading, null);
+        return formDetails(
+                snapshot, heading("采购终审通过", snapshot, productReviewer, signer), null, null);
     }
 
-    private static String formDetails(Snapshot snapshot, String heading, PolicyTimeChange change) {
+    private static String heading(
+            String title, Snapshot snapshot, String productReviewer, String signer) {
+        return title
+                + " · "
+                + snapshot.policyCode()
+                + " · 第 "
+                + snapshot.submissionVersion()
+                + " 轮\n申请人："
+                + snapshot.applicantName()
+                + (productReviewer == null ? "" : "　运营初审人：" + productReviewer)
+                + "　终审人："
+                + signer;
+    }
+
+    private record Start(String actualPlatforms, LocalDateTime currentEnd) {}
+
+    private static String formDetails(
+            Snapshot snapshot, String heading, PolicyTimeChange change, Start start) {
         var form = snapshot.form();
         var sections = new ArrayList<String>();
         sections.add(heading);
@@ -184,19 +241,21 @@ class PolicyApprovalMessage {
         basic.add(
                 "渠道："
                         + (retail ? "零售渠道" : "百亿渠道")
-                        + "　平台："
+                        + (start == null ? "　平台：" : "　申报平台：")
                         + form.selectedPlatforms().stream()
                                 .map(PolicyChangeDescription::platformLabel)
                                 .collect(Collectors.joining("、")));
+        if (start != null) basic.add(start.actualPlatforms());
         if (retail) {
             basic.add(
                     "核销类型："
                             + PolicyChangeDescription.verifyLabel(form.verifyType())
                             + "　涉及场景："
-                            + form.sceneTypes().stream()
-                                    .map(PolicyChangeDescription::sceneLabel)
-                                    .collect(Collectors.joining("、")));
+                            + PolicyChangeDescription.sceneLabels(form.sceneTypes(), "、"));
             basic.add("是否为预估政策：" + (Boolean.TRUE.equals(form.estimated()) ? "是" : "否"));
+            if (form.contentScene() != null) {
+                basic.add("是否为内容场：" + (form.contentScene() ? "是" : "否"));
+            }
         }
         sections.add(String.join("\n", basic));
         var time = new ArrayList<String>();
@@ -207,6 +266,9 @@ class PolicyApprovalMessage {
                             + displayTime(form.startTime())
                             + " 至 "
                             + displayTime(form.endTime()));
+            if (start != null
+                    && !start.currentEnd().equals(PolicyFormValidation.time(form.endTime())))
+                time.add("实际截止（北京时间）：" + TIME.format(start.currentEnd()));
             if (snapshot.consent() != null && !snapshot.consent().endAdjustments().isEmpty())
                 time.add(
                         limited(
@@ -215,6 +277,14 @@ class PolicyApprovalMessage {
                                         .toList(),
                                 1400,
                                 "项调整"));
+        } else if ("CANCEL".equals(change.getDirection())) {
+            time.add(
+                    "原定执行时段（北京时间）："
+                            + displayTime(form.startTime())
+                            + " 至 "
+                            + TIME.format(change.getPreviousEnd()));
+            time.add("撤销追溯起点（北京时间）：" + TIME.format(change.getEffectiveAt()) + "，本轮全部时段均已撤销。");
+            time.add("原因：" + change.getReason());
         } else {
             if ("SHORTEN".equals(change.getDirection()))
                 time.add(
@@ -235,6 +305,19 @@ class PolicyApprovalMessage {
         }
         if (StringUtils.hasText(form.specialRemark())) time.add("特别备注：" + form.specialRemark());
         sections.add(String.join("\n", time));
+        sections.add(
+                "【商品及补贴信息】\n"
+                        + (start == null ? "" : "本轮获批的申报范围\n")
+                        + goodsAndSubsidies(snapshot, false));
+        return String.join("\n\n", sections);
+    }
+
+    /** 补提提醒使用本轮正式提交的快照，每个整组配置直接写明商品件数。 */
+    static String goodsAndSubsidies(Snapshot snapshot) {
+        return goodsAndSubsidies(snapshot, true);
+    }
+
+    private static String goodsAndSubsidies(Snapshot snapshot, boolean inlineCounts) {
         var goods =
                 snapshot.goods().stream()
                         .collect(
@@ -242,7 +325,7 @@ class PolicyApprovalMessage {
                                         ApplicantCatalogResponse::goodsId, Function.identity()));
         var ambiguous = ambiguousColors(snapshot.goods());
         var cardLines =
-                form.goodsForm().cards().stream()
+                snapshot.form().goodsForm().cards().stream()
                         .sorted(
                                 Comparator.comparing(
                                         card ->
@@ -254,37 +337,42 @@ class PolicyApprovalMessage {
                                                 card,
                                                 goods,
                                                 ambiguous,
-                                                snapshot.wholeConfigurationSelection()))
+                                                snapshot.wholeConfigurationSelection(),
+                                                inlineCounts))
                         .toList();
-        sections.add("【商品及补贴信息】\n" + limited(cardLines, 3000, "张商品卡"));
-        return String.join("\n\n", sections);
+        return limited(cardLines, 3000, "张商品卡");
     }
 
     private static String cardText(
             Card card,
             Map<String, ApplicantCatalogResponse> goods,
             Set<String> ambiguousColors,
-            boolean confirmedWhole) {
+            boolean confirmedWhole,
+            boolean inlineCounts) {
         boolean specified = "SPECIFIED".equals(card.cardType());
-        var products = productLines(card, goods, ambiguousColors, confirmedWhole);
+        var products = productLines(card, goods, ambiguousColors, confirmedWhole, inlineCounts);
         var plans =
                 card.subsidyPlans().stream()
                         .collect(Collectors.toMap(SubsidyPlan::key, Function.identity()));
         var rows = new ArrayList<String>();
-        rows.add((specified ? "指定适用机型" : "手机型号") + "（" + card.targets().size() + " 件商品）");
+        if (specified || !inlineCounts || !confirmedWhole)
+            rows.add((specified ? "指定适用机型" : "手机型号") + "（" + card.targets().size() + " 件商品）");
         rows.add(limited(products, 560, specified ? "件商品" : "项商品范围"));
         for (var assignment : card.platformAssignments()) {
             var plan = plans.get(assignment.planKey());
-            String amount =
-                    "FIXED".equals(plan.subsidyMode())
-                            ? "固定补贴 " + plan.fixedAmount() + " 元"
-                            : "补贴比例 "
-                                    + plan.ratio()
-                                    + "%（计算基数："
-                                    + PolicyChangeDescription.priceBaseLabel(plan.priceBase())
-                                    + "）";
-            if (plan.maxSubsidyAmount() != null)
-                amount += "，补贴上限 " + plan.maxSubsidyAmount() + " 元";
+            String amount;
+            if ("FIXED".equals(plan.subsidyMode())) {
+                amount = "固定补贴 " + plan.fixedAmount() + " 元";
+            } else {
+                amount =
+                        "补贴比例 "
+                                + plan.ratio()
+                                + "%（计算基数："
+                                + PolicyChangeDescription.priceBaseLabel(plan.priceBase())
+                                + "），每台补贴上限 "
+                                + plan.maxSubsidyAmount()
+                                + " 元";
+            }
             if (specified)
                 amount +=
                         assignment.quantity() == null
@@ -319,7 +407,8 @@ class PolicyApprovalMessage {
             Card card,
             Map<String, ApplicantCatalogResponse> goods,
             Set<String> ambiguousColors,
-            boolean confirmedWhole) {
+            boolean confirmedWhole,
+            boolean inlineCounts) {
         var byConfiguration = new LinkedHashMap<Configuration, List<Target>>();
         var other = new ArrayList<String>();
         for (var target : card.targets()) {
@@ -361,7 +450,7 @@ class PolicyApprovalMessage {
                                     item ->
                                             item != null
                                                     && StringUtils.hasText(item.modelName()))) {
-                whole.add(name + " 整组配置");
+                whole.add(name + " 整组配置" + (inlineCounts ? "，共 " + items.size() + " 件商品" : ""));
             } else {
                 String colors =
                         items.stream()
@@ -390,12 +479,7 @@ class PolicyApprovalMessage {
                     StringUtils.hasText(configuration.spuId()) ? "机型 " + configuration.spuId() : "";
             return (model + " " + capacity).strip();
         }
-        return Stream.of(
-                        item.brandName(),
-                        item.seriesName(),
-                        item.modelName(),
-                        item.edition(),
-                        capacity)
+        return Stream.of(item.brandName(), item.seriesName(), item.modelName(), capacity)
                 .filter(StringUtils::hasText)
                 .collect(Collectors.joining(" "));
     }
@@ -411,7 +495,7 @@ class PolicyApprovalMessage {
 
     private static String adjustment(EndAdjustment change) {
         return "调整 "
-                + policyNumber(Long.parseLong(change.target().policyId()))
+                + PolicyNumber.format(Long.parseLong(change.target().policyId()))
                 + "："
                 + displayTime(change.target().previousEnd())
                 + " → "

@@ -1,11 +1,24 @@
 :root {
   font-family: 'Microsoft YaHei', 'Segoe UI', sans-serif;
   color: #25334b;
-  background: #f3f6fc;
+  background: #f3f5f8;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   font-size: 13px;
-  --el-color-primary: #347cff;
+  --erp-primary: #245fc7;
+  --erp-border: #dce2ea;
+  --erp-muted: #596b80;
+  --erp-subtle: #f3f5f8;
+  --erp-panel-radius: 6px;
+  --el-color-primary: var(--erp-primary);
+  --el-color-primary-light-3: #668fd8;
+  --el-color-primary-light-5: #92afe3;
+  --el-color-primary-light-7: #bdcfef;
+  --el-color-primary-light-8: #d3dff4;
+  --el-color-primary-light-9: #e9eff9;
+  --el-color-primary-dark-2: #1d4c9f;
+  --el-border-radius-base: 4px;
+  --el-font-size-base: 13px;
   --el-font-family: 'Microsoft YaHei', 'Segoe UI', sans-serif;
 }
 * {

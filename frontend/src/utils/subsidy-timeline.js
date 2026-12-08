@@ -9,6 +9,18 @@ export const timelineTimeText = (value) => value.replace('T', ' ')
 export const timelineTimeFromValue = (value) =>
   new Date(Math.floor(value / 1000) * 1000 + 8 * 3600000).toISOString().slice(0, 19)
 
+export function timelineZoomRange(range, zoom) {
+  if (!(range[0] <= range[1])) {
+    return []
+  }
+  const start = timelineTimeValue(range[0])
+  const span = timelineTimeValue(range[1]) - start
+  return [
+    timelineTimeFromValue(Math.ceil((start + (span * zoom.start) / 100) / 1000) * 1000),
+    timelineTimeFromValue(start + (span * zoom.end) / 100),
+  ]
+}
+
 export function timelineMonthDates(beijingTime) {
   const month = beijingTime.slice(0, 7)
   const [year, monthNumber] = month.split('-').map(Number)
@@ -41,7 +53,7 @@ export function timelineGoodsScope(goods, plans) {
       if (plan.cardType !== 'COMMON' || goods.length !== plan.wholeConfigurationGoodsCount) {
         return false
       }
-      const declared = new Set(plan.goods.map((g) => g.id))
+      const declared = new Set((plan.declaredGoods ?? plan.goods).map((g) => g.id))
       return goods.every((g) => declared.has(g.id))
     })
   return {
@@ -66,13 +78,25 @@ export function timelinePlanText(segment) {
     : `比例 ${timelineDecimal(segment.ratio)}%`
 }
 
+export function timelinePlanCaption(plan) {
+  if (plan.subsidyMode === 'FIXED') {
+    return timelinePlanText(plan)
+  }
+  const base = PRICE_BASE_LABELS[plan.priceBase] ?? '基数未填写'
+  const formula = `${base} × ${timelineDecimal(plan.ratio)}%`
+  return plan.maxSubsidyAmount
+    ? `${formula} · 上限 ${timelineDecimal(plan.maxSubsidyAmount)} 元`
+    : `${formula} · 上限未填写`
+}
+
 export function timelinePlanDetail(segment) {
   if (segment.subsidyMode === 'FIXED') {
-    const cap = segment.maxSubsidyAmount
-    const amount = cap === null || cap === undefined ? '未填写' : timelineDecimal(cap) + ' 元'
-    return `补贴上限：${amount}`
+    return ''
   }
-  return `计算基数：${PRICE_BASE_LABELS[segment.priceBase] ?? '未填写'}`
+  const cap = segment.maxSubsidyAmount
+    ? timelineDecimal(segment.maxSubsidyAmount) + ' 元'
+    : '未填写'
+  return `计算基数：${PRICE_BASE_LABELS[segment.priceBase] ?? '未填写'} · 上限：${cap}`
 }
 
 /** 时点按左闭右开区间匹配。 */

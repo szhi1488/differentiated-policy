@@ -80,7 +80,7 @@ defineExpose({ retainFiles: uploads.markBound })
         @update:model-value="emit('update:reason', $event)"
       />
     </el-form-item>
-    <el-form-item label="证明文件（选填）">
+    <el-form-item label="证明文件（选填）" label-position="left" class="evidence-attachments">
       <input
         ref="picker"
         hidden
@@ -92,7 +92,7 @@ defineExpose({ retainFiles: uploads.markBound })
         @change="selectFiles"
       />
       <div class="evidence-files">
-        <div>
+        <div class="evidence-actions">
           <el-button size="small" :disabled="disabled || attachmentsBusy" @click="picker.click()">
             添加文件
           </el-button>
@@ -136,14 +136,28 @@ defineExpose({ retainFiles: uploads.markBound })
 </template>
 
 <style scoped>
-.adjustment-evidence,
+.adjustment-evidence {
+  display: contents;
+}
+.evidence-attachments {
+  grid-column: 1 / -1;
+  flex-wrap: wrap;
+}
+.evidence-attachments :deep(.el-form-item__content) {
+  flex: 1 1 210px;
+}
 .evidence-files {
   display: grid;
   gap: 8px;
   min-width: 0;
+  max-width: 100%;
 }
-.adjustment-evidence :deep(.el-form-item) {
-  margin: 0;
+.evidence-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-height: 32px;
 }
 .evidence-files ul,
 .evidence-files p {
@@ -161,8 +175,8 @@ defineExpose({ retainFiles: uploads.markBound })
   color: var(--el-color-danger);
 }
 .evidence-limits {
-  margin-inline-start: 8px;
   color: var(--el-text-color-secondary);
   font-size: 12px;
+  line-height: 1.5;
 }
 </style>

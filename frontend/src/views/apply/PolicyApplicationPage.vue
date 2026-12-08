@@ -5,6 +5,7 @@ import { ElMessage } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import AppIcon from '../../components/AppIcon.vue'
+import WorkspacePageHeading from '../../components/WorkspacePageHeading.vue'
 import { policyStatusLabel } from '../../constants/policy'
 import { occupiedCommonConfigurations } from '../../utils/policy-form'
 import PolicyGoodsPicker from './components/PolicyGoodsPicker.vue'
@@ -16,8 +17,10 @@ import PolicyRejectionNotice from './components/PolicyRejectionNotice.vue'
 import PolicySubmissionCoverage from './components/PolicySubmissionCoverage.vue'
 const {
   submissionPreview,
+  lateReason,
   confirmSubmission,
   form,
+  goodsOptionsCache,
   files,
   attachmentNotice,
   retryFile,
@@ -31,6 +34,8 @@ const {
   locked,
   loadError,
   conflict,
+  saveWarning,
+  createNeedsCheck,
   readOnly,
   reloadDraft,
   saveDraft: persistDraft,
@@ -72,8 +77,16 @@ onScopeDispose(() => {
   document.removeEventListener('visibilitychange', onVisible)
 })
 const platformBlocked = computed(() => !assigned.value || removedPlatforms.value.length > 0)
+const createConflict = computed(() => conflict.value && !record.value)
+const saveDisabled = computed(
+  () => locked.value || confirming.value || createConflict.value || platformBlocked.value,
+)
 const submissionDisabled = computed(
-  () => confirming.value || conflict.value || platformBlocked.value || !platforms.value.length,
+  () =>
+    saveDisabled.value ||
+    createNeedsCheck.value ||
+    Boolean(saveWarning.value) ||
+    !platforms.value.length,
 )
 const route = useRoute()
 const router = useRouter()
@@ -83,17 +96,16 @@ const revisionRound = computed(() =>
 const revisionReady = ref(false)
 const revisionError = ref('')
 let revisionRequest
-async function checkRevision(id, round, force = false) {
+async function checkRevision(id, round) {
   revisionRequest?.abort()
   revisionRequest = new AbortController()
   const { signal } = revisionRequest
-  const previouslyReady = revisionReady.value
   revisionReady.value = false
   revisionError.value = ''
   try {
-    const loaded = await reloadDraft(id, force, round, signal)
+    const loaded = await reloadDraft(id, false, round, signal)
     if (!signal.aborted) {
-      revisionReady.value = loaded || (force && previouslyReady)
+      revisionReady.value = loaded
       if (!revisionReady.value) {
         revisionError.value = '当前填写内容已保留，可重新核对退回修改任务。'
       }
@@ -207,8 +219,14 @@ async function resetForm() {
 }
 
 async function saveDraft() {
-  if (!platformBlocked.value && (await persistDraft())) {
+  if (saveDisabled.value) {
+    return
+  }
+  const result = await persistDraft()
+  if (result === true) {
     ElMessage.success('草稿保存成功')
+  } else if (result === 'submitted') {
+    await finishSubmission()
   }
 }
 
@@ -217,22 +235,19 @@ async function submitForm() {
     return
   }
   if (await submit()) {
-    // 先移除原申请地址，再清理缓存，避免路由监听重新回填已提交申请。
-    await router.replace({ name: 'apply' })
-    clear()
-    await nextTick()
-    window.scrollTo({ top: 0, left: 0, behavior: 'instant' })
+    await finishSubmission()
   }
 }
 
-function reload() {
-  const id = route.query.policyId ?? record.value?.id
-  if (typeof id === 'string') {
-    if (revisionRound.value) {
-      void checkRevision(id, revisionRound.value, true)
-    } else {
-      void reloadDraft(id)
-    }
+async function finishSubmission() {
+  // 先移除原申请地址，再清理缓存，避免路由监听重新回填已提交申请。
+  if (route.name === 'apply') {
+    await router.replace({ name: 'apply' })
+  }
+  clear()
+  await nextTick()
+  if (route.name === 'apply') {
+    window.scrollTo({ top: 0, left: 0, behavior: 'instant' })
   }
 }
 
@@ -269,6 +284,9 @@ function updateTime(value) {
 </script>
 <template>
   <div class="policy-application-page">
+    <header class="workspace-page-banner">
+      <WorkspacePageHeading title="提交政策" />
+    </header>
     <section v-if="revisionRound && !revisionReady" class="form-section" aria-live="polite">
       <p>{{ revisionError || '正在核对本轮退回修改任务…' }}</p>
       <el-button v-if="!loading" @click="checkRevision(route.query.policyId, revisionRound)">
@@ -281,6 +299,7 @@ function updateTime(value) {
       class="policy-form"
       :model="form"
       :disabled="locked"
+      novalidate
       label-position="top"
       @submit.prevent="submitForm()"
     >
@@ -288,13 +307,6 @@ function updateTime(value) {
         申请单号 {{ record.policyCode }} · {{ policyStatusLabel(record) }}
       </p>
       <p v-else-if="loading" class="policy-record-summary" role="status">正在读取申请…</p>
-      <el-alert
-        v-if="revisionRound && conflict"
-        title="服务端版本需重新核对。本地修改和附件已保留，确认读取服务端版本后再继续办理。"
-        type="warning"
-        :closable="false"
-        show-icon
-      />
       <PolicyRejectionNotice v-if="record" :policy="record" />
       <PolicyBasicSection
         :form="form"
@@ -316,9 +328,13 @@ function updateTime(value) {
             <span></span>
             三、商品及补贴信息
           </h2>
+          <p id="subsidy-method-notice" class="policy-subsidy-notice">
+            如需涉及新的补贴方式，请暂勿填写，请联系 Tate。
+          </p>
           <div class="policy-goods-actions">
             <el-button
               type="primary"
+              aria-describedby="subsidy-method-notice"
               :disabled="confirming || !selectedPlatforms.length"
               @click="goodsPicker = {}"
             >
@@ -363,6 +379,7 @@ function updateTime(value) {
           :editing="!!goodsPicker.cardKey"
           :initial-goods="initialGoods"
           :locked-scope="selectedSeries"
+          :options-cache="goodsOptionsCache"
           :existing-goods="editingCard?.goods ?? []"
           :added-keys="addedGoodsKeys"
           :specified-ids="specifiedIds"
@@ -381,12 +398,19 @@ function updateTime(value) {
         @retry-file="retryFile"
       />
       <footer class="form-actions">
+        <el-alert
+          v-if="saveWarning"
+          :title="saveWarning"
+          type="warning"
+          :closable="false"
+          show-icon
+        />
         <el-button v-if="!locked" :disabled="confirming" @click="resetForm">
           {{ record ? '新建申请' : '清空表单' }}
         </el-button>
         <el-button
           v-if="!readOnly"
-          :disabled="confirming || conflict || platformBlocked"
+          :disabled="saveDisabled"
           :loading="writing === 'save'"
           @click="saveDraft"
         >
@@ -406,16 +430,21 @@ function updateTime(value) {
     </el-form>
     <PolicySubmissionCoverage
       v-if="submissionPreview"
+      v-model:late-reason="lateReason"
       :preview="submissionPreview"
       @confirm="confirmSubmission"
       @edit="confirmSubmission()"
     />
-    <div
-      v-if="(!revisionRound || revisionReady) && (loadError || conflict || readOnly)"
-      class="form-actions"
-    >
-      <el-button v-if="loadError || conflict" :disabled="busy || confirming" @click="reload">
-        读取服务端版本
+    <div v-if="!revisionRound && (loadError || createConflict || readOnly)" class="form-actions">
+      <el-button
+        v-if="loadError"
+        :disabled="busy || confirming"
+        @click="reloadDraft(route.query.policyId, true)"
+      >
+        重新加载
+      </el-button>
+      <el-button v-if="createConflict" @click="router.push({ name: 'submissions' })">
+        前往我的提交核对
       </el-button>
       <el-button v-if="loadError || readOnly" :disabled="busy || confirming" @click="resetForm">
         新建申请

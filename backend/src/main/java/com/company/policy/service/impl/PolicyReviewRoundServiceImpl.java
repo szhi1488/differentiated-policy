@@ -1,8 +1,8 @@
 package com.company.policy.service.impl;
 
-import static com.company.policy.service.impl.PolicyApplyServiceImpl.formatTime;
-import static com.company.policy.service.impl.PolicyApplyServiceImpl.policyNumber;
 import static com.company.policy.support.policy.PolicyFormValidation.invalid;
+import static com.company.policy.support.policy.PolicyQueryValidation.offset;
+import static com.company.policy.support.policy.PolicyTimes.formatTime;
 
 import com.company.policy.common.exception.ApiException;
 import com.company.policy.mapper.PolicyPurchaseReviewMapper;
@@ -10,14 +10,21 @@ import com.company.policy.mapper.PolicyReviewRoundMapper;
 import com.company.policy.mapper.PolicyReviewRoundMapper.ProgressRow;
 import com.company.policy.mapper.PolicyReviewRoundMapper.Round;
 import com.company.policy.service.CatalogAccess;
+import com.company.policy.service.PolicyExecutionAccess;
 import com.company.policy.service.PolicyReviewRoundService;
+import com.company.policy.support.policy.PolicyExecutionState;
+import com.company.policy.support.policy.PolicyNumber;
 import com.company.policy.support.policy.PolicyRouteSummary;
 import com.company.policy.support.policy.PolicySnapshotCodec;
+import com.company.policy.support.policy.PolicyTimes;
 import com.company.policy.vo.CurrentUserResponse;
+import com.company.policy.vo.PageResponse;
 import com.company.policy.vo.PolicyReviewRoundResponse;
 import com.company.policy.vo.PolicyReviewRoundResponse.*;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
@@ -34,32 +41,43 @@ class PolicyReviewRoundServiceImpl implements PolicyReviewRoundService {
     private final PolicyPurchaseReviewMapper purchases;
     private final PolicySnapshotCodec snapshots;
     private final ObjectMapper json;
-    private final PolicyTimeHistory history;
+    private final PolicyExecutionHistory history;
     private final PolicyReviewProgressReader progress;
+    private final PolicyExecutionAccess executionAccess;
+    private final PolicyTimes policyTimes;
 
     @Override
-    public com.company.policy.vo.PageResponse<SignedDecision> signed(
-            CurrentUserResponse session, int page, int pageSize) {
+    public PageResponse<SignedPolicy> signed(CurrentUserResponse session, int page, int pageSize) {
         var user = access.requirePermission(session, "policy.product.read_own_decisions");
-        long offset = PolicyApplyServiceImpl.offset(page, pageSize);
-        var count = rounds.signedCount(user.getTenantKey(), user.getId());
+        String tenant = user.getTenantKey();
+        long userId = user.getId();
+        long offset = offset(page, pageSize);
+        long count = rounds.signedPolicyCount(tenant, userId);
+        if (offset >= count) return new PageResponse<>(List.of(), count);
+        var policyIds = rounds.signedPolicyPage(tenant, userId, pageSize, offset);
+        if (policyIds.isEmpty()) return new PageResponse<>(List.of(), count);
+        // 先按单号分页，再一次读取本页单号的全部本人签署记录。
+        var decisions = new HashMap<Long, List<SignedDecision>>();
+        for (var signed : rounds.signedForPolicies(tenant, userId, policyIds)) {
+            decisions
+                    .computeIfAbsent(signed.policyId(), id -> new ArrayList<>())
+                    .add(
+                            new SignedDecision(
+                                    signed.submissionVersion(),
+                                    signed.decision(),
+                                    signed.reason(),
+                                    formatTime(signed.decidedAt())));
+        }
         var items =
-                offset >= count
-                        ? List.<SignedDecision>of()
-                        : rounds
-                                .signed(user.getTenantKey(), user.getId(), pageSize, offset)
-                                .stream()
-                                .map(
-                                        m ->
-                                                new SignedDecision(
-                                                        Long.toString(m.policyId()),
-                                                        policyNumber(m.policyId()),
-                                                        m.submissionVersion(),
-                                                        m.decision(),
-                                                        m.reason(),
-                                                        formatTime(m.decidedAt())))
-                                .toList();
-        return new com.company.policy.vo.PageResponse<>(items, count);
+                policyIds.stream()
+                        .map(
+                                id ->
+                                        new SignedPolicy(
+                                                id.toString(),
+                                                PolicyNumber.format(id),
+                                                decisions.get(id)))
+                        .toList();
+        return new PageResponse<>(items, count);
     }
 
     @Override
@@ -86,9 +104,26 @@ class PolicyReviewRoundServiceImpl implements PolicyReviewRoundService {
                                 row.auditStatus(),
                                 snapshot.applicantName(),
                                 row.submittedAt(),
-                                frozenRoute != null && frozenRoute.requiresProductReview()));
+                                frozenRoute != null && frozenRoute.requiresProductReview(),
+                                row.withdrawnByName(),
+                                row.withdrawnAt(),
+                                row.withdrawReason()));
         String stage = flow.reviewStage();
         boolean current = stage != null && version == row.currentVersion();
+        boolean approvedCurrent =
+                "APPROVED".equals(row.auditStatus()) && version == row.currentVersion();
+        String executionStatus =
+                approvedCurrent
+                        ? PolicyExecutionState.periodStatus(
+                                row.executionFrom(),
+                                row.currentEnd(),
+                                row.executionDirection(),
+                                policyTimes.now())
+                        : null;
+        String executionAction =
+                approvedCurrent && executionAccess.canManage(user, row.brandId())
+                        ? PolicyExecutionState.action(executionStatus, row.executionDirection())
+                        : null;
         var summary =
                 route == null
                         ? null
@@ -118,14 +153,35 @@ class PolicyReviewRoundServiceImpl implements PolicyReviewRoundService {
                                                         c.retained(),
                                                         c.candidates()))
                                 .toList();
+        var signer =
+                flow.productReviewers().stream()
+                        .filter(
+                                member ->
+                                        member.userId().equals(user.getId().toString())
+                                                && member.decision() != null)
+                        .findFirst()
+                        .orElse(null);
+        var productRecord =
+                signer == null || !access.hasPermission(user, "policy.product.read_own_decisions")
+                        ? null
+                        : new ProductRecord(
+                                signer.name(),
+                                signer.decision(),
+                                signer.reason(),
+                                signer.decidedAt(),
+                                PolicyProductReviewEvidence.preview(
+                                        route, snapshot, Long.toString(id), version));
+        var execution = history.read(tenant, id, version, row.auditStatus(), snapshot.form());
         return new PolicyReviewRoundResponse(
                 Long.toString(id),
-                policyNumber(id),
+                PolicyNumber.format(id),
                 version,
                 version == row.currentVersion()
                         ? version
                         : rounds.latestVisibleVersion(tenant, user.getId(), id),
-                current || access.hasPermission(user, "policy.read.company_submitted")
+                current
+                                || executionAction != null
+                                || access.hasPermission(user, "policy.read.company_submitted")
                         ? row.recordVersion()
                         : null,
                 flow.status(),
@@ -137,16 +193,20 @@ class PolicyReviewRoundServiceImpl implements PolicyReviewRoundService {
                 row.settingsVersion(),
                 current && canDecide(tenant, user.getId(), id, version, stage)
                         ? List.of("APPROVE", "REJECT")
-                        : List.of(),
+                        : executionAction == null ? List.of() : List.of(executionAction),
                 flow.productReviewers(),
                 flow.purchaseReviewers(),
                 snapshot,
                 summary,
                 changes,
                 route == null || route.adjustments() == null ? List.of() : route.adjustments(),
-                "APPROVED".equals(row.auditStatus())
-                        ? history.read(tenant, id, version, snapshot.form().endTime())
-                        : null);
+                execution.timeHistory(),
+                execution.executionClosure(),
+                productRecord,
+                executionStatus,
+                row.withdrawnByName(),
+                formatTime(row.withdrawnAt()),
+                row.withdrawReason());
     }
 
     private boolean canDecide(String tenant, long userId, long id, int version, String stage) {

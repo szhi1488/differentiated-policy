@@ -28,8 +28,7 @@ function groupModels(targets) {
     if (!models.has(modelKey)) {
       models.set(modelKey, {
         key: modelKey,
-        name:
-          [item?.modelName, item?.edition].filter(Boolean).join(' · ') || `商品 ${target.goodsId}`,
+        name: item?.modelName || `商品 ${target.goodsId}`,
         description: [item?.brandName, item?.seriesName].filter(Boolean).join(' / '),
         configurations: new Map(),
       })
@@ -157,9 +156,6 @@ const displayCards = computed(() =>
                 <span>固定补贴</span>
                 <strong>{{ amountText(row.plan.fixedAmount, ' 元') }}</strong>
               </p>
-              <p class="submission-subsidy-extra">
-                补贴上限 {{ amountText(row.plan.maxSubsidyAmount, ' 元') }}
-              </p>
             </template>
             <template v-else-if="row.plan?.subsidyMode === 'RATIO'">
               <p>
@@ -168,6 +164,9 @@ const displayCards = computed(() =>
               </p>
               <p class="submission-subsidy-extra">
                 计算基数 {{ PRICE_BASE_LABELS[row.plan.priceBase] ?? '未填写' }}
+              </p>
+              <p class="submission-subsidy-extra">
+                每台补贴上限 {{ amountText(row.plan.maxSubsidyAmount, ' 元') }}
               </p>
             </template>
             <p v-else class="submission-incomplete">

@@ -21,7 +21,11 @@ export function timeChangeAttachmentUrl(id, submissionVersion, changeId, fileId)
   return `${roundPath(id)}/time-changes/${encodeURIComponent(changeId)}/attachments/${encodeURIComponent(fileId)}/content?${new URLSearchParams({ submissionVersion })}`
 }
 
-export function readProductDecisions(page, pageSize, signal) {
+export function executionClosureAttachmentUrl(id, submissionVersion, closureId, fileId) {
+  return `${roundPath(id)}/execution-closures/${encodeURIComponent(closureId)}/attachments/${encodeURIComponent(fileId)}/content?${new URLSearchParams({ submissionVersion })}`
+}
+
+export function readProductDecisionGroups(page, pageSize, signal) {
   return request(base + '/my-product-decisions?' + new URLSearchParams({ page, pageSize }), {
     signal,
   })

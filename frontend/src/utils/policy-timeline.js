@@ -1,7 +1,7 @@
-import { retailDisplayTracks } from './retail-timeline-tracks'
-import { billionDisplaySegments } from './billion-timeline-history'
+import { displayTracks } from './policy-timeline-tracks'
 import { policyTimelineRows } from './policy-timeline-rows'
-import { SCENE_LABELS, VERIFY_LABELS } from '../constants/policy'
+import { VERIFY_LABELS } from '../constants/policy'
+import { policySceneLabel } from './policy-adapter'
 import {
   appendTimelinePart,
   timelineGoodsScope,
@@ -67,7 +67,8 @@ function trackHistory(track, trackId, asOf, duplicateColors) {
         effectiveThrough: beijingTime(policy.effectiveThrough),
         approvedAt: beijingTime(policy.approvedAt),
         estimated: policy.estimated,
-        scenes: policy.sceneTypes?.map((code) => SCENE_LABELS[code] ?? code) ?? [],
+        contentScene: track.perspective === 'RETAIL' && policy.contentScene === true,
+        sceneLabel: track.perspective === 'RETAIL' ? policySceneLabel(policy, '未填写') : '',
         verify: VERIFY_LABELS[policy.verifyType] ?? policy.verifyType,
         goods,
         usePeriods,
@@ -108,7 +109,7 @@ function trackHistory(track, trackId, asOf, duplicateColors) {
         : count === 1
           ? '单独适用'
           : track.perspective === 'BILLION'
-            ? '同配置叠加'
+            ? '同商品叠加'
             : '跨组叠加'
     return {
       ...scope,
@@ -150,23 +151,60 @@ export function readTimelineHistory(response) {
     throw new Error('补贴历史缺少审核时段或后续安排。')
   }
   const duplicateColors = duplicateProductColors(response.tracks)
-  for (const [index, track] of retailDisplayTracks(response).entries()) {
-    if (track.perspective === 'BILLION' && track.goodsIds.length) {
-      throw new Error('百亿补贴的审核范围必须是整组配置。')
-    }
+  for (const [index, track] of displayTracks(response).entries()) {
     const source = trackHistory(track, index, asOf, duplicateColors)
     declarations.push(...source.declarations)
-    const scopeSegments =
-      track.perspective === 'BILLION' ? billionDisplaySegments(source) : source.segments
-    segments.push(...scopeSegments)
+    segments.push(...source.segments)
   }
   const rows = policyTimelineRows(declarations, segments)
-  return { asOf, rows, segments }
+  return { asOf, rows, segments, configurationGoods: response.configurationGoods ?? [] }
+}
+
+function policyMarkers({ estimated, contentScene }, shape) {
+  const badges = []
+  if (estimated) {
+    const text = shape.width >= (contentScene ? 88 : 62) ? '预估政策' : '预估'
+    badges.push({ text, color: '#715097' })
+  }
+  if (contentScene) {
+    badges.push({ text: '内容场', color: '#176e79' })
+  }
+  let x = shape.x + 1
+  const top = shape.y - 3
+  // 每项标记贯穿整个时段。放不下文字的短段仍保留各自的标记线。
+  return badges.flatMap(({ text, color }, index) => {
+    const y = top - index * 3
+    const line = {
+      type: 'line',
+      shape: { x1: shape.x, x2: shape.x + shape.width, y1: y, y2: y },
+      style: { stroke: color, lineWidth: 2, lineDash: [4, 2] },
+    }
+    const width = text.length * 10 + 6
+    if (x + width > shape.x + shape.width) {
+      return [line]
+    }
+    const label = {
+      type: 'text',
+      style: {
+        text,
+        x,
+        y: top - (badges.length - 1) * 3 - 1,
+        verticalAlign: 'bottom',
+        font: 'bold 10px Microsoft YaHei',
+        fill: '#fff',
+        backgroundColor: color,
+        borderRadius: 3,
+        padding: [2, 3],
+      },
+    }
+    x += width + 3
+    return [line, label]
+  })
 }
 
 export function policyTimelineSeries(rows, clipRect, currentAt) {
   const entries = rows.flatMap((row, index) =>
-    row.parts.map((part, partIndex) => [
+    row.displayParts.map((part, partIndex) => [
       index,
       timelineAxisValue(part.startAt),
       timelineAxisValue(part.endAt),
@@ -179,10 +217,11 @@ export function policyTimelineSeries(rows, clipRect, currentAt) {
     encode: { x: [1, 2], y: 0 },
     data: entries,
     renderItem(params, api) {
-      const row = rows[api.value(0)]
-      const part = row.parts[api.value(3)]
-      const [left, center] = api.coord([api.value(1), api.value(0)])
-      const [right] = api.coord([api.value(2), api.value(0)])
+      const rowIndex = api.value(0)
+      const row = rows[rowIndex]
+      const part = row.displayParts[api.value(3)]
+      const [left, center] = api.coord([api.value(1), rowIndex])
+      const [right] = api.coord([api.value(2), rowIndex])
       const shape = clipRect(
         { x: left, y: center - 16, width: Math.max(1, right - left), height: 32 },
         params.coordSys,
@@ -214,8 +253,11 @@ export function policyTimelineSeries(rows, clipRect, currentAt) {
           : light
       const stroke = part.used ? solid : fixed ? '#91b3e2' : '#dfa86c'
       const status = timelinePartStatus(part)
-      const label = part.used && shape.width >= 130 ? row.caption + ' · ' + status : status
-      const estimated = row.plan.estimated === true
+      const shortStatus = part.mixed ? '部分采用' : part.used ? '采用' : '未采用'
+      const label = [row.caption + ' · ' + status, status, shortStatus].find(
+        (text) => text.length * 12 + 6 <= shape.width,
+      )
+      const markers = policyMarkers(row.plan, shape)
       const now = api.coord([timelineAxisValue(currentAt), api.value(0)])[0]
       const current =
         part.used &&
@@ -234,16 +276,15 @@ export function policyTimelineSeries(rows, clipRect, currentAt) {
           },
           {
             type: 'text',
+            silent: true,
             style: {
               x: shape.x + shape.width / 2,
               y: center,
-              text: shape.width >= (part.used ? 25 : 36) ? label : '',
+              text: label ?? '',
               fill: part.used && !part.mixed ? '#fff' : ink,
               font: '12px Microsoft YaHei',
               align: 'center',
               verticalAlign: 'middle',
-              width: Math.max(0, shape.width - 4),
-              overflow: 'truncate',
             },
           },
           ...(api.value(2) - api.value(1) === 1000 && right - left < 8
@@ -261,38 +302,7 @@ export function policyTimelineSeries(rows, clipRect, currentAt) {
                 },
               ]
             : []),
-          ...(estimated
-            ? [
-                {
-                  type: 'line',
-                  shape: {
-                    x1: shape.x,
-                    x2: shape.x + shape.width,
-                    y1: center - 19,
-                    y2: center - 19,
-                  },
-                  style: { stroke: '#7850a5', lineWidth: 2, lineDash: [4, 2] },
-                },
-                ...(shape.width >= 28
-                  ? [
-                      {
-                        type: 'text',
-                        style: {
-                          text: shape.width >= 62 ? '预估政策' : '预估',
-                          x: shape.x + 1,
-                          y: center - 20,
-                          verticalAlign: 'bottom',
-                          font: 'bold 10px Microsoft YaHei',
-                          fill: '#fff',
-                          backgroundColor: '#715097',
-                          borderRadius: 3,
-                          padding: [2, 3],
-                        },
-                      },
-                    ]
-                  : []),
-              ]
-            : []),
+          ...markers,
           ...(current
             ? [
                 {
@@ -304,7 +314,7 @@ export function policyTimelineSeries(rows, clipRect, currentAt) {
                       params.coordSys.x + 22,
                       Math.min(now, params.coordSys.x + params.coordSys.width - 22),
                     ),
-                    y: estimated ? center + 27 : center - 24,
+                    y: markers.length ? center + 27 : center - 24,
                     align: 'center',
                     verticalAlign: 'middle',
                     fill: '#277052',

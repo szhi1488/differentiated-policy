@@ -6,7 +6,7 @@ import AttachmentDownload from '../../../components/AttachmentDownload.vue'
 import { attachmentDownloadUrl } from '../../../api/attachments'
 import { CHANNEL_LABELS } from '../../../constants/policy'
 import { policyApiTime, policyTime } from '../../../utils/policy-adapter'
-import { timelineTimeFromValue } from '../../../utils/subsidy-timeline'
+import { timelineTimeFromValue, timelineTimeValue } from '../../../utils/subsidy-timeline'
 
 const props = defineProps({
   options: { type: Array, required: true },
@@ -15,6 +15,9 @@ const props = defineProps({
   prepareDirectApproval: { type: Function, default: null },
 })
 const emit = defineEmits(['close'])
+const datePopperOptions = {
+  modifiers: [{ name: 'preventOverflow', options: { altAxis: true, padding: 8 } }],
+}
 const rows = ref(
   props.changes.map((change) => ({
     ...change,
@@ -55,20 +58,24 @@ const removed = computed(() =>
     (change) => !rows.value.some((row) => row.target.policyId === change.target.policyId),
   ),
 )
-const optionFor = (row) => optionsById.value.get(row.target.policyId)
+function optionFor(row) {
+  const option = optionsById.value.get(row.target.policyId)
+  return option?.target.auditLogId === row.target.auditLogId ? option : undefined
+}
 const code = (row) => optionFor(row)?.policyCode ?? 'ZC-' + row.target.policyId.padStart(6, '0')
 const time = (value) => policyTime(value).replace('T', ' ')
 const canShorten = (option) => option.canShorten !== false && option.earliestEnd && option.latestEnd
+function extensionStart(option) {
+  const previousEnd = policyTime(option.target.previousEnd)
+  if (!option.canExtend || previousEnd === '9999-12-31T23:59:59') {
+    return ''
+  }
+  return timelineTimeFromValue(timelineTimeValue(previousEnd) + 1000)
+}
 function extensionMinimum(option) {
-  if (!option.canExtend) {
-    return ''
-  }
-  // 新增时段包含首尾所在秒，最短可以只延长一秒。
-  const start = Math.max(Date.parse(option.target.previousEnd) + 1000, Date.now())
-  if (start > Date.parse('9999-12-31T23:59:59+08:00')) {
-    return ''
-  }
-  return timelineTimeFromValue(start)
+  const start = extensionStart(option)
+  const now = timelineTimeFromValue(Date.now())
+  return start && (start > now ? start : now)
 }
 function allowedPeriod(option, from, through) {
   const extension = extensionMinimum(option)
@@ -264,57 +271,52 @@ async function applyChanges() {
             </div>
             <article v-for="row in rows" :key="row.target.policyId" class="end-card">
               <header>
-                <strong>{{ code(row) }}</strong>
-                <span v-if="CHANNEL_LABELS[optionFor(row)?.perspective]" class="end-context">
-                  {{ CHANNEL_LABELS[optionFor(row).perspective] }}
-                </span>
+                <div class="end-card-meta">
+                  <strong>{{ code(row) }}</strong>
+                  <span v-if="CHANNEL_LABELS[optionFor(row)?.perspective]" class="end-context">
+                    {{ CHANNEL_LABELS[optionFor(row).perspective] }}
+                  </span>
+                  <span v-if="optionFor(row)" class="end-hint">
+                    原截止 {{ time(optionFor(row).target.previousEnd) }}
+                  </span>
+                </div>
                 <el-button link type="danger" @click="remove(row)">移除调整</el-button>
               </header>
-              <template v-if="optionFor(row)">
-                <p class="end-hint">原截止 {{ time(optionFor(row).target.previousEnd) }}</p>
-                <el-form label-position="top" class="end-fields" @submit.prevent>
-                  <div>
-                    <el-form-item
-                      label="新截止时间（北京时间）"
-                      required
-                      :error="endOutside(row) ? '请选择允许范围内的截止时间' : ''"
-                    >
-                      <el-date-picker
-                        v-model="row.endTime"
-                        type="datetime"
-                        format="YYYY-MM-DD HH:mm:ss"
-                        value-format="YYYY-MM-DDTHH:mm:ss"
-                        :default-value="
-                          new Date(
-                            policyTime(
-                              optionFor(row).latestEnd || extensionMinimum(optionFor(row)),
-                            ),
-                          )
-                        "
-                        :disabled-date="(day) => disabledDay(day, row)"
-                        aria-label="新截止时间"
-                        placeholder="选择日期和时间"
-                      />
-                    </el-form-item>
-                    <p v-if="canShorten(optionFor(row))" class="end-bounds">
-                      缩短范围 {{ time(optionFor(row).earliestEnd) }} 至
-                      {{ time(optionFor(row).latestEnd) }}
-                    </p>
-                    <p v-if="extensionMinimum(optionFor(row))" class="end-bounds">
-                      可延长至 {{ time(extensionMinimum(optionFor(row))) }} 或以后
-                    </p>
-                  </div>
-                  <PolicyAdjustmentEvidence
-                    ref="evidenceFields"
-                    v-model:reason="row.reason"
-                    v-model:attachment-info="row.attachmentInfo"
-                    :disabled="reviewing || busy"
-                    @status-change="row.uploadStatus = $event"
+              <el-form label-position="top" class="end-fields" @submit.prevent>
+                <el-form-item
+                  label="新截止时间（北京时间）"
+                  required
+                  :error="endOutside(row) ? '请选择允许范围内的截止时间' : ''"
+                >
+                  <el-date-picker
+                    v-if="optionFor(row)"
+                    v-model="row.endTime"
+                    type="datetime"
+                    popper-class="policy-end-date-popper"
+                    :popper-options="datePopperOptions"
+                    format="YYYY-MM-DD HH:mm:ss"
+                    value-format="YYYY-MM-DDTHH:mm:ss"
+                    :default-value="
+                      new Date(
+                        policyTime(optionFor(row).latestEnd || extensionMinimum(optionFor(row))),
+                      )
+                    "
+                    :disabled-date="(day) => disabledDay(day, row)"
+                    aria-label="新截止时间"
+                    placeholder="选择日期和时间"
                   />
-                </el-form>
-              </template>
+                  <span v-else>{{ time(row.endTime) || '尚未填写' }}</span>
+                </el-form-item>
+                <PolicyAdjustmentEvidence
+                  ref="evidenceFields"
+                  v-model:reason="row.reason"
+                  v-model:attachment-info="row.attachmentInfo"
+                  :disabled="reviewing || busy || !optionFor(row)"
+                  @status-change="row.uploadStatus = $event"
+                />
+              </el-form>
               <el-alert
-                v-else
+                v-if="!optionFor(row)"
                 type="warning"
                 title="这张政策已不可调整，请移除后重新选择有权调整的政策。"
                 :closable="false"
@@ -421,9 +423,10 @@ async function applyChanges() {
   color: var(--el-text-color-primary);
 }
 .end-editor-content {
-  height: 100%;
   display: flex;
   flex-direction: column;
+  flex: 1;
+  min-height: 0;
 }
 .end-editor-content > .el-alert {
   flex: none;
@@ -517,8 +520,7 @@ async function applyChanges() {
 }
 .end-option-date,
 .end-context,
-.end-hint,
-.end-bounds {
+.end-hint {
   margin: 0;
   color: var(--policy-muted);
   font-size: 12px;
@@ -589,25 +591,37 @@ async function applyChanges() {
 .end-card header .el-button {
   margin-inline-start: auto;
 }
-.end-fields {
-  display: grid;
-  gap: 10px 18px;
-  margin-top: 10px;
+.end-rows .end-card header {
+  flex-wrap: nowrap;
+  align-items: flex-start;
 }
-.end-fields > * {
+.end-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
   min-width: 0;
 }
-.end-fields .el-form-item {
+.end-card-meta .end-hint {
+  font-variant-numeric: tabular-nums;
+}
+.end-fields {
+  display: grid;
+  align-items: start;
+  gap: 12px 18px;
+  margin-top: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--policy-line);
+}
+.end-fields :deep(.el-form-item) {
+  min-width: 0;
   margin: 0;
 }
 .end-fields :deep(.el-date-editor.el-input) {
   width: 100%;
 }
-.end-fields .is-error {
-  margin-bottom: 14px;
-}
-.end-bounds {
-  margin-top: 6px;
+.end-fields :deep(.el-form-item__error) {
+  position: static;
 }
 .end-notice {
   display: flex;
@@ -671,12 +685,15 @@ async function applyChanges() {
 }
 @media (min-width: 1024px) {
   .end-fields {
-    grid-template-columns: minmax(200px, 0.86fr) minmax(0, 1.14fr);
+    grid-template-columns: minmax(200px, 0.8fr) minmax(0, 1.2fr);
   }
 }
 @media (max-width: 760px) {
   .end-editor-content {
-    height: auto;
+    flex: none;
+  }
+  .end-card-meta .end-hint {
+    flex-basis: 100%;
   }
   .end-workspace {
     display: flex;
@@ -759,9 +776,14 @@ async function applyChanges() {
   --el-dialog-border-radius: 12px;
   --end-dialog-gutter: 22px;
 }
-/* 批量调整在桌面使用独立的候选区和明细区，标题与提交操作保持可见。 */
+/* 明细随内容增高，达到上限后候选和明细各自滚动。 */
 .policy-end-dialog {
-  height: min(80dvh, 760px);
+  min-height: min(420px, 80dvh);
+  max-height: min(80dvh, 760px);
+}
+.policy-end-dialog .el-dialog__body {
+  display: flex;
+  flex-direction: column;
 }
 .policy-end-confirm-dialog {
   min-height: min(46dvh, 400px);
@@ -771,7 +793,8 @@ async function applyChanges() {
 }
 @media (max-width: 760px) {
   .policy-end-dialog {
-    height: 88dvh;
+    min-height: 0;
+    max-height: 88dvh;
   }
   .policy-end-confirm-dialog {
     min-height: min(40dvh, 300px);
@@ -811,6 +834,10 @@ async function applyChanges() {
   .policy-end-dialog,
   .policy-end-confirm-dialog {
     max-height: calc(100dvh - 16px);
+  }
+  .policy-end-date-popper .el-date-picker {
+    max-height: calc(100dvh - 18px);
+    overflow-y: auto;
   }
 }
 </style>

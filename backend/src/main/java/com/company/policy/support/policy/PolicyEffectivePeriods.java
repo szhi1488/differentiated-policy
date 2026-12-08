@@ -1,54 +1,90 @@
 package com.company.policy.support.policy;
 
+import com.company.policy.entity.PolicyConsent.ComparedRound;
 import com.company.policy.entity.PolicyConsent.Decision;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
-/** 按改期发生顺序还原同一原单的实际有效区间。到期后才续的空档不能参与补贴。 */
+/** 按办理顺序将各笔已批改期的业务边界应用到同一原单。 */
 public final class PolicyEffectivePeriods {
     private PolicyEffectivePeriods() {}
 
     public record Change(
-            long id,
-            boolean extension,
+            long extensionOrder,
+            String direction,
             LocalDateTime effectiveAt,
             LocalDateTime actualEnd,
             LocalDateTime changedAt,
             List<Decision> decisions,
-            Set<String> comparedPolicyIds) {
+            Set<ComparedRound> comparedRounds,
+            long amendmentOrder) {
         public Change(
-                long id,
-                boolean extension,
+                long extensionOrder,
+                String direction,
+                LocalDateTime effectiveAt,
+                LocalDateTime actualEnd,
+                LocalDateTime changedAt,
+                List<Decision> decisions,
+                Set<ComparedRound> comparedRounds) {
+            this(
+                    extensionOrder,
+                    direction,
+                    effectiveAt,
+                    actualEnd,
+                    changedAt,
+                    decisions,
+                    comparedRounds,
+                    0);
+        }
+
+        public Change(
+                long extensionOrder,
+                String direction,
                 LocalDateTime effectiveAt,
                 LocalDateTime actualEnd,
                 LocalDateTime changedAt,
                 List<Decision> decisions) {
-            this(id, extension, effectiveAt, actualEnd, changedAt, decisions, Set.of());
+            this(extensionOrder, direction, effectiveAt, actualEnd, changedAt, decisions, Set.of());
+        }
+
+        boolean extension() {
+            return "EXTEND".equals(direction);
         }
     }
 
-    record Period(
-            PolicyApplicabilityEvaluator.Window window, LocalDateTime visibleFrom, Change change) {}
+    record Period(PolicyApplicabilityEvaluator.Window window, Change change) {}
 
-    static List<Period> resolve(
-            PolicyApplicabilityEvaluator.Window first,
-            LocalDateTime filedStart,
-            List<Change> changes) {
+    static List<Period> resolve(PolicyApplicabilityEvaluator.Window first, List<Change> changes) {
         var periods = new ArrayList<Period>();
-        periods.add(new Period(first, filedStart, null));
+        periods.add(new Period(first, null));
+        LocalDateTime terminated = null;
         for (var change : changes) {
-            if (change.extension()) {
+            // 整轮撤销覆盖申报时段及其全部延期。
+            if ("CANCEL".equals(change.direction())) return List.of();
+            if ("AMEND".equals(change.direction())) {
+                periods.clear();
+                var end =
+                        terminated != null && terminated.isBefore(change.actualEnd())
+                                ? terminated
+                                : change.actualEnd();
+                if (!change.effectiveAt().isAfter(end))
+                    periods.add(
+                            new Period(
+                                    new PolicyApplicabilityEvaluator.Window(
+                                            change.effectiveAt(), end),
+                                    change));
+            } else if (change.extension()) {
                 periods.add(
                         new Period(
                                 new PolicyApplicabilityEvaluator.Window(
                                         change.effectiveAt(), change.actualEnd()),
-                                change.effectiveAt(),
                                 change));
             } else {
-                // 多次延期后也允许提前到任意已有时段，已执行的部分由入账时的实际截止保护。
-                periods.removeIf(period -> period.visibleFrom().isAfter(change.actualEnd()));
+                // 新截止可以跨过多次延期，逐段移除或截短其后的时段。
+                if ("TERMINATE".equals(change.direction())) terminated = change.actualEnd();
+                periods.removeIf(period -> period.window().from().isAfter(change.actualEnd()));
                 for (int i = 0; i < periods.size(); i++) {
                     var period = periods.get(i);
                     if (period.window().through().isAfter(change.actualEnd())) {
@@ -57,7 +93,6 @@ public final class PolicyEffectivePeriods {
                                 new Period(
                                         new PolicyApplicabilityEvaluator.Window(
                                                 period.window().from(), change.actualEnd()),
-                                        period.visibleFrom(),
                                         period.change()));
                     }
                 }

@@ -35,37 +35,43 @@ describe('申请表单默认确认框', () => {
     expect(nativeConfirm).not.toHaveBeenCalled()
   })
 
-  it('读取服务端版本使用对应文案，取消不发请求且保留输入', async () => {
-    const confirm = vi
-      .spyOn(ElMessageBox, 'confirm')
-      .mockRejectedValueOnce('cancel')
-      .mockResolvedValueOnce('confirm')
+  it('保存时发现另一页修改同一项，仍可就地编辑并保存当前填写的值', async () => {
+    const confirm = vi.spyOn(ElMessageBox, 'confirm')
     const read = vi.spyOn(policies, 'readPolicy').mockResolvedValue({
       id: '1',
       status: 'DRAFT',
       recordVersion: 2,
+      submissionVersion: 0,
       form: policyDraft({ ...createForm(), remark: '服务端内容' }),
       goods: [],
     })
     const state = usePolicyForm({ value: [] })
+    state.record.value = { id: '1', status: 'DRAFT', recordVersion: 1, submissionVersion: 0 }
     state.updateField('remark', '保留本地输入')
     state.conflict.value = true
 
-    await state.reloadDraft('1')
-    expect(state.form.value.remark).toBe('保留本地输入')
-    expect(read).not.toHaveBeenCalled()
-    expect(confirm).toHaveBeenLastCalledWith(
-      '读取服务端版本会替换当前填写内容，是否继续？',
-      '确认操作',
-      expect.objectContaining({
-        confirmButtonText: '读取服务端版本',
-        cancelButtonText: '保留内容',
-      }),
-    )
-
-    await state.reloadDraft('1')
+    const save = vi.spyOn(policies, 'savePolicyDraft').mockResolvedValue({
+      id: '1',
+      status: 'DRAFT',
+      recordVersion: 3,
+      submissionVersion: 0,
+    })
+    await state.saveDraft()
     expect(read).toHaveBeenCalledOnce()
-    expect(state.form.value.remark).toBe('服务端内容')
+    expect(confirm).not.toHaveBeenCalled()
+    expect(state.form.value.remark).toBe('保留本地输入')
+    expect(state.saveWarning.value).toContain('特别备注')
+    expect(save).not.toHaveBeenCalled()
+    state.updateField('remark', '重新填写的备注')
+    expect(await state.saveDraft()).toBe(true)
+    expect(save).toHaveBeenCalledWith(
+      '1',
+      expect.objectContaining({ specialRemark: '重新填写的备注', recordVersion: 2 }),
+      expect.anything(),
+    )
+    expect(read).toHaveBeenCalledOnce()
+    expect(confirm).not.toHaveBeenCalled()
+    expect(state.form.value.remark).toBe('重新填写的备注')
     expect(state.conflict.value).toBe(false)
   })
 

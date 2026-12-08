@@ -1,11 +1,15 @@
 package com.company.policy.service;
 
 import com.company.policy.dto.CatalogGoodsQuery;
+import com.company.policy.dto.CatalogGoodsStatusBatch;
 import com.company.policy.dto.CatalogGoodsUpdate;
 import com.company.policy.dto.CatalogGoodsWrite;
+import com.company.policy.dto.CatalogOptionQuery;
 import com.company.policy.vo.ApplicantCatalogResponse;
 import com.company.policy.vo.ApplicantCatalogResponse.Options;
 import com.company.policy.vo.CatalogGoodsResponse;
+import com.company.policy.vo.CatalogGoodsResponse.StatusBatchPreview;
+import com.company.policy.vo.CatalogGoodsResponse.StatusBatchResult;
 import com.company.policy.vo.CatalogGoodsResponse.Summary;
 import com.company.policy.vo.CurrentUserResponse;
 import com.company.policy.vo.PageResponse;
@@ -18,6 +22,12 @@ public interface CatalogGoodsService {
     /** 核对编辑版本和引用限制后，更新指定标准商品。 */
     CatalogGoodsResponse update(CurrentUserResponse session, long id, CatalogGoodsUpdate request);
 
+    StatusBatchPreview previewStatusBatch(
+            CurrentUserResponse session, CatalogGoodsStatusBatch request);
+
+    StatusBatchResult updateStatusBatch(
+            CurrentUserResponse session, CatalogGoodsStatusBatch request);
+
     /** 永久删除未关联来源且未被政策引用的标准商品。 */
     void delete(CurrentUserResponse session, long id);
 
@@ -29,7 +39,7 @@ public interface CatalogGoodsService {
             CurrentUserResponse session, CatalogGoodsQuery query);
 
     /** 按已选品牌、系列和机型返回在售商品的联动筛选选项。 */
-    Options onSaleOptions(CurrentUserResponse session, Long brandId, Long seriesId, Long spuId);
+    Options onSaleOptions(CurrentUserResponse session, CatalogOptionQuery query);
 
     /** 按机型补贴查阅范围列出所有销售状态的品牌、系列和机型配置。 */
     Options subsidyOptions(CurrentUserResponse session);

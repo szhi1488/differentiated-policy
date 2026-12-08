@@ -10,7 +10,6 @@ function product(goodsId, overrides = {}) {
     brandName: 'OPPO手机',
     seriesName: 'Reno系列',
     modelName: 'Reno17 Pro',
-    edition: null,
     ram: '12GB',
     rom: '256GB',
     colorName: '可可棕',
@@ -23,9 +22,14 @@ const fixed = (key = 'fixed') => ({
   key,
   subsidyMode: 'FIXED',
   fixedAmount: '0.10',
-  maxSubsidyAmount: '100.00',
 })
-const ratio = { key: 'ratio', subsidyMode: 'RATIO', ratio: '10.00', priceBase: 'RETAIL_PRICE' }
+const ratio = {
+  key: 'ratio',
+  subsidyMode: 'RATIO',
+  ratio: '10.00',
+  priceBase: 'RETAIL_PRICE',
+  maxSubsidyAmount: '100.00',
+}
 function card(goods, overrides = {}) {
   return {
     key: 'card-1',
@@ -72,7 +76,7 @@ it('共用补贴的平台放在同一行，不同方案直接对应各自平台�
       goods,
       cards: [
         card(goods, {
-          subsidyPlans: [fixed(), ratio],
+          subsidyPlans: [fixed(), { ...ratio, maxSubsidyAmount: '0.00' }],
           platformAssignments: [
             { platformCode: 'JD', planKey: 'fixed' },
             { platformCode: 'GOV_ENTERPRISE', planKey: 'fixed' },
@@ -86,11 +90,12 @@ it('共用补贴的平台放在同一行，不同方案直接对应各自平台�
   expect(rows).toHaveLength(2)
   expect(rows[0].findAll('.el-tag').map((node) => node.text())).toEqual(['京东', '政企'])
   expect(rows[0].get('strong').text()).toBe('0.10 元')
-  expect(rows[0].text()).toContain('补贴上限 100.00 元')
+  expect(rows[0].text()).not.toContain('上限')
   expect(rows[0].text()).not.toContain('比例补贴')
   expect(rows[1].findAll('.el-tag').map((node) => node.text())).toEqual(['拼多多'])
   expect(rows[1].get('strong').text()).toBe('10.00%')
   expect(rows[1].text()).toContain('计算基数 零售价')
+  expect(rows[1].text()).toContain('每台补贴上限 0.00 元')
   expect(wrapper.find('.submission-quantity').exists()).toBe(false)
   wrapper.unmount()
 })
@@ -123,8 +128,11 @@ it('指定机型保留具体颜色，共用补贴时数量仍按平台区分 0 �
   wrapper.unmount()
 })
 
-it('不同机型版本以及不同卡片保持独立，不把补贴或颜色合并到其他卡', () => {
-  const goods = [product('1'), product('2', { spuId: 'model-2', edition: '卫星通信版' })]
+it('两个独立机型按完整名称展示，各卡片保留选中的配置、颜色和补贴', () => {
+  const goods = [
+    product('1', { modelName: '一加Ace5' }),
+    product('2', { spuId: 'model-2', modelName: '一加Ace5 至尊版', colorName: '初雪白' }),
+  ]
   const wrapper = mount(PolicySubmissionGoods, {
     props: {
       goods,
@@ -141,9 +149,14 @@ it('不同机型版本以及不同卡片保持独立，不把补贴或颜色合�
   const cards = wrapper.findAll('.submission-goods')
   expect(cards).toHaveLength(2)
   expect(cards[0].findAll('.submission-model h5').map((node) => node.text())).toEqual([
-    'Reno17 Pro',
-    'Reno17 Pro · 卫星通信版',
+    '一加Ace5',
+    '一加Ace5 至尊版',
   ])
+  expect(cards[0].findAll('.submission-colors').map((node) => node.text())).toEqual([
+    '可可棕',
+    '初雪白',
+  ])
+  expect(cards[1].findAll('.submission-model h5').map((node) => node.text())).toEqual(['一加Ace5'])
   expect(cards[0].text()).toContain('固定补贴')
   expect(cards[0].text()).not.toContain('比例补贴')
   expect(cards[1].text()).toContain('比例补贴')
@@ -158,7 +171,7 @@ it('草稿未选方案及未分配平台的补贴明确标注，空值不添加�
       goods,
       cards: [
         card(goods, {
-          subsidyPlans: [{ ...fixed(), fixedAmount: null, maxSubsidyAmount: '' }],
+          subsidyPlans: [{ ...fixed(), fixedAmount: null }],
           platformAssignments: [{ platformCode: 'JD', planKey: null }],
         }),
       ],

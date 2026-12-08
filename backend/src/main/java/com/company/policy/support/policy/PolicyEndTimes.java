@@ -1,6 +1,6 @@
 package com.company.policy.support.policy;
 
-import static com.company.policy.support.policy.PolicyApplicabilityEvaluator.time;
+import static com.company.policy.support.policy.PolicyTimes.formatTime;
 
 import com.company.policy.common.exception.ApiException;
 import com.company.policy.entity.PolicyConsent.EndAdjustment;
@@ -42,7 +42,8 @@ public final class PolicyEndTimes {
                                             p.auditLogId(),
                                             PolicyFormValidation.time(p.effectiveThrough()));
                             if (end.equals(r.window().through())
-                                    && time(displayEnd).equals(p.effectiveThrough())) return r;
+                                    && formatTime(displayEnd).equals(p.effectiveThrough()))
+                                return r;
                             var adjusted =
                                     new Policy(
                                             p.policyId(),
@@ -53,7 +54,7 @@ public final class PolicyEndTimes {
                                             p.submittedAt(),
                                             p.approvedAt(),
                                             p.effectiveFrom(),
-                                            time(displayEnd),
+                                            formatTime(displayEnd),
                                             p.verifyType(),
                                             p.sceneTypes(),
                                             p.selections());
@@ -61,12 +62,13 @@ public final class PolicyEndTimes {
                                     adjusted,
                                     new Window(r.window().from(), end),
                                     r.original(),
-                                    r.visibleFrom(),
                                     r.estimated(),
+                                    r.contentScene(),
                                     r.submittedAt(),
                                     r.auditOrder(),
                                     r.timeChange(),
                                     r.decisions(),
+                                    r.comparedRounds(),
                                     r.goodsIds());
                         })
                 .toList();

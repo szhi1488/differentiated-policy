@@ -3,7 +3,8 @@ import { ElMessage } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
 import { readApplicantSubsidyOptions } from '../api/catalog'
 import { readMemberPlatforms } from '../api/policies'
-import { readSubsidyTimeline, SUBSIDY_UPDATE_KEY } from '../api/subsidy-timeline'
+import { readSubsidyTimeline } from '../api/subsidy-timeline'
+import { useSubsidyUpdates } from './useSubsidyUpdates'
 import { CHANNEL_LABELS, PLATFORM_LABELS } from '../constants/policy'
 import { catalogGoodsNameLabel } from '../utils/catalog-dictionary'
 import { readTimelineHistory } from '../utils/policy-timeline'
@@ -16,11 +17,10 @@ async function readDirectory(signal) {
   const names = new Map(brands.map(({ id, name }) => [id, name]))
   const seriesBrands = new Map(series.map(({ id, brandId }) => [id, names.get(brandId)]))
   return directoryModels(
-    models.map(({ id, seriesId, name, edition }) => ({
+    models.map(({ id, seriesId, name }) => ({
       spuId: id,
       brand: seriesBrands.get(seriesId),
-      modelName: name,
-      edition,
+      label: name,
     })),
     configurations,
   )
@@ -40,7 +40,6 @@ function directoryModels(models, configurations) {
     .filter((m) => configs.has(m.spuId))
     .map((m) => ({
       ...m,
-      label: [m.modelName, m.edition].filter(Boolean).join(' · '),
       configs: configs.get(m.spuId),
     }))
 }
@@ -265,22 +264,16 @@ export function useModelSubsidyQuery(applicant) {
       }
     }
   }
-  function onPolicyChange(event) {
-    if (event.key === SUBSIDY_UPDATE_KEY && event.newValue) {
-      void refreshHistory()
-    }
-  }
+  useSubsidyUpdates(refreshHistory)
   onMounted(() => {
     document.addEventListener('visibilitychange', onVisible)
     window.addEventListener('focus', onVisible)
-    window.addEventListener('storage', onPolicyChange)
     if (applicant) {
       return refreshPlatforms()
     }
     return loadCatalog()
   })
   onScopeDispose(() => {
-    window.removeEventListener('storage', onPolicyChange)
     window.removeEventListener('focus', onVisible)
     document.removeEventListener('visibilitychange', onVisible)
   })

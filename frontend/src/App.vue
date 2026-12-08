@@ -13,6 +13,11 @@ const router = useRouter()
 const { login, status, message, revision } = authSession
 const connect = (authorize = false) =>
   authSession.connect(authorize, (target) => router.replace(target))
+async function logout() {
+  if (await authSession.logout()) {
+    await router.replace('/')
+  }
+}
 const client = isFeishuClient()
 const loginPageKey = ref(0)
 const routeMatchesUser = computed(
@@ -39,11 +44,13 @@ function reconnectWhenVisible() {
 }
 onMounted(() => {
   window.addEventListener('pageshow', reconnectOnReturn)
+  window.addEventListener('storage', authSession.syncLogout)
   document.addEventListener('visibilitychange', reconnectWhenVisible)
   void connect()
 })
 onUnmounted(() => {
   window.removeEventListener('pageshow', reconnectOnReturn)
+  window.removeEventListener('storage', authSession.syncLogout)
   document.removeEventListener('visibilitychange', reconnectWhenVisible)
 })
 </script>
@@ -57,8 +64,9 @@ onUnmounted(() => {
             visibleGroups(login.user, ADMIN_NAV_GROUPS).length || !visibleGroups(login.user).length
           "
           :user="login.user"
+          @logout="logout"
         />
-        <ApplicantLayout v-else :key="revision" />
+        <ApplicantLayout v-else :key="revision" @logout="logout" />
       </template>
     </template>
     <FeishuLoginPage
@@ -68,6 +76,7 @@ onUnmounted(() => {
       :status="status"
       :message="message"
       @authorize="connect(true)"
+      @retry-logout="logout"
     />
   </el-config-provider>
 </template>

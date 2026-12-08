@@ -1,10 +1,8 @@
-import { PRICE_BASE_LABELS } from '../constants/policy'
 import { subsidySignature } from './policy-coverage'
 import {
-  timelineDecimal,
   timelineGoodsLabel,
   timelineGoodsScope,
-  timelinePlanText,
+  timelinePlanCaption,
   timelineTimeFromValue,
   timelineTimeValue,
 } from './subsidy-timeline'
@@ -67,6 +65,35 @@ function partsForScopes(scopes) {
   return parts
 }
 
+// 商品轨道和补贴分配在本次响应内有固定标识；逐轨道比较可识别换单、换商品和部分采用。
+function decisionSignature(part) {
+  const scopes = part.scopes.map(({ scope, used }) => [
+    scope.trackId,
+    used,
+    scope.policies.map((plan) => plan.key).sort(),
+    scope.excluded.map((plan) => plan.key).sort(),
+  ])
+  scopes.sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+  return JSON.stringify(scopes)
+}
+
+function displayParts(parts) {
+  const plannedIndex = parts.findIndex((part) => part.scopes[0].scope.planned)
+  if (plannedIndex < 1) {
+    return parts
+  }
+  const history = parts[plannedIndex - 1]
+  const plan = parts[plannedIndex]
+  if (history.endAt !== plan.startAt || decisionSignature(history) !== decisionSignature(plan)) {
+    return parts
+  }
+  return [
+    ...parts.slice(0, plannedIndex - 1),
+    { ...history, endAt: plan.endAt, open: plan.open, spansQueryTime: true },
+    ...parts.slice(plannedIndex + 1),
+  ]
+}
+
 export function policyTimelineRows(declarations, segments) {
   const groups = new Map()
   for (const { scope, plan, matchesQuery } of declarations) {
@@ -105,13 +132,7 @@ export function policyTimelineRows(declarations, segments) {
         }
         seen.add(rowKey)
         const group = groups.get(rowKey)
-        if (
-          group.matchesQuery &&
-          (scope.channel === 'RETAIL' ||
-            (scope.goods.length
-              ? scope.goods.some((g) => group.products.has(g.id))
-              : !group.products.size))
-        ) {
+        if (group.matchesQuery) {
           group.scopes.push({ scope, used })
         }
       }
@@ -133,19 +154,13 @@ export function policyTimelineRows(declarations, segments) {
     if (plan.cardType === 'SPECIFIED') {
       scope.label = '独立商品 · ' + timelineGoodsLabel(goods)
     }
-    const caption =
-      plan.subsidyMode === 'FIXED'
-        ? timelinePlanText(plan)
-        : (PRICE_BASE_LABELS[plan.priceBase] ?? '基数未填写') +
-          ' × ' +
-          timelineDecimal(plan.ratio) +
-          '%'
     const effectiveEnd = timelineTimeFromValue(timelineTimeValue(plan.effectiveThrough) + 1000)
     rows.push({
       key,
       plan,
       parts,
-      caption,
+      displayParts: displayParts(parts),
+      caption: timelinePlanCaption(plan),
       segment: { ...group.scope, ...scope, goods, trackId: key },
       startAt: parts[0]?.startAt < plan.policyFrom ? parts[0].startAt : plan.policyFrom,
       endAt: parts.at(-1)?.endAt > effectiveEnd ? parts.at(-1).endAt : effectiveEnd,

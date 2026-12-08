@@ -1,91 +1,104 @@
-.workspace .policy-form {
-  border: 1px solid var(--el-border-color-light);
-  border-radius: 10px;
+.policy-application-page {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+}
+.policy-application-page .policy-form {
+  border: 1px solid var(--erp-border);
+  border-radius: var(--erp-panel-radius);
   background: #fff;
   overflow: hidden;
 }
-.workspace .policy-record-summary {
+.policy-application-page .policy-record-summary {
   margin: 0;
   padding: 16px 24px;
   color: var(--el-text-color-regular);
   border-bottom: 1px solid var(--el-border-color-lighter);
   overflow-wrap: anywhere;
 }
-.workspace .form-section {
-  padding: 24px;
+.policy-application-page .form-section {
+  padding: 18px 20px;
   border-bottom: 1px solid var(--el-border-color-lighter);
 }
-.workspace .form-section h2 {
+.policy-application-page .form-section h2 {
   display: flex;
   align-items: center;
   gap: 8px;
   font-size: 15px;
-  margin-bottom: 22px;
+  margin-bottom: 16px;
 }
-.workspace .form-section h2 > span {
+.policy-application-page .form-section h2 > span {
   width: 3px;
   height: 16px;
   border-radius: 2px;
   background: var(--el-color-primary);
 }
-.workspace .basic-grid {
+.policy-application-page .basic-grid {
   display: grid;
-  grid-template-columns: 140px minmax(220px, 1.6fr) repeat(2, minmax(170px, 1fr)) 150px;
+  grid-template-columns: 140px minmax(220px, 1.6fr) repeat(2, minmax(170px, 1fr)) repeat(
+      2,
+      minmax(115px, 0.8fr)
+    );
   gap: 20px;
 }
-.workspace .basic-grid.billion-grid {
+.policy-application-page .basic-grid.billion-grid {
   grid-template-columns: 160px 1fr;
 }
-.workspace .two-columns {
+.policy-application-page .two-columns {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 24px;
 }
-.workspace .policy-form .el-form-item {
+.policy-application-page .policy-form .el-form-item {
   min-width: 0;
   margin-bottom: 0;
 }
-.workspace .policy-form .el-form-item__label {
+.policy-application-page .policy-form .el-form-item__label {
   font-weight: 500;
 }
-.workspace .policy-form .el-form-item__content {
+.policy-application-page .policy-form .el-form-item__content {
   align-content: start;
 }
-.workspace .policy-form .el-radio {
+.policy-application-page .policy-form .el-radio {
   margin-right: 14px;
 }
-.workspace .policy-form .el-radio:last-child {
+.policy-application-page .policy-form .el-radio:last-child {
   margin-right: 0;
 }
-.workspace .policy-form .el-date-editor {
+.policy-application-page .policy-form .el-date-editor {
   width: 100%;
   min-width: 0;
 }
-.workspace .policy-scene-options,
-.workspace .policy-scene-options .el-checkbox-group {
+.policy-application-page .policy-scene-options,
+.policy-application-page .policy-scene-options .el-checkbox-group {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   column-gap: 12px;
 }
-.workspace .policy-scene-options .el-checkbox {
+.policy-application-page .policy-scene-options .el-checkbox {
   margin-right: 0;
 }
-.workspace .platform-options {
+.policy-application-page .platform-options {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
-.workspace .section-heading {
-  display: flex;
+.policy-application-page .section-heading {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
-  gap: 16px;
+  gap: 10px 16px;
   margin-bottom: 12px;
 }
-.workspace .section-heading h2 {
+.policy-application-page .section-heading h2 {
   margin-bottom: 0;
+}
+.policy-subsidy-notice {
+  color: var(--erp-muted);
+  font-size: var(--el-font-size-base);
+  line-height: 1.5;
 }
 .policy-goods-summary {
   display: flex;
@@ -372,36 +385,40 @@
 }
 .policy-subsidy-fields {
   display: grid;
-  grid-template-columns: minmax(0, 1.25fr) repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
   margin-top: 10px;
+}
+.policy-subsidy-fields--ratio > .el-form-item:first-child,
+.policy-subsidy-fields--ratio > .el-form-item:last-child {
+  grid-column: 1 / -1;
 }
 .policy-subsidy-fields .el-input-group__append {
   padding: 0 10px;
 }
-.workspace .policy-form .el-upload {
+.policy-application-page .policy-form .el-upload {
   display: block;
 }
-.workspace .policy-form .el-upload,
-.workspace .policy-form .el-upload-list,
-.workspace .policy-form .el-upload__tip {
+.policy-application-page .policy-form .el-upload,
+.policy-application-page .policy-form .el-upload-list,
+.policy-application-page .policy-form .el-upload__tip {
   width: 100%;
 }
-.workspace .policy-form .el-upload-dragger {
+.policy-application-page .policy-form .el-upload-dragger {
   padding: 22px 12px;
   background: #f8faff;
 }
-.workspace .policy-form .el-upload-dragger > svg {
+.policy-application-page .policy-form .el-upload-dragger > svg {
   color: var(--el-color-primary);
   margin-bottom: 8px;
 }
-.workspace .attachment-upload {
+.policy-application-page .attachment-upload {
   width: 100%;
 }
-.workspace .attachment-link {
+.policy-application-page .attachment-link {
   margin-top: 12px;
 }
-.workspace .form-actions {
+.policy-application-page .form-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -409,23 +426,23 @@
   gap: 12px;
   padding: 18px 24px;
 }
-.workspace .form-actions > span {
+.policy-application-page .form-actions > span {
   margin-right: auto;
   font-size: 12px;
   color: var(--el-text-color-secondary);
 }
-.workspace .form-actions .el-button + .el-button {
+.policy-application-page .form-actions .el-button + .el-button {
   margin-left: 0;
 }
-.workspace .policy-form .el-button svg {
+.policy-application-page .policy-form .el-button svg {
   margin: 0 4px;
 }
 @media (max-width: 1500px) {
-  .workspace .basic-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+  .policy-application-page .basic-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
-  .workspace .basic-grid:not(.billion-grid) .platforms-field {
-    grid-column: span 2;
+  .policy-application-page .basic-grid:not(.billion-grid) .platforms-field {
+    grid-column: span 3;
   }
 }
 @media (max-width: 1100px) {
@@ -439,26 +456,26 @@
   .policy-model-summary {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .workspace .two-columns {
+  .policy-application-page .two-columns {
     grid-template-columns: minmax(0, 1fr);
   }
-  .workspace .basic-grid {
+  .policy-application-page .basic-grid {
     grid-template-columns: 150px minmax(0, 1fr);
   }
-  .workspace .basic-grid:not(.billion-grid) .platforms-field {
+  .policy-application-page .basic-grid:not(.billion-grid) .platforms-field {
     grid-column: auto;
   }
 }
 @media (max-width: 800px) {
-  .workspace .basic-grid,
-  .workspace .basic-grid.billion-grid {
+  .policy-application-page .basic-grid,
+  .policy-application-page .basic-grid.billion-grid {
     grid-template-columns: minmax(0, 1fr);
   }
-  .workspace .form-section {
+  .policy-application-page .form-section {
     padding: 20px 16px;
   }
-  .workspace .section-heading {
-    flex-wrap: wrap;
+  .policy-application-page .section-heading {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 @media (max-width: 520px) {
@@ -484,33 +501,30 @@
   .policy-subsidy-panel {
     padding-inline: 12px;
   }
-  .policy-subsidy-fields {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .policy-subsidy-fields:not(.policy-subsidy-fields--ratio) {
+    grid-template-columns: minmax(0, 1fr);
   }
-  .policy-subsidy-fields > .el-form-item:first-child {
-    grid-column: 1 / -1;
-  }
-  .workspace .policy-form .el-date-editor--datetimerange {
+  .policy-application-page .policy-form .el-date-editor--datetimerange {
     display: grid;
     grid-template-columns: 18px minmax(0, 1fr) 18px;
     height: auto;
     padding: 6px 10px;
   }
-  .workspace .policy-form .el-range-input {
+  .policy-application-page .policy-form .el-range-input {
     grid-column: 2;
     width: 100%;
     height: 28px;
   }
-  .workspace .policy-form .el-range-separator {
+  .policy-application-page .policy-form .el-range-separator {
     grid-column: 2;
     padding: 0;
     line-height: 20px;
   }
-  .workspace .policy-form .el-range__icon {
+  .policy-application-page .policy-form .el-range__icon {
     grid-column: 1;
     grid-row: 1 / 4;
   }
-  .workspace .policy-form .el-range__close-icon {
+  .policy-application-page .policy-form .el-range__close-icon {
     grid-column: 3;
     grid-row: 1 / 4;
   }
@@ -558,10 +572,10 @@
     bottom: 0;
     z-index: 1;
   }
-  .workspace .form-actions {
+  .policy-application-page .form-actions {
     padding: 16px;
   }
-  .workspace .form-actions > span {
+  .policy-application-page .form-actions > span {
     display: none;
   }
 }

@@ -30,7 +30,7 @@ import org.junit.jupiter.api.Test;
 
 class PolicyApprovalMessageTest {
     private static final SubsidyPlan POLICY_PRICE_RATIO =
-            new SubsidyPlan("p", "RATIO", null, null, "10", "POLICY_PRICE");
+            new SubsidyPlan("p", "RATIO", null, "75.50", "10", "POLICY_PRICE");
 
     @Test
     void shorteningUsesOriginalApprovalAndFreezesRequestedAndActualDeadline() {
@@ -43,7 +43,13 @@ class PolicyApprovalMessageTest {
                 "sceneTypes":["NATIONAL"],"goodsForm":{"cards":[]}},"goods":[]}
                 """;
         when(audience.approvedRound("company", 3, 1))
-                .thenReturn(new PolicyDeliveryAudienceMapper.ApprovedRound(original, null, null));
+                .thenReturn(
+                        new PolicyDeliveryAudienceMapper.ApprovedRound(
+                                original,
+                                null,
+                                null,
+                                "小周",
+                                LocalDateTime.parse("2026-11-29T10:05:36")));
         var change = new PolicyTimeChange();
         change.setTenantKey("company");
         change.setPolicyId(3L);
@@ -71,6 +77,37 @@ class PolicyApprovalMessageTest {
     }
 
     @Test
+    void cancellationAfterExpiryShowsBothTheRetrospectiveStartAndTheHandlingTime() {
+        var audience = mock(PolicyDeliveryAudienceMapper.class);
+        var codec = new PolicySnapshotCodec();
+        var snapshot = approvedSnapshot(false, List.of(), List.of());
+        var start = LocalDateTime.parse("2026-11-24T10:00:00");
+        var end = LocalDateTime.parse("2026-12-02T09:00:01");
+        when(audience.approvedRound("company", 15, 2))
+                .thenReturn(
+                        new PolicyDeliveryAudienceMapper.ApprovedRound(
+                                codec.write(snapshot), null, null, "小周", start.minusSeconds(1)));
+        var change = new PolicyTimeChange();
+        change.setTenantKey("company");
+        change.setPolicyId(15L);
+        change.setPolicyVersion(2);
+        change.setDirection("CANCEL");
+        change.setActorName("采购");
+        change.setReason("品牌撤销活动");
+        change.setPreviousEnd(end);
+        change.setEffectiveAt(start);
+        change.setChangedAt(LocalDateTime.parse("2026-12-03T14:00:00"));
+
+        assertThat(new PolicyApprovalMessage(audience, codec, new ObjectMapper()).adjusted(change))
+                .contains(
+                        "政策已撤销",
+                        "撤销追溯起点（北京时间）：2026-11-24 10:00:00",
+                        "办理时间：2026-12-03 14:00:00",
+                        "品牌撤销活动")
+                .doesNotContain("在起效前已整单撤销");
+    }
+
+    @Test
     void sixOrdinaryGoodsAreAnnouncedOncePerConfigurationAndSpecifiedTermsStaySeparate() {
         var ordinary = sixGoods();
         var separate = product(7, "8", "Reno mini", "128GB", "松石绿");
@@ -88,7 +125,7 @@ class PolicyApprovalMessageTest {
         assertThat(message.lines().toList())
                 .containsSubsequence(
                         "手机型号（6 件商品）",
-                        "快手：补贴比例 10%（计算基数：政策价）",
+                        "快手：补贴比例 10%（计算基数：政策价），每台补贴上限 75.50 元",
                         "指定适用机型（1 件商品）",
                         "快手：固定补贴 27.50 元，数量 0 台");
         assertThat(message)
@@ -96,6 +133,118 @@ class PolicyApprovalMessageTest {
                 .containsOnlyOnce("12GB+256GB 整组配置")
                 .containsOnlyOnce("12GB+512GB 整组配置")
                 .doesNotContain("初雪白", "可可棕", "奇遇喵", "128GB 整组配置");
+    }
+
+    @Test
+    void startKeepsActualDeadlineWhenMentionsLeaveTooLittleSpaceForTheApprovedForm() {
+        var goods = sixGoods();
+        var snapshot =
+                approvedSnapshot(
+                        true, List.of(card("COMMON", goods, POLICY_PRICE_RATIO, null)), goods);
+        var audience = mock(PolicyDeliveryAudienceMapper.class);
+        var codec = new PolicySnapshotCodec();
+        var json = new ObjectMapper();
+        when(audience.executionRound("company", 15, 2))
+                .thenReturn(
+                        new PolicyDeliveryAudienceMapper.ApprovedRound(
+                                codec.write(snapshot),
+                                null,
+                                null,
+                                "小周",
+                                LocalDateTime.parse("2026-12-01T18:30:00")));
+        var messages = new PolicyApprovalMessage(audience, codec, json);
+        String actual = "2026-11-24 10:00:00 实际采用本单的平台：快手。";
+        String full = messages.started("company", 15, 2, actual, text -> true);
+        assertThat(full)
+                .contains(
+                        "申报时段（北京时间）：2026-11-24 10:00:00 至 2026-12-02 09:00:01",
+                        "实际截止（北京时间）：2026-12-01 18:30:00",
+                        "Reno17 Pro",
+                        "补贴比例 10%");
+
+        // 加到完整飞书请求第一次超出 30,000 字节，保证已计入收件人、富文本及 JSON 转义。
+        String chat = "oc_start";
+        String key = "75c37d98-ee80-4e55-bfcc-8e3991beb903";
+        var mentions = new ArrayList<String>();
+        for (int i = 0;
+                i < 1000 && PolicyGroupCard.START.fits(json, chat, full, mentions, key);
+                i++) mentions.add("ou_%032x".formatted(i));
+        assertThat(PolicyGroupCard.START.fits(json, chat, full, mentions, key)).isFalse();
+        var fewer = mentions.subList(0, mentions.size() - 1);
+        assertThat(
+                        messages.started(
+                                "company",
+                                15,
+                                2,
+                                actual,
+                                text -> PolicyGroupCard.START.fits(json, chat, text, fewer, key)))
+                .isEqualTo(full);
+        String compact =
+                messages.started(
+                        "company",
+                        15,
+                        2,
+                        actual,
+                        text -> PolicyGroupCard.START.fits(json, chat, text, mentions, key));
+        assertThat(compact)
+                .startsWith("政策开始执行 · ZC-000015 · 第 2 轮")
+                .contains(actual, "实际截止（北京时间）：2026-12-01 18:30:00", "ERP 本轮详情")
+                .doesNotContain("【商品及补贴信息】", "2026-12-02 09:00:01");
+        assertThat(PolicyGroupCard.START.fits(json, chat, compact, mentions, key)).isTrue();
+    }
+
+    @Test
+    void lateSubmissionGroupsOnlyTheSelectedOrdinaryGoodsAndShowsEachPlatformsTerms() {
+        var goods = sixGoods();
+        var common = card("COMMON", goods, POLICY_PRICE_RATIO, null);
+        var multiPlatform =
+                new Card(
+                        common.key(),
+                        common.cardType(),
+                        true,
+                        common.targets(),
+                        List.of(
+                                POLICY_PRICE_RATIO,
+                                new SubsidyPlan("f", "FIXED", "20.10", null, null, null)),
+                        List.of(
+                                new PlatformAssignment("PDD", "p", null),
+                                new PlatformAssignment("TAOBAO", "f", null)));
+        var specified = product(7, "8", "Reno mini", "128GB", "松石绿");
+        var singlePlatform =
+                new Card(
+                        "s",
+                        "SPECIFIED",
+                        false,
+                        List.of(new Target("8", "12GB", "128GB", specified.goodsId())),
+                        List.of(new SubsidyPlan("s", "FIXED", "30.00", null, null, null)),
+                        List.of(new PlatformAssignment("PDD", "s", 4)));
+        var form =
+                new PolicyDraftRequest(
+                        1,
+                        "BILLION",
+                        List.of("PDD", "TAOBAO"),
+                        null,
+                        null,
+                        null,
+                        null,
+                        "2026-11-24T10:00:00+08:00",
+                        "2026-12-02T09:00:01+08:00",
+                        null,
+                        List.of(),
+                        new GoodsForm(List.of(singlePlatform, multiPlatform)));
+        var selected = new ArrayList<>(goods);
+        selected.add(specified);
+        var snapshot =
+                new Snapshot("15", "ZC-000015", "3", "小林", 2, form, selected, null, null, true);
+        assertThat(PolicyApprovalMessage.goodsAndSubsidies(snapshot).lines().toList())
+                .containsExactly(
+                        "OPPO Reno Reno17 Pro 12GB+256GB 整组配置，共 3 件商品",
+                        "OPPO Reno Reno17 Pro 12GB+512GB 整组配置，共 3 件商品",
+                        "拼多多：补贴比例 10%（计算基数：政策价），每台补贴上限 75.50 元",
+                        "淘宝：固定补贴 20.10 元",
+                        "指定适用机型（1 件商品）",
+                        "OPPO Reno Reno mini 12GB+128GB 松石绿",
+                        "拼多多：固定补贴 30.00 元，数量 4 台");
     }
 
     @Test
@@ -162,7 +311,6 @@ class PolicyApprovalMessageTest {
                 "Reno",
                 spu,
                 model,
-                null,
                 "12GB",
                 rom,
                 model + color,
@@ -200,6 +348,7 @@ class PolicyApprovalMessageTest {
                         "SALES",
                         List.of("NATIONAL_SUB"),
                         false,
+                        false,
                         "2026-11-24T10:00:00+08:00",
                         "2026-12-02T09:00:01+08:00",
                         null,
@@ -210,15 +359,15 @@ class PolicyApprovalMessageTest {
 
     @Test
     void approvedRetailStackListsOnlyTheSelectedOriginalsInEachConfirmedPeriod() throws Exception {
-        var a = retailPolicy(11, "SALES", List.of("NATIONAL_SUB"), POLICY_PRICE_RATIO);
+        var a = retailPolicy(11, "SALES", List.of(), POLICY_PRICE_RATIO);
         var both = List.of("NATIONAL_SUB", "LOCAL_SUB");
-        var fixed = new SubsidyPlan("p", "FIXED", "10.00", "204.00", null, null);
+        var fixed = new SubsidyPlan("p", "FIXED", "10.00", null, null, null);
         var b = retailPolicy(12, "SALES", both, fixed);
         var current = retailPolicy(15, "ACTIVATION", both, fixed);
         var unselected = retailPolicy(16, "ACTIVATION", both, POLICY_PRICE_RATIO);
         var originals = List.of(a, b);
         var candidates = List.of(a, b, current, unselected);
-        var scope = new Scope("KUAISHOU", 1L, null, null, null);
+        var scope = Scope.forGoods("RETAIL", "KUAISHOU", 1L);
         var start = LocalDateTime.parse("2026-11-26T00:00:00");
         var split = start.plusDays(1);
         var end = split.plusDays(1);
@@ -269,7 +418,11 @@ class PolicyApprovalMessageTest {
         when(audience.approvedRound("company", 15, 2))
                 .thenReturn(
                         new PolicyDeliveryAudienceMapper.ApprovedRound(
-                                codec.write(snapshot), "Becca", json.writeValueAsString(route)));
+                                codec.write(snapshot),
+                                "Becca",
+                                json.writeValueAsString(route),
+                                "小周",
+                                LocalDateTime.parse("2026-12-01T18:30:00")));
         var messages = new PolicyApprovalMessage(audience, codec, json);
         String execution = "实际采用本单的平台：快手。";
         String announcement =
@@ -280,7 +433,7 @@ class PolicyApprovalMessageTest {
                         "小周",
                         execution,
                         text ->
-                                FeishuGroupPost.fits(
+                                PolicyGroupCard.APPROVED.fits(
                                         json, "oc_test", text, List.of("ou_test"), "uuid"));
         String[] sections = announcement.split("【叠加政策】", -1);
         assertThat(sections).hasSize(2);
@@ -296,8 +449,9 @@ class PolicyApprovalMessageTest {
         for (var period : List.of(firstPeriod, secondPeriod)) {
             assertThat(period)
                     .contains("快手零售", "Reno17 Pro 12GB+256GB 整组配置")
-                    .containsOnlyOnce("ZC-000011（原政策）\n国补 · 核销类型：销售维度 · 比例补贴 政策价 × 10%")
-                    .containsOnlyOnce("ZC-000012（原政策）\n国补+地补 · 核销类型：销售维度 · 固定金额 10 元/台，上限 204 元")
+                    .containsOnlyOnce(
+                            "ZC-000011（原政策）\n涉及场景：无 · 核销类型：销售维度 · 比例补贴 政策价 × 10%，每台补贴上限 75.5 元")
+                    .containsOnlyOnce("ZC-000012（原政策）\n国补+地补 · 核销类型：销售维度 · 固定金额 10 元/台")
                     .doesNotContain("ZC-000016", "核销类型：激活维度", "2026-11-28", "2026-11-29");
         }
         assertThat(firstPeriod)
@@ -327,7 +481,7 @@ class PolicyApprovalMessageTest {
                         text -> text.length() <= firstOriginalBudget);
         assertThat(partial)
                 .hasSizeLessThanOrEqualTo(firstOriginalBudget)
-                .contains("ZC-000011（原政策）\n国补 · 核销类型：销售维度 · 比例补贴 政策价 × 10%")
+                .contains("ZC-000011（原政策）\n涉及场景：无 · 核销类型：销售维度 · 比例补贴 政策价 × 10%")
                 .containsPattern("1\\s*张政策的补贴条款未列出")
                 .containsPattern("1\\s*组叠加政策未列出")
                 .doesNotContain("ZC-000012（原政策）", "国补+地补 · 核销类型：销售维度", "2026-11-27 00:00:00");
@@ -335,8 +489,7 @@ class PolicyApprovalMessageTest {
 
     private static Policy retailPolicy(
             int id, String verification, List<String> scenes, SubsidyPlan subsidy) {
-        var product =
-                new Product("1", "Reno17 Pro 初雪白", "初雪白", "7", "Reno17 Pro", null, "12GB", "256GB");
+        var product = new Product("1", "Reno17 Pro 初雪白", "初雪白", "7", "Reno17 Pro", "12GB", "256GB");
         var selection = new Selection("COMMON", List.of(product), subsidy, null, 1);
         boolean current = id == 15;
         return new Policy(
@@ -362,18 +515,18 @@ class PolicyApprovalMessageTest {
                                 """
                 {
                   "policyCode":"ZC-000051","submissionVersion":2,"applicantName":"小林",
-                  "form":{"perspective":"RETAIL","selectedPlatforms":["JD","PDD"],"verifyType":"ACTIVATION",
-                    "sceneTypes":["NATIONAL_SUB","LOCAL_SUB"],"estimated":false,
+                  "form":{"perspective":"RETAIL","selectedPlatforms":["ZHAOSHANG","YUN_UNICOM"],"verifyType":"ACTIVATION",
+                    "sceneTypes":[],"estimated":false,"contentScene":true,
                     "startTime":"2026-11-24T10:00:00+08:00","endTime":"2026-12-02T09:00:01+08:00",
                     "specialRemark":"仅线上","attachmentInfo":[
                       {"type":"FILE","id":"private-id","originalName":"政策说明.pdf"},
                       {"type":"LINK","url":"https://example.com/policy-reference"}],
                     "goodsForm":{"cards":[{"cardType":"SPECIFIED","targets":[{"goodsId":"7"}],
-                      "subsidyPlans":[{"key":"f","subsidyMode":"FIXED","fixedAmount":"20.10","maxSubsidyAmount":"35.55"},
-                                      {"key":"r","subsidyMode":"RATIO","ratio":"4.50","priceBase":"HAND_PRICE"}],
-                      "platformAssignments":[{"platformCode":"JD","planKey":"f","quantity":0},
-                                             {"platformCode":"PDD","planKey":"r"}]}]}},
-                  "goods":[{"goodsId":"7","brandName":"OPPO","modelName":"Reno","edition":"Pro","ram":"12GB","rom":"1024GB","colorName":"白色"}],
+                      "subsidyPlans":[{"key":"f","subsidyMode":"FIXED","fixedAmount":"20.10"},
+                                      {"key":"r","subsidyMode":"RATIO","ratio":"4.50","priceBase":"HAND_PRICE","maxSubsidyAmount":"0.00"}],
+                      "platformAssignments":[{"platformCode":"ZHAOSHANG","planKey":"f","quantity":0},
+                                             {"platformCode":"YUN_UNICOM","planKey":"r"}]}]}},
+                  "goods":[{"goodsId":"7","brandName":"OPPO","modelName":"Reno Pro 至尊版","ram":"12GB","rom":"1024GB","colorName":"白色"}],
                   "consent":{"decisions":[],"endAdjustments":[{"target":{"policyId":"42","previousEnd":"2026-12-03T23:59:59+08:00"},
                     "endTime":"2026-12-02T09:00:01+08:00","reason":"库存调整"}]}
                 }
@@ -385,15 +538,16 @@ class PolicyApprovalMessageTest {
                         "申请人：小林",
                         "终审人：小周",
                         "零售渠道",
-                        "京东、拼多多",
+                        "招行、云联通",
                         "激活维度",
-                        "国补、地补",
+                        "涉及场景：无",
                         "是否为预估政策：否",
+                        "是否为内容场：是",
                         "特别备注：仅线上",
                         "指定适用机型",
-                        "Reno Pro 12GB+1T 白色",
-                        "京东：固定补贴 20.10 元，补贴上限 35.55 元，数量 0 台",
-                        "拼多多：补贴比例 4.50%（计算基数：到手价），数量未填",
+                        "Reno Pro 至尊版 12GB+1T 白色",
+                        "招行：固定补贴 20.10 元，数量 0 台",
+                        "云联通：补贴比例 4.50%（计算基数：到手价），每台补贴上限 0.00 元，数量未填",
                         "ZC-000042",
                         "2026-12-02 09:00:01",
                         "库存调整")

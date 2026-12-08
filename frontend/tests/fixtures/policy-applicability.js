@@ -30,7 +30,6 @@ export function matchedPreview(billion = false, oldId = '118') {
     spuId: '81',
     goodsName: 'Find X8 浮光白',
     modelName: 'Find X8',
-    edition: '标准版',
     ram: '12GB',
     rom: '256GB',
     colorName: '浮光白',
@@ -45,29 +44,32 @@ export function matchedPreview(billion = false, oldId = '118') {
         products: [selectedProduct],
         quantity: billion && proposed ? 0 : null,
         subsidy: proposed
-          ? { subsidyMode: 'FIXED', fixedAmount: '150.00', maxSubsidyAmount: '260.00' }
-          : { subsidyMode: 'RATIO', ratio: '4.50', priceBase: 'RETAIL_PRICE' },
+          ? { subsidyMode: 'FIXED', fixedAmount: '150.00' }
+          : {
+              subsidyMode: 'RATIO',
+              ratio: '4.50',
+              priceBase: 'RETAIL_PRICE',
+              maxSubsidyAmount: '260.00',
+            },
       },
     ],
   })
   const proposed = policy('321', 'ZC-000321', true, product)
-  const prior = policy(
-    oldId,
-    'ZC-' + oldId.padStart(6, '0'),
-    false,
-    billion
-      ? { ...product, goodsId: '8002', colorName: '墨黑', goodsName: 'Find X8 墨黑' }
-      : product,
-  )
+  const prior = policy(oldId, 'ZC-' + oldId.padStart(6, '0'), false, product)
   const later = policy('119', 'ZC-000119', false, product)
   const group = (sceneTypes, policyIds) => ({
     sceneTypes,
     verifyType: 'SALES',
     policyIds,
   })
-  const scope = billion
-    ? { platformCode: 'PDD', goodsId: null, spuId: '81', ram: '12GB', rom: '256GB' }
-    : { platformCode: 'JD', goodsId: '8001', spuId: null, ram: null, rom: null }
+  const scope = {
+    perspective: billion ? 'BILLION' : 'RETAIL',
+    platformCode: billion ? 'PDD' : 'JD',
+    goodsId: '8001',
+    spuId: null,
+    ram: null,
+    rom: null,
+  }
   return {
     status: 'NEEDS_CONFIRMATION',
     canDirectSubmit: false,

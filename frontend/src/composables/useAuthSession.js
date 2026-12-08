@@ -7,6 +7,28 @@ import { completeBrowserLogin, startBrowserLogin } from '../utils/feishu-browser
 import { loginWithFeishu } from '../utils/feishu-auth'
 import { isFeishuClient } from '../utils/feishu-sdk'
 
+const logoutKey = 'policy.auth.signed-out'
+
+function hasSavedLogout() {
+  try {
+    return window.localStorage.getItem(logoutKey) === '1'
+  } catch {
+    return false
+  }
+}
+
+function rememberLogout(signedOut) {
+  try {
+    if (signedOut) {
+      window.localStorage.setItem(logoutKey, '1')
+    } else {
+      window.localStorage.removeItem(logoutKey)
+    }
+  } catch {
+    // 本地存储不可用时，本页仍按当前会话状态处理。
+  }
+}
+
 /** 每个应用实例只有一个入口；测试可创建隔离实例，不在导入时请求。 */
 export function createAuthSession() {
   const login = ref(null),
@@ -15,7 +37,7 @@ export function createAuthSession() {
   const revision = ref(0)
   let generation = 0,
     pending = null
-  function setLogin(value) {
+  function setLogin(value, manualLogin = false) {
     if (
       login.value?.user?.id !== value?.user?.id ||
       login.value?.user?.tenantKey !== value?.user?.tenantKey ||
@@ -28,17 +50,36 @@ export function createAuthSession() {
     }
     login.value = value
     status.value = value ? 'ready' : 'browser'
+    if (value && manualLogin) {
+      rememberLogout(false)
+    }
   }
-  function invalidate() {
+  function clearSession(nextStatus, notice) {
     generation++
     pending = null
     setLogin(null)
-    message.value = '会话已失效，请重新登录。'
+    status.value = nextStatus
+    message.value = notice
+  }
+  function invalidate() {
+    clearSession('browser', '会话已失效，请重新登录。')
+  }
+  function showSignedOut() {
+    clearSession('signed-out', '已退出登录。')
+  }
+  function syncLogout(event) {
+    if (event.key === logoutKey && event.newValue === '1' && hasSavedLogout()) {
+      showSignedOut()
+    }
   }
   async function connect(startAuthorization = false, restoreTarget) {
+    if (status.value === 'signing-out' || status.value === 'logout-error') {
+      return
+    }
     if (pending) {
       return pending
     }
+    const wasSignedOut = status.value === 'signed-out'
     const current = ++generation
     if (!login.value) {
       status.value = 'loading'
@@ -46,20 +87,35 @@ export function createAuthSession() {
     }
     const task = (async () => {
       try {
-        const restored =
-          (!login.value && (await completeBrowserLogin(restoreTarget))) || (await getLoginSession())
-        if (current !== generation) {
+        const callback = await (login.value ? null : completeBrowserLogin(restoreTarget))
+        const manualLogin = startAuthorization || Boolean(callback)
+        // 其他标签页可能在请求期间退出。每次读取结果时都核对，仅主动登录可清除退出标记。
+        const canContinue = () => {
+          if (current !== generation) {
+            return false
+          }
+          if (!manualLogin && (wasSignedOut || hasSavedLogout())) {
+            showSignedOut()
+            return false
+          }
+          return true
+        }
+        if (!canContinue()) {
+          return
+        }
+        const restored = callback || (await getLoginSession())
+        if (!canContinue()) {
           return
         }
         if (restored) {
-          setLogin(restored)
+          setLogin(restored, manualLogin)
           return
         }
         // 会话探测已确认过期，立即卸载旧工作台，再进入原有授权流程。
         setLogin(null)
         status.value = 'loading'
         const config = await getFeishuConfig()
-        if (current !== generation) {
+        if (!canContinue()) {
           return
         }
         if (!config.sdkEnabled) {
@@ -77,8 +133,8 @@ export function createAuthSession() {
           return
         }
         const result = await loginWithFeishu(config.appId)
-        if (current === generation) {
-          setLogin(result)
+        if (canContinue()) {
+          setLogin(result, manualLogin)
         }
       } catch (error) {
         if (current !== generation) {
@@ -102,13 +158,25 @@ export function createAuthSession() {
     return task
   }
   async function logout() {
-    // 先使正在进行的登录及旧页面状态失效，避免退出响应前的迟到登录恢复身份。
-    invalidate()
+    if (status.value === 'signing-out') {
+      return false
+    }
+    clearSession('signing-out', '正在退出登录…')
+    const current = generation
     try {
       await logoutApi()
-    } finally {
-      invalidate()
+    } catch {
+      if (current === generation) {
+        clearSession('logout-error', '未能确认退出结果，请重试。')
+      }
+      return false
     }
+    if (current !== generation) {
+      return false
+    }
+    rememberLogout(true)
+    showSignedOut()
+    return true
   }
   return {
     login: readonly(login),
@@ -120,7 +188,12 @@ export function createAuthSession() {
     connect,
     invalidate,
     logout,
+    syncLogout,
   }
 }
 export const authSession = createAuthSession()
-setUnauthorizedHandler(() => authSession.invalidate())
+setUnauthorizedHandler(() => {
+  if (!['signing-out', 'logout-error', 'signed-out'].includes(authSession.status.value)) {
+    authSession.invalidate()
+  }
+})

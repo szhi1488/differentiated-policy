@@ -31,6 +31,7 @@ export function historySnapshot(version) {
       verifyType: 'SALES',
       sceneTypes: version === 1 ? ['SELF_SUB'] : ['NATIONAL_SUB', 'LOCAL_SUB'],
       estimated: false,
+      contentScene: version === 2,
       startTime: '2026-11-16T00:00:00+08:00',
       endTime: '2026-12-16T00:00:00+08:00',
       specialRemark: version === 1 ? '第一轮原始备注' : '第二轮最新备注',
@@ -114,10 +115,10 @@ export function groupedPolicyDetail() {
     },
   ].map((item) => ({
     ...item,
-    edition: null,
     goodsName: `${item.modelName} ${item.ram}+${item.rom} ${item.colorName}`,
   }))
   detail.snapshot.goods = goods
+  detail.snapshot.wholeConfigurationSelection = true
   detail.snapshot.form.selectedPlatforms = ['ZHAOSHANG', 'KUAISHOU']
   detail.snapshot.form.goodsForm.cards = [goods.slice(0, 3), goods.slice(3)].map(
     (products, index) => ({
@@ -128,12 +129,17 @@ export function groupedPolicyDetail() {
       subsidyPlans:
         index === 0
           ? [
-              { key: 'ratio', subsidyMode: 'RATIO', ratio: '25.00', priceBase: 'RETAIL_PRICE' },
+              {
+                key: 'ratio',
+                subsidyMode: 'RATIO',
+                ratio: '25.00',
+                priceBase: 'RETAIL_PRICE',
+                maxSubsidyAmount: '250.00',
+              },
               {
                 key: 'fixed',
                 subsidyMode: 'FIXED',
                 fixedAmount: '50.00',
-                maxSubsidyAmount: '250.00',
               },
             ]
           : [
@@ -141,7 +147,6 @@ export function groupedPolicyDetail() {
                 key: 'fixed',
                 subsidyMode: 'FIXED',
                 fixedAmount: '10.00',
-                maxSubsidyAmount: '30.00',
               },
             ],
       platformAssignments: [

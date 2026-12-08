@@ -7,6 +7,7 @@ import com.company.policy.controller.CatalogCleaningController;
 import com.company.policy.controller.CatalogDictionaryController;
 import com.company.policy.controller.PolicyApplyController;
 import com.company.policy.controller.PolicyAttachmentController;
+import com.company.policy.controller.PolicyClosureController;
 import com.company.policy.controller.PolicyReviewController;
 import com.company.policy.controller.UserManagementController;
 import jakarta.servlet.http.HttpServletRequest;
@@ -34,6 +35,7 @@ import org.springframework.transaction.TransactionTimedOutException;
 import org.springframework.web.HttpMediaTypeNotSupportedException;
 import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.MissingRequestHeaderException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -61,7 +63,9 @@ public class GlobalExceptionHandler {
     }
 
     private static boolean isPolicyController(Class<?> type) {
-        return type == PolicyApplyController.class || type == PolicyReviewController.class;
+        return type == PolicyApplyController.class
+                || type == PolicyReviewController.class
+                || type == PolicyClosureController.class;
     }
 
     @ExceptionHandler({DataAccessException.class, TransactionException.class})
@@ -123,6 +127,7 @@ public class GlobalExceptionHandler {
         MethodArgumentNotValidException.class,
         MethodArgumentTypeMismatchException.class,
         HttpMessageNotReadableException.class,
+        MissingRequestHeaderException.class,
         MissingServletRequestParameterException.class
     })
     public ResponseEntity<ApiError> handleValidation(Exception error, HttpServletRequest request) {

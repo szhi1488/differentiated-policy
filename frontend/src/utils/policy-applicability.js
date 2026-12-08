@@ -18,8 +18,57 @@ function groupSignatures(groups) {
     .sort()
 }
 
-function scopeView({ scope, policies, segments }, effectiveFrom) {
-  if (!scope?.platformCode || !policies?.length || !segments?.length) {
+function scopeKey(scope) {
+  return JSON.stringify([scope.perspective, scope.platformCode, scope.goodsId])
+}
+
+function decisionContexts(applicability) {
+  const contexts = new Map()
+  for (const { scope, segments, policies } of applicability.scopes) {
+    const candidates = new Map(
+      policies.map((p) => [
+        p.policyId,
+        [
+          p.submissionVersion,
+          p.auditLogId,
+          p.effectiveFrom,
+          p.effectiveThrough,
+          p.verifyType,
+          p.sceneTypes,
+          p.selections,
+        ],
+      ]),
+    )
+    for (const segment of segments) {
+      const key = JSON.stringify([scopeKey(scope), segment.through])
+      contexts.set(
+        key,
+        JSON.stringify([segment, segment.eligiblePolicyIds.map((id) => candidates.get(id))]),
+      )
+    }
+  }
+  return contexts
+}
+
+/** 只回填原商品、时段、候选轮次和条款均与新预览一致的本地决定。 */
+export function restoreInterruptedDecisions(previous, preview) {
+  const before = decisionContexts(previous.applicability)
+  const after = decisionContexts(preview.applicability)
+  const retained = previous.decisions.filter((decision) => {
+    const key = JSON.stringify([scopeKey(decision.scope), decision.through])
+    return after.has(key) && before.get(key) === after.get(key)
+  })
+  return [...(preview.restoredDecisions ?? []), ...retained]
+}
+
+function scopeView({ scope, policies, segments }, restored) {
+  if (
+    !['RETAIL', 'BILLION'].includes(scope?.perspective) ||
+    !scope.platformCode ||
+    !scope.goodsId ||
+    !policies?.length ||
+    !segments?.length
+  ) {
     incomplete()
   }
   const proposed =
@@ -29,21 +78,15 @@ function scopeView({ scope, policies, segments }, effectiveFrom) {
   if (!product) {
     incomplete()
   }
-  const key = JSON.stringify([scope.platformCode, scope.goodsId, scope.spuId, scope.ram, scope.rom])
+  const key = scopeKey(scope)
   const config =
     product.ram && product.rom
       ? catalogConfigLabel([product.ram, product.rom].map((v) => v.replace(/GB$/, '')).join('+'))
       : ''
-  const title = [
-    product.modelName || product.goodsName || '机型 ' + product.spuId,
-    product.edition,
-    config,
-  ]
+  const title = [product.modelName || product.goodsName || '机型 ' + product.spuId, config]
     .filter(Boolean)
     .join(' · ')
-  const target = scope.goodsId
-    ? [product.colorName, '商品 ID ' + scope.goodsId].filter(Boolean).join(' · ')
-    : '按同机型、同配置匹配各颜色'
+  const target = [product.colorName, '商品 ID ' + scope.goodsId].filter(Boolean).join(' · ')
   const policiesByWireId = new Map(policies.map((policy) => [policy.policyId, policy]))
   for (const policy of policies) {
     const id = originalId(policy.policyId)
@@ -67,20 +110,52 @@ function scopeView({ scope, policies, segments }, effectiveFrom) {
     product.modelName &&
     product.spuId &&
     config
-      ? JSON.stringify([scope.platformCode, product.spuId, title, product.ram, product.rom])
+      ? JSON.stringify([
+          scope.perspective,
+          scope.platformCode,
+          product.spuId,
+          title,
+          product.ram,
+          product.rom,
+        ])
       : null
-  const ranges = scopeRanges(segments, { scope, key, policiesByWireId, product, effectiveFrom })
+  const ranges = scopeRanges(segments, {
+    scope,
+    key,
+    policiesByWireId,
+    product,
+    restored,
+  })
   return { key, scope, title, target, commonConfiguration, product, ranges }
 }
 
-function scopeRanges(segments, { scope, key, policiesByWireId, product, effectiveFrom }) {
+// 服务端只回传核验相符的决定。页面上的延期候选使用原单 ID，提交时再换回本段标识。
+function restoredChoice(decision, segment, groups) {
+  const ids = decision?.selectedPolicyIds
+  if (
+    decision?.choice !== 'SELECT' ||
+    !Array.isArray(ids) ||
+    !ids.length ||
+    new Set(ids).size !== ids.length ||
+    !ids.every((id) => segment.eligiblePolicyIds.includes(id))
+  ) {
+    return undefined
+  }
+  const selected = ids.map(originalId).sort()
+  return groups.some((group) => group.policyIds.filter((id) => selected.includes(id)).length > 1)
+    ? undefined
+    : selected
+}
+
+function scopeRanges(segments, { scope, key, policiesByWireId, product, restored }) {
   const ranges = []
   for (const segment of segments) {
     const { action, through } = segment
     if (
-      action !== (scope.goodsId ? 'SELECT_RETAIL_POLICIES' : 'STACK_OR_CHOOSE') ||
+      action !== (scope.perspective === 'RETAIL' ? 'SELECT_RETAIL_POLICIES' : 'STACK_OR_CHOOSE') ||
       !segment.eligiblePolicyIds?.length ||
-      !Array.isArray(segment.groups)
+      !Array.isArray(segment.groups) ||
+      (action === 'STACK_OR_CHOOSE' && segment.groups.length > 0)
     ) {
       incomplete()
     }
@@ -90,7 +165,7 @@ function scopeRanges(segments, { scope, key, policiesByWireId, product, effectiv
     }
     const eligiblePolicyIds = [...wireIds.keys()]
     const groups = segment.groups.map((group) => {
-      if (!group.sceneTypes?.length || !group.verifyType || !group.policyIds?.length) {
+      if (!Array.isArray(group.sceneTypes) || !group.verifyType || !group.policyIds?.length) {
         incomplete()
       }
       if (group.policyIds.some((id) => wireIds.get(originalId(id)) !== id)) {
@@ -122,6 +197,7 @@ function scopeRanges(segments, { scope, key, policiesByWireId, product, effectiv
     }
     const rawSegment = { through, wireIds }
     const rangeKey = JSON.stringify([key, through])
+    const initialChoice = restoredChoice(restored.get(rangeKey), segment, groups)
     if (segment.continuesPrevious === true) {
       const previous = ranges.at(-1)
       if (
@@ -134,29 +210,29 @@ function scopeRanges(segments, { scope, key, policiesByWireId, product, effectiv
         incomplete()
       }
       // 只有服务端确认原执行名单也连续时，才能跨旧截止沿用同一次选择。
-      previous.through = through
-      previous.throughText = throughText
-      previous.key = rangeKey
-      previous.rawSegments.push(rawSegment)
-      continue
+      if (JSON.stringify(previous.initialChoice) === JSON.stringify(initialChoice)) {
+        previous.through = through
+        previous.throughText = throughText
+        previous.key = rangeKey
+        previous.rawSegments.push(rawSegment)
+        continue
+      }
     }
     ranges.push({
       ...segment,
       groups,
       eligiblePolicyIds,
-      resultLabel:
-        groups.length === 1 ? '同组选一' : groups.length > 1 ? '跨组可叠加' : '叠加或选一',
+      resultLabel: groups.length === 1 ? '同组选一' : groups.length > 1 ? '跨组可叠加' : '可多选',
       key: rangeKey,
+      initialChoice,
       scope,
       candidateBasis,
-      // 正在生效的首段随核对时钟向前移动，沿用服务端对首段起点的比较口径。
-      startKey: JSON.stringify([key, segment.from === effectiveFrom ? 'START' : segment.from]),
+      startKey: JSON.stringify([key, fromText]),
       fromText,
       throughText,
       participants,
       byId: new Map(participants.map((p) => [p.policyId, p])),
       product,
-      eligible: participants,
       rawSegments: [rawSegment],
     })
   }
@@ -210,25 +286,20 @@ export function retainSubmissionChoices(previous, next, choices, previousChanges
 
 /** 页面按原单号勾选，服务端按每段自己的候选标识校验并冻结决定。 */
 export function submissionDecisions(ranges, choices) {
-  return ranges.flatMap((range) => {
-    const selected = choices.get(range.key)
-    return range.rawSegments.map(({ through, wireIds }) => {
-      const decision = { scope: range.scope, through }
-      if (Array.isArray(selected)) {
-        return {
-          ...decision,
-          choice: 'SELECT',
-          selectedPolicyIds: selected.map((id) => wireIds.get(id)).sort(),
-        }
-      }
-      return selected === 'STACK'
-        ? { ...decision, choice: 'STACK' }
-        : { ...decision, choice: 'CHOOSE_ONE', policyId: wireIds.get(selected) }
-    })
-  })
+  return ranges.flatMap((range) =>
+    range.rawSegments.map(({ through, wireIds }) => ({
+      scope: range.scope,
+      through,
+      choice: 'SELECT',
+      selectedPolicyIds: choices
+        .get(range.key)
+        .map((id) => wireIds.get(id))
+        .sort(),
+    })),
+  )
 }
 
-// 只有时段、核销分组、候选轮次及新旧补贴一致，才可用一次操作确认多个零售商品。
+// 只有时段、核销分组、候选轮次及新旧补贴一致，才可用一次操作确认多个商品。
 function decisionGroupKey(range) {
   const policies = []
   for (const policy of range.participants) {
@@ -252,7 +323,7 @@ function decisionGroupKey(range) {
 }
 
 /** 按配置汇总命中商品，每个显示时段保留对应的原始决定。 */
-export function groupSubmissionScopes(scopes) {
+export function groupSubmissionScopes(scopes, choices = new Map()) {
   const cards = new Map()
   for (const item of scopes) {
     const key = item.commonConfiguration ?? item.key
@@ -270,7 +341,10 @@ export function groupSubmissionScopes(scopes) {
     const card = cards.get(key)
     card.products.push(item.product)
     for (const range of item.ranges) {
-      const groupKey = item.commonConfiguration ? decisionGroupKey(range) : range.key
+      // 同配置各颜色曾有不同决定时分行展示，以便分别核对和修改。
+      const groupKey = item.commonConfiguration
+        ? JSON.stringify([decisionGroupKey(range), choices.get(range.key)])
+        : range.key
       if (!card.ranges.has(groupKey)) {
         card.ranges.set(groupKey, { ...range, key: groupKey, members: [] })
       }
@@ -292,7 +366,7 @@ export function readSubmissionPreview(preview) {
     incomplete()
   }
   if (result.status === 'NO_EFFECTIVE_PERIOD') {
-    throw new Error('已无可生效时段，请调整政策日期后再提交。')
+    throw new Error('本次时段已无法办理，请核对政策起止时间及所选的时间调整。')
   }
   if (result.status === 'DIRECT' && result.canDirectSubmit === true && !result.scopes.length) {
     return null
@@ -305,7 +379,13 @@ export function readSubmissionPreview(preview) {
   ) {
     incomplete()
   }
-  const scopes = result.scopes.map((scope) => scopeView(scope, result.effectiveFrom))
+  const restored = new Map(
+    (preview.restoredDecisions ?? []).map((decision) => [
+      JSON.stringify([scopeKey(decision.scope), decision.through]),
+      decision,
+    ]),
+  )
+  const scopes = result.scopes.map((scope) => scopeView(scope, restored))
   const ranges = scopes.flatMap((s) => s.ranges)
   if (new Set(ranges.map((r) => r.key)).size !== ranges.length) {
     incomplete()

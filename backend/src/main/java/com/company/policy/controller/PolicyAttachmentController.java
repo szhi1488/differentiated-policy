@@ -3,6 +3,8 @@ package com.company.policy.controller;
 import com.company.policy.service.AttachmentService;
 import com.company.policy.service.LoginSessionService;
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
@@ -14,6 +16,13 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 @RestController
+@ApiResponse(
+        responseCode = "200",
+        description = "附件文件内容",
+        content =
+                @Content(
+                        mediaType = "application/octet-stream",
+                        schema = @Schema(type = "string", format = "binary")))
 @ApiResponse(responseCode = "400", description = "申请或审核记录 ID 格式无效")
 @Tag(name = "政策附件下载", description = "校验有效身份、父申请权限和文件所属表单或提交轮次。401 未登录，403 身份失效，404 无权访问或文件不属于所查内容。")
 public class PolicyAttachmentController {
@@ -46,7 +55,7 @@ public class PolicyAttachmentController {
     }
 
     @GetMapping("/api/policies/shared/{id}/attachments/{attachmentId}/content")
-    @Operation(summary = "下载本人负责平台最新正式轮次引用的附件")
+    @Operation(summary = "下载可查阅平台政策最新正式轮次引用的附件")
     public ResponseEntity<Resource> shared(
             @PathVariable long id,
             @PathVariable String attachmentId,
@@ -86,6 +95,24 @@ public class PolicyAttachmentController {
                         id,
                         submissionVersion,
                         changeId,
+                        attachmentId,
+                        sessions.requireLogin(request).user()));
+    }
+
+    @GetMapping(
+            "/api/policy-reviews/{id}/execution-closures/{closureId}/attachments/{attachmentId}/content")
+    @Operation(summary = "下载原政策指定获批轮次的撤销或终止证明")
+    public ResponseEntity<Resource> executionClosure(
+            @PathVariable long id,
+            @PathVariable long closureId,
+            @PathVariable String attachmentId,
+            @RequestParam int submissionVersion,
+            HttpServletRequest request) {
+        return AttachmentController.content(
+                attachments.downloadExecutionClosure(
+                        id,
+                        submissionVersion,
+                        closureId,
                         attachmentId,
                         sessions.requireLogin(request).user()));
     }

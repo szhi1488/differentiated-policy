@@ -5,22 +5,37 @@ import PolicyEndAdjustments from '../../../components/PolicyEndAdjustments.vue'
 import AppIcon from '../../../components/AppIcon.vue'
 import AttachmentDownload from '../../../components/AttachmentDownload.vue'
 import PolicyReviewMembers from '../../../components/PolicyReviewMembers.vue'
-import { CHANNEL_LABELS, PLATFORM_LABELS, VERIFY_LABELS } from '../../../constants/policy'
+import PolicyReviewChanges from '../../reviews/PolicyReviewChanges.vue'
+import {
+  CHANNEL_LABELS,
+  EXECUTION_STATUS_LABELS,
+  PLATFORM_LABELS,
+  VERIFY_LABELS,
+  executionStatusOf,
+} from '../../../constants/policy'
 import { REVIEW_STAGE_LABELS } from '../../../constants/review-workflow'
-import { policySceneLabel, policyTime } from '../../../utils/policy-adapter'
-import { catalogConfigLabel } from '../../../utils/catalog-dictionary'
+import { displayValue, policySceneLabel, policyTime } from '../../../utils/policy-adapter'
 import { subsidyText } from '../../../utils/policy-coverage'
+import { groupSnapshotProducts, snapshotProduct } from './policy-snapshot-products'
 
 const props = defineProps({
   detail: { type: Object, required: true },
   round: { type: Object, default: null },
   roundBusy: Boolean,
   roundError: { type: Error, default: null },
+  signed: Boolean,
+  showStackRecords: Boolean,
 })
 defineEmits(['retry-round'])
 const policy = computed(() => props.detail.policy)
 const form = computed(() => props.detail.snapshot.form)
 const audit = computed(() => props.detail.audit)
+const executionStatus = computed(
+  () =>
+    executionStatusOf(props.round) ??
+    policy.value.executionStatus ??
+    executionStatusOf(props.detail),
+)
 const reviewed = computed(() => ['APPROVED', 'REJECTED'].includes(audit.value.auditStatus))
 const auditComment = computed(() =>
   audit.value.auditComment?.trim()
@@ -34,38 +49,21 @@ const goods = computed(
 )
 const time = (value) => policyTime(value).replace('T', ' ')
 
-function product(target) {
-  const item = goods.value.get(target.goodsId)
-  return {
-    id: target.goodsId,
-    model: [item?.modelName, item?.edition].filter(Boolean).join(' · ') || `商品 ${target.goodsId}`,
-    config: catalogConfigLabel(`${target.ram.replace(/GB$/, '')}+${target.rom.replace(/GB$/, '')}`),
-    color: item?.colorName ?? '—',
-  }
-}
-
 const commonRows = computed(() => {
   const rows = []
   for (const card of form.value.goodsForm.cards.filter(({ cardType }) => cardType === 'COMMON')) {
-    const configurations = new Map()
-    for (const target of card.targets) {
-      const key = `${target.spuId}/${target.ram}/${target.rom}`
-      if (!configurations.has(key)) {
-        configurations.set(key, [])
-      }
-      configurations.get(key).push(product(target))
-    }
-    for (const [key, selectedProducts] of configurations) {
+    const products = card.targets.map((target) => snapshotProduct(target, goods.value))
+    for (const group of groupSnapshotProducts(products)) {
       for (const subsidy of card.subsidyPlans) {
         const platformCodes = card.platformAssignments
           .filter(({ planKey }) => planKey === subsidy.key)
           .map(({ platformCode }) => platformCode)
         if (platformCodes.length) {
           rows.push({
-            id: `${card.key}/${key}/${subsidy.key}`,
-            model: selectedProducts[0].model,
-            config: selectedProducts[0].config,
-            selectedProducts,
+            id: `${card.key}/${group.key}/${subsidy.key}`,
+            model: group.model,
+            config: group.config,
+            selectedProducts: group.products,
             platformCodes,
             subsidy,
           })
@@ -79,7 +77,7 @@ const specifiedRows = computed(() =>
   form.value.goodsForm.cards
     .filter(({ cardType }) => cardType === 'SPECIFIED')
     .flatMap((card) => {
-      const item = product(card.targets[0])
+      const item = snapshotProduct(card.targets[0], goods.value)
       return card.platformAssignments.map(({ platformCode, quantity, planKey }) => ({
         ...item,
         key: `${card.key}/${platformCode}`,
@@ -95,8 +93,11 @@ function platformNames(codes) {
 }
 
 const basicFields = computed(() => {
-  const { perspective, selectedPlatforms, verifyType, estimated, startTime, endTime } = form.value
+  const { perspective, selectedPlatforms, verifyType, estimated } = form.value
   return [
+    ...(executionStatus.value
+      ? [['执行状态', EXECUTION_STATUS_LABELS[executionStatus.value]]]
+      : []),
     ...(policy.value.reviewStage
       ? [['当前阶段', REVIEW_STAGE_LABELS[policy.value.reviewStage]]]
       : []),
@@ -104,15 +105,39 @@ const basicFields = computed(() => {
     ['整单平台', platformNames(selectedPlatforms)],
     ['核销类型', VERIFY_LABELS[verifyType] ?? '—'],
     ['涉及场景', policySceneLabel(form.value)],
-    ['预估政策', typeof estimated === 'boolean' ? (estimated ? '是' : '否') : '—'],
-    ['开始时间', time(startTime)],
-    ...(props.detail.timeHistory
-      ? [
-          ['首次获批截止', time(props.detail.timeHistory.initialEnd)],
-          ['当前截止', time(props.detail.timeHistory.currentEnd)],
-        ]
-      : [['到期时间', time(endTime)]]),
+    ['预估政策', displayValue(estimated, '—')],
+    ...(perspective === 'RETAIL'
+      ? [['是否为内容场', displayValue(form.value.contentScene, '—')]]
+      : []),
+    ...(props.detail.snapshot.lateSubmission
+      ? [['补提原因', props.detail.snapshot.lateSubmission.reason]]
+      : []),
   ]
+})
+
+const periodFields = computed(() => {
+  const { startTime, endTime } = form.value
+  const { amendmentPeriod: period, timeHistory } = props.detail
+  const cancelled = executionStatus.value === 'CANCELLED'
+  const terminal = cancelled || executionStatus.value === 'TERMINATED'
+  const fields = [[cancelled ? '申请开始时间' : '开始时间', period?.startTime ?? startTime]]
+  if (!timeHistory) {
+    return [...fields, ['到期时间', period?.endTime ?? endTime]]
+  }
+  if (props.signed) {
+    fields.push(['提交截止时间', endTime])
+  }
+  fields.push(['首次获批截止', timeHistory.initialEnd])
+  if (terminal && period) {
+    fields.push(['政策截止时间', period.endTime])
+  }
+  if (!cancelled) {
+    const currentEnd = terminal
+      ? timeHistory.currentEnd
+      : (period?.endTime ?? timeHistory.currentEnd)
+    fields.push(['当前截止', currentEnd])
+  }
+  return fields
 })
 </script>
 
@@ -132,6 +157,17 @@ const basicFields = computed(() => {
       </el-button>
     </el-alert>
     <PolicyReviewMembers v-else-if="round" :round="round" />
+    <section
+      v-if="showStackRecords && audit.auditStatus === 'APPROVED' && round?.status === 'APPROVED'"
+      class="admin-policy-stack-records"
+      aria-label="本轮获批叠加记录"
+    >
+      <header>
+        <h3>叠加记录</h3>
+        <span>第 {{ round.submissionVersion }} 轮终审通过时的安排 · 北京时间</span>
+      </header>
+      <PolicyReviewChanges :changes="round.changes" :approved-round="round" />
+    </section>
   </section>
   <div class="admin-policy-detail-grid">
     <section class="admin-policy-detail-section">
@@ -140,6 +176,14 @@ const basicFields = computed(() => {
         <div v-for="[label, value] in basicFields" :key="label">
           <dt>{{ label }}</dt>
           <dd>{{ value }}</dd>
+        </div>
+      </dl>
+      <dl class="admin-policy-detail-fields admin-policy-period-fields" aria-label="政策时间">
+        <div v-for="[label, value] in periodFields" :key="label">
+          <dt>{{ label }}</dt>
+          <dd>
+            <time v-if="value" :datetime="value">{{ time(value) }}</time>
+          </dd>
         </div>
       </dl>
     </section>
@@ -159,6 +203,7 @@ const basicFields = computed(() => {
           <el-table-column label="配置" min-width="148">
             <template #default="{ row }">
               {{ row.config }}
+              <span v-if="detail.snapshot.wholeConfigurationSelection === true">· 整组配置</span>
               <details class="admin-policy-colors">
                 <summary :aria-label="`查看 ${row.model} ${row.config} 的已选颜色`">
                   查看颜色（{{ row.selectedProducts.length }}）
@@ -249,6 +294,23 @@ const basicFields = computed(() => {
           <div v-if="auditComment">
             <dt>审核意见</dt>
             <dd class="admin-policy-note">{{ auditComment }}</dd>
+          </div>
+        </dl>
+      </section>
+      <section v-if="audit.auditStatus === 'WITHDRAWN' && !round" class="admin-policy-audit">
+        <h4>撤回记录</h4>
+        <dl class="admin-policy-support-fields">
+          <div>
+            <dt>撤回人</dt>
+            <dd>{{ audit.withdrawnByName ?? '—' }}</dd>
+          </div>
+          <div>
+            <dt>撤回时间</dt>
+            <dd>{{ time(audit.withdrawnAt) }}</dd>
+          </div>
+          <div v-if="audit.withdrawReason">
+            <dt>撤回原因</dt>
+            <dd class="admin-policy-note">{{ audit.withdrawReason }}</dd>
           </div>
         </dl>
       </section>

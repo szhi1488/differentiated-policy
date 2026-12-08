@@ -1,7 +1,6 @@
 package com.company.policy.service.impl;
 
-import static com.company.policy.service.impl.PolicyApplyServiceImpl.now;
-import static com.company.policy.service.impl.PolicyApplyServiceImpl.policyNumber;
+import static com.company.policy.support.policy.PolicyApplicabilityEvaluator.originalThrough;
 
 import com.company.policy.common.config.FeishuProperties;
 import com.company.policy.dto.ChannelPlatform;
@@ -18,7 +17,10 @@ import com.company.policy.service.PolicyFeishuSender.Failure;
 import com.company.policy.service.PolicyFeishuSender.Kind;
 import com.company.policy.support.policy.PolicyChangeDescription;
 import com.company.policy.support.policy.PolicyEndTimes;
+import com.company.policy.support.policy.PolicyExecutionState;
+import com.company.policy.support.policy.PolicyNumber;
 import com.company.policy.support.policy.PolicySnapshotCodec;
+import com.company.policy.support.policy.PolicyTimes;
 import com.company.policy.vo.PolicyResponse.Snapshot;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -51,6 +53,7 @@ class ExecutionNoticesImpl implements ExecutionNotices {
     private final PolicyApprovalMessage approvals;
     private final FeishuProperties config;
     private final ObjectMapper json;
+    private final PolicyTimes policyTimes;
 
     @Value("${policy.review-delivery-enabled:false}")
     private boolean enabled;
@@ -74,9 +77,33 @@ class ExecutionNoticesImpl implements ExecutionNotices {
         }
     }
 
+    private void registerLateNotice(
+            String tenant, long policyId, Snapshot snapshot, LocalDateTime approvedAt) {
+        var late = snapshot.lateSubmission();
+        int version = snapshot.submissionVersion();
+        boolean afterWithdrawal = version > 1 && notices.withdrawn(tenant, policyId, version - 1);
+        var body =
+                PolicyLateSubmissionCard.content(json, snapshot, afterWithdrawal)
+                        .put("kind", LATE_SUBMISSION)
+                        .put("policy", policyId)
+                        .put("version", version)
+                        .put("recipientId", Long.parseLong(late.recipientId()));
+        // 同一轮只有一条知会，重试和预设人员变更都沿用原登记。
+        register(
+                tenant,
+                "P/" + policyId + "/" + LATE_SUBMISSION + "/" + version,
+                body,
+                approvedAt,
+                approvedAt);
+    }
+
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
     public void approved(PolicyApply entry, Snapshot snapshot, LocalDateTime at) {
+        if (snapshot.lateSubmission() != null) {
+            registerLateNotice(entry.getTenantKey(), entry.getId(), snapshot, at);
+            if (at.isAfter(originalThrough(snapshot))) return;
+        }
         scheduleCurrent(
                 entry.getTenantKey(), notices.approved(entry.getTenantKey(), entry.getId()), at);
     }
@@ -89,13 +116,58 @@ class ExecutionNoticesImpl implements ExecutionNotices {
         if (p == null || p.auditId() != change.getAuditLogId())
             throw new IllegalStateException("无法核对改期原单的获批轮次。");
         var at = change.getChangedAt();
-        var kind = "EXTEND".equals(change.getDirection()) ? "EXTENDED" : "SHORTENED";
-        var payload =
-                policyPayload(kind, p)
-                        .put("changeId", change.getId())
-                        .put("actor", change.getActorId());
-        register(tenant, "P/" + p.id() + "/" + kind + "/" + change.getId(), payload, at, at);
-        scheduleCurrent(tenant, p, at);
+        var kind = changeNoticeKind(change.getDirection());
+        if (kind != null) {
+            var payload =
+                    policyPayload(kind, p)
+                            .put("changeId", change.getId())
+                            .put("actor", change.getActorId());
+            register(tenant, "P/" + p.id() + "/" + kind + "/" + change.getId(), payload, at, at);
+        }
+        if (PolicyExecutionState.status(change.getDirection()) != null)
+            notices.cancelSchedules(tenant, p.id(), p.version());
+        else scheduleCurrent(tenant, p, at);
+    }
+
+    private static String changeNoticeKind(String direction) {
+        return switch (direction) {
+            case "EXTEND" -> "EXTENDED";
+            case "SHORTEN" -> "SHORTENED";
+            case "CANCEL" -> "CANCELLED";
+            case "TERMINATE" -> null;
+            default -> throw new IllegalStateException("无法识别原单执行记录的办理类型。");
+        };
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void policyAmended(String tenant, long id, LocalDateTime at) {
+        var policy = notices.approved(tenant, id);
+        if (policy == null) return;
+        if (PolicyExecutionState.status(policy.lastChange()) != null) {
+            notices.cancelSchedules(tenant, id, policy.version());
+            return;
+        }
+        if (policy.endTime().isBefore(at)) {
+            notices.cancelPastSchedules(tenant, id, policy.version());
+            return;
+        }
+        String chat = config.getPolicyChatId();
+        if (StringUtils.hasText(chat)) {
+            var start = policy.startTime();
+            boolean future =
+                    start.isAfter(at)
+                            && start.isAfter(policy.approvedAt())
+                            && !start.isAfter(policy.endTime());
+            notices.amendStart(
+                    tenant,
+                    groupPrefix(policy, chat) + "START",
+                    start.toString(),
+                    startPayload(policy, chat).toString(),
+                    future ? start : null,
+                    future);
+        }
+        scheduleCurrent(tenant, policy, at);
     }
 
     private void scheduleCurrent(String tenant, Policy p, LocalDateTime at) {
@@ -107,6 +179,7 @@ class ExecutionNoticesImpl implements ExecutionNotices {
     }
 
     private void plan(String tenant, Policy p, LocalDateTime at, boolean changed) {
+        if (PolicyExecutionState.status(p.lastChange()) != null) return;
         var end = p.endTime();
         // 截止变更前后若共用某一提醒日，沿用该日登记和回执，到期天数在发送时重算。
         var reminderPrefix = reminderPrefix(p);
@@ -133,12 +206,7 @@ class ExecutionNoticesImpl implements ExecutionNotices {
         if (p.startTime().isAfter(at)
                 && p.startTime().isAfter(p.approvedAt())
                 && !p.startTime().isAfter(end)) {
-            register(
-                    tenant,
-                    prefix + "START",
-                    policyPayload("START", p).put("chat", chat),
-                    at,
-                    p.startTime());
+            register(tenant, prefix + "START", startPayload(p, chat), at, p.startTime());
         }
         String endKey = prefix + "END/" + end;
         if (changed) notices.cancelOld(tenant, prefix + "END/", endKey);
@@ -178,6 +246,12 @@ class ExecutionNoticesImpl implements ExecutionNotices {
                 .put("version", p.version());
     }
 
+    private ObjectNode startPayload(Policy policy, String chat) {
+        return policyPayload("START", policy)
+                .put("chat", chat)
+                .put("start", policy.startTime().toString());
+    }
+
     private void register(
             String tenant, String key, ObjectNode body, LocalDateTime at, LocalDateTime due) {
         notices.register(tenant, key, body.toString(), at, due);
@@ -194,7 +268,7 @@ class ExecutionNoticesImpl implements ExecutionNotices {
                         .put("platform", scope.platformCode());
         if (previousSubmitter != null) body.put("old", previousSubmitter.longValue());
         if (nextSubmitter != null) body.put("new", nextSubmitter.longValue());
-        var at = now();
+        var at = policyTimes.now();
         register(tenant, prefix + UUID.randomUUID(), body, at, at);
     }
 
@@ -212,7 +286,7 @@ class ExecutionNoticesImpl implements ExecutionNotices {
         // 发起人即本批负责人，停用后仍能保留原企业的处置记录。
         String tenant = notices.requesterTenant(job.getRequesterId());
         if (tenant == null) throw new IllegalStateException("商品批次缺少发起企业。");
-        var at = now();
+        var at = policyTimes.now();
         register(tenant, "IMPORT/" + job.getId() + "/" + version, body, at, at);
     }
 
@@ -226,9 +300,9 @@ class ExecutionNoticesImpl implements ExecutionNotices {
     private Message adopted(String tenant, Policy p, LocalDateTime start, LocalDateTime at) {
         var scopes =
                 coverage.adoptedScopes(
-                        tenant, p.id(), p.channel(), notices.scopes(tenant, p.id()), start);
+                        tenant, p.id(), p.channel(), notices.scopes(tenant, p.id()), start, at);
         if (!start.equals(at))
-            scopes = coverage.adoptedScopes(tenant, p.id(), p.channel(), scopes, at);
+            scopes = coverage.adoptedScopes(tenant, p.id(), p.channel(), scopes, at, at);
         var used = new LinkedHashSet<String>();
         scopes.forEach(scope -> used.add(scope.platformCode()));
         if (used.isEmpty()) return new Message("", List.of());
@@ -259,11 +333,24 @@ class ExecutionNoticesImpl implements ExecutionNotices {
         if (kind.equals("IMPORT")) return pausedImportMessage(body);
         var p = notices.approved(tenant, body.path("policy").asLong());
         if (p == null || p.version() != body.path("version").asInt()) throw stale("原单已失效。");
-        if (kind.equals("EXTENDED") || kind.equals("SHORTENED")) {
-            var change = changes.byId(tenant, p.id(), body.path("changeId").asLong());
-            if (change == null || change.getAuditLogId() != p.auditId()) throw stale("找不到该次改期记录。");
+        if (kind.equals(LATE_SUBMISSION))
+            return new Message(
+                    body.required("text").asText(),
+                    List.of(body.required("recipientId").longValue()));
+        boolean cancellation = kind.equals("CANCELLED");
+        if (cancellation || kind.equals("EXTENDED") || kind.equals("SHORTENED")) {
+            long id = body.path("changeId").asLong();
+            var change =
+                    cancellation
+                            ? changes.closureById(tenant, p.id(), id)
+                            : changes.byId(tenant, p.id(), id);
+            if (change == null
+                    || change.getAuditLogId() != p.auditId()
+                    || !kind.equals(changeNoticeKind(change.getDirection())))
+                throw stale("找不到对应类型的原单办理记录。");
             return new Message(approvals.adjusted(change), changeRecipients(tenant, p, body));
         }
+        if (PolicyExecutionState.status(p.lastChange()) != null) throw stale("本轮政策已撤销或终止。");
         var end = p.endTime();
         if (kind.equals(EXPIRY_REMINDER)) {
             var date = LocalDate.parse(body.path("reminderDate").asText());
@@ -272,7 +359,7 @@ class ExecutionNoticesImpl implements ExecutionNotices {
             if (!date.equals(at.toLocalDate()) || at.toLocalTime().isBefore(REMINDER_TIME))
                 throw stale("不在本次到期提醒当日 17:00 起的发送时段。");
             return new Message(
-                    policyNumber(p.id())
+                    PolicyNumber.format(p.id())
                             + " 将于"
                             + (days == 1 ? "明天" : "后天")
                             + "到期，实际截止 "
@@ -281,10 +368,12 @@ class ExecutionNoticesImpl implements ExecutionNotices {
                     List.of(p.applicantId()));
         }
         if (kind.equals("START")) {
+            if (!p.startTime().toString().equals(body.path("start").asText()))
+                throw stale("政策执行开始已变更。");
             if (at.isBefore(p.startTime()) || at.isAfter(end)) throw stale("已离开本单执行窗口。");
             var adopted = adopted(tenant, p, p.startTime(), at);
             if (adopted.text().isEmpty()) throw stale("当前范围未采用本单。");
-            return new Message(policyNumber(p.id()) + " " + adopted.text(), adopted.users());
+            return adopted;
         }
         if (!kind.equals("END")) throw new Failure(Kind.PERMANENT, "无法识别业务提醒类型。");
         var registeredEnd = LocalDateTime.parse(body.path("end").asText());
@@ -292,7 +381,7 @@ class ExecutionNoticesImpl implements ExecutionNotices {
         if (!at.isAfter(end)) throw stale("尚未到达截止的下一秒。");
         var detail = "SHORTEN".equals(p.lastChange()) ? "政策已按获批调整提前结束。" : "政策自然结束。";
         return new Message(
-                policyNumber(p.id())
+                PolicyNumber.format(p.id())
                         + " "
                         + detail
                         + extensionText(tenant, p)

@@ -6,6 +6,7 @@ import com.company.policy.dto.PolicyTimelineQuery;
 import com.company.policy.entity.PolicyApply;
 import com.company.policy.entity.PolicyAuditLog;
 import com.company.policy.vo.PolicyApplicability.Scope;
+import com.company.policy.vo.PolicySubsidyTimeline.ConfigurationProduct;
 import java.time.LocalDateTime;
 import java.util.List;
 import org.apache.ibatis.annotations.Mapper;
@@ -18,7 +19,7 @@ public interface PolicyReviewMapper {
     String AUDIT_JOIN =
             """
         FROM policy_apply p JOIN (
-          SELECT id, policy_id, tenant_key, version, created_at, snapshot_data, audit_status, brand_id, series_id,
+          SELECT id, policy_id, tenant_key, version, created_at, snapshot_data, audit_status, audit_time, brand_id, series_id,
             NULLIF(JSON_UNQUOTE(JSON_EXTRACT(snapshot_data, '$.applicantName')), 'null') AS applicant_name,
             NULLIF(JSON_UNQUOTE(JSON_EXTRACT(snapshot_data, '$.form.perspective')), 'null') AS channel_type,
             JSON_EXTRACT(snapshot_data, '$.form.selectedPlatforms') AS platforms,
@@ -32,15 +33,22 @@ public interface PolicyReviewMapper {
             AUDIT_JOIN
                     + " AND a.version=p.current_version "
                     + PolicyReviewWorkflowMapper.ROUND_JOIN;
-    // 采购默认打开本人最近获派的轮次；当前轮改由其他采购办理时，历史记录仍能从列表找到。
+
+    record Visibility(boolean company, Long buyerId, List<Long> approvedBrandIds) {}
+
+    String MANAGED_BRAND_IDS =
+            "<foreach collection='scope.approvedBrandIds' item='brand' open='(' separator=',' close=')'>#{brand}</foreach>";
+    // 在途轮次按冻结指派读取。现任采购还可查本品牌其他人已批的轮次。
     String VISIBLE_FROM =
             AUDIT_JOIN
-                    + """
-        <choose><when test="buyerId != null">AND a.version = (SELECT MAX(m.version)
-        """
+                    + "<choose><when test='!scope.company'> AND a.version = "
+                    + "<if test='!scope.approvedBrandIds.isEmpty()'>CASE WHEN p.status='APPROVED' AND p.brand_id IN "
+                    + MANAGED_BRAND_IDS
+                    + " THEN p.current_version ELSE </if>(SELECT MAX(m.version) "
                     + PolicyPurchaseReviewMapper.VISIBLE_ASSIGNMENTS
                     + """
-            AND m.tenant_key=p.tenant_key AND m.policy_id=p.id AND m.user_id=#{buyerId})
+            AND m.tenant_key=p.tenant_key AND m.policy_id=p.id AND m.user_id=#{scope.buyerId,jdbcType=BIGINT})
+            <if test='!scope.approvedBrandIds.isEmpty()'> END </if>
         </when><otherwise>AND a.version=p.current_version</otherwise></choose>
         """
                     + PolicyReviewWorkflowMapper.ROUND_JOIN;
@@ -64,11 +72,12 @@ public interface PolicyReviewMapper {
         signer.display_name AS product_reviewer_name, d.decided_at AS product_reviewed_at,
         """
                     + PolicyReviewWorkflowMapper.CURRENT_STAGE
-                    + " AS review_stage ";
+                    + " AS review_stage, p.end_time, "
+                    + PolicyExecutionMapper.STATE_COLUMNS;
     String SUBMITTED =
             """
         WHERE p.tenant_key = #{tenantKey} AND p.is_deleted = 0
-          AND p.status IN ('PENDING', 'APPROVED', 'REJECTED')
+          AND p.status IN ('PENDING', 'APPROVED', 'REJECTED', 'WITHDRAWN')
         """;
     String FILTERS =
             "<if test='q.reviewStage != null'>AND a.audit_status='SUBMITTED' AND "
@@ -78,7 +87,10 @@ public interface PolicyReviewMapper {
         <if test="q.perspective != null">AND a.channel_type = #{q.perspective}</if>
         <if test="q.platformCode != null">AND JSON_CONTAINS(a.platforms, JSON_QUOTE(#{q.platformCode}))</if>
         <if test="q.verifyType != null">AND a.write_off_type = #{q.verifyType}</if>
-        <if test="q.sceneType != null">AND JSON_CONTAINS(a.scene_types, JSON_QUOTE(#{q.sceneType}))</if>
+        <choose>
+          <when test="q.sceneType == 'NONE'">AND a.channel_type = 'RETAIL' AND JSON_LENGTH(a.scene_types) = 0</when>
+          <when test="q.sceneType != null">AND JSON_CONTAINS(a.scene_types, JSON_QUOTE(#{q.sceneType}))</when>
+        </choose>
         <if test="q.applicant != null">AND LOWER(a.applicant_name) LIKE LOWER(#{q.applicant}) ESCAPE '!'</if>
         <if test="q.submittedFrom != null">AND a.created_at &gt;= #{q.submittedFrom}</if>
         <if test="q.submittedBefore != null">AND a.created_at &lt; #{q.submittedBefore}</if>
@@ -102,7 +114,7 @@ public interface PolicyReviewMapper {
                     + " GROUP BY "
                     + ROUND_STATUS
                     + "</script>")
-    List<StatusCount> counts(String tenantKey, PolicyReviewQuery q, Long buyerId);
+    List<StatusCount> counts(String tenantKey, PolicyReviewQuery q, Visibility scope);
 
     @Select(
             "<script>SELECT "
@@ -115,7 +127,7 @@ public interface PolicyReviewMapper {
                     + ROUND_STATUS
                     + " = #{q.status}</if>"
                     + " ORDER BY a.created_at DESC, a.id DESC LIMIT #{q.pageSize} OFFSET #{offset}</script>")
-    List<PolicyApply> list(String tenantKey, PolicyReviewQuery q, long offset, Long buyerId);
+    List<PolicyApply> list(String tenantKey, PolicyReviewQuery q, long offset, Visibility scope);
 
     @Select(
             "<script>SELECT "
@@ -124,7 +136,7 @@ public interface PolicyReviewMapper {
                     + PRODUCT_SIGNER
                     + SUBMITTED
                     + " AND p.id=#{id}</script>")
-    PolicyApply latestVisible(long id, String tenantKey, Long buyerId);
+    PolicyApply latestVisible(long id, String tenantKey, Visibility scope);
 
     @Select(
             "SELECT "
@@ -145,19 +157,52 @@ public interface PolicyReviewMapper {
     PolicyAuditLog current(long id, String tenantKey, int version);
 
     @Select(
-            """
-        <script>
-        SELECT a.id, a.policy_id, a.version, a.snapshot_data, a.created_at, a.audit_time
+            "<script>SELECT a.id, a.policy_id, a.version,"
+                    + PolicyAmendmentMapper.EXECUTION_SNAPSHOT_AT
+                    + """
+         AS snapshot_data, a.created_at, a.audit_time,
+         JSON_UNQUOTE(JSON_EXTRACT(a.snapshot_data,'$.form.endTime')) AS original_filed_end
         FROM policy_audit_log a
         JOIN policy_apply p ON p.id = a.policy_id AND p.tenant_key = a.tenant_key
         WHERE p.tenant_key = #{tenantKey} AND p.is_deleted = 0
           AND p.status = 'APPROVED' AND a.audit_status = 'APPROVED'
+          AND a.version=p.current_version
           AND a.id IN
           <foreach collection="auditIds" item="auditId" open="(" separator="," close=")">#{auditId}</foreach>
         ORDER BY a.created_at, a.id
         </script>
         """)
-    List<PolicyAuditLog> coverageSnapshots(String tenantKey, List<Long> auditIds);
+    List<PolicyAuditLog> coverageSnapshotsAt(
+            String tenantKey, List<Long> auditIds, LocalDateTime asOf);
+
+    default List<PolicyAuditLog> coverageSnapshots(String tenantKey, List<Long> auditIds) {
+        return coverageSnapshotsAt(tenantKey, auditIds, null);
+    }
+
+    // 实际时段可能因整轮撤销而退出日期索引，其他原单冻结的选择仍按该单申报及延期截止失效。
+    @Select(
+            """
+            <script>
+            SELECT p.id AS policy_id,
+                   JSON_UNQUOTE(JSON_EXTRACT(a.snapshot_data,'$.form.endTime')) AS filed_end,
+                   (SELECT MAX(m.period_end) FROM policy_amendment m WHERE m.policy_id=p.id AND m.policy_version=a.version
+                    AND m.tenant_key=p.tenant_key AND m.changed_at &lt;= #{asOf}) AS amended_end,
+                   (SELECT MAX(c.actual_end) FROM policy_time_change c
+                    WHERE c.policy_id=p.id AND c.tenant_key=p.tenant_key AND c.audit_log_id=a.id
+                      AND c.direction='EXTEND' AND c.changed_at &lt;= #{asOf}) AS extended_end
+            FROM policy_apply p
+            JOIN policy_audit_log a ON a.policy_id=p.id AND a.tenant_key=p.tenant_key
+              AND a.version=p.current_version
+            WHERE p.tenant_key=#{tenant} AND p.channel_type=#{channel} AND p.is_deleted=0
+              AND p.status='APPROVED' AND a.audit_status='APPROVED' AND a.audit_time &lt;= #{asOf}
+              AND p.id IN <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+            </script>
+            """)
+    List<SelectedPolicyEnd> selectedPolicyEnds(
+            String tenant, String channel, LocalDateTime asOf, List<Long> ids);
+
+    record SelectedPolicyEnd(
+            long policyId, String filedEnd, LocalDateTime extendedEnd, LocalDateTime amendedEnd) {}
 
     // 负责一个实际使用的平台即可发起整单调整。旧单的分工、日期和渠道独立于本次表单。
     String ADJUSTABLE =
@@ -165,6 +210,8 @@ public interface PolicyReviewMapper {
             FROM policy_apply p
             JOIN policy_audit_log a ON a.policy_id=p.id AND a.tenant_key=p.tenant_key AND a.version=p.current_version
             WHERE p.tenant_key=#{tenant} AND p.is_deleted=0 AND p.status='APPROVED' AND a.audit_status='APPROVED'
+              AND NOT EXISTS (SELECT 1 FROM policy_execution_closure closed WHERE closed.policy_id=p.id
+                  AND closed.tenant_key=p.tenant_key AND closed.policy_version=a.version)
               AND EXISTS (
                 SELECT 1 FROM user_platform_assignment u
                 JOIN user_info owner ON owner.id=u.user_id AND owner.tenant_key=u.tenant_key
@@ -176,10 +223,14 @@ public interface PolicyReviewMapper {
 
     @Select(
             """
-            SELECT p.id AS policy_id, a.id AS audit_id, p.channel_type AS perspective, a.audit_time,
+            SELECT p.id AS policy_id, a.id AS audit_id, p.channel_type AS perspective,
                    p.applicant_id, p.platforms,
                    p.record_version, p.end_time,
-                   JSON_UNQUOTE(JSON_EXTRACT(a.snapshot_data, '$.form.startTime')) AS start_time
+                   JSON_UNQUOTE(JSON_EXTRACT(
+            """
+                    + PolicyAmendmentMapper.EXECUTION_SNAPSHOT
+                    + """
+                   , '$.form.startTime')) AS start_time
             """
                     + ADJUSTABLE
                     + """
@@ -202,7 +253,6 @@ public interface PolicyReviewMapper {
             long policyId,
             long auditId,
             String perspective,
-            LocalDateTime auditTime,
             long applicantId,
             String platforms,
             int recordVersion,
@@ -236,7 +286,8 @@ public interface PolicyReviewMapper {
         """)
     List<Long> extensionGoods(String tenant, long applicantId, List<Long> ids);
 
-    // 限定公司、当前已通过轮次、交叉日期与本次实际选品范围。不同颜色的百亿商品按配置命中。
+    // 只读取同公司、同渠道、实际平台和标准商品相交的已批轮次。
+    // 若主表在回放时刻后改过，当前起止不能排除当时的候选，交给该时刻的快照和已落账流水判定。
     @Select(
             """
         <script>
@@ -247,23 +298,14 @@ public interface PolicyReviewMapper {
         WHERE p.tenant_key = #{tenantKey} AND p.channel_type = #{channel} AND p.is_deleted = 0
           AND p.id != #{draftId} AND p.status = 'APPROVED' AND a.audit_status = 'APPROVED'
           AND a.audit_time &lt;= #{asOf}
-          AND ((LEFT(JSON_UNQUOTE(JSON_EXTRACT(a.snapshot_data, '$.form.startTime')), 10) &lt;= #{lastDate}
+          AND (p.updated_at &gt; #{asOf}
+              OR (LEFT(JSON_UNQUOTE(JSON_EXTRACT(a.snapshot_data, '$.form.startTime')), 10) &lt;= #{lastDate}
           AND (LEFT(JSON_UNQUOTE(JSON_EXTRACT(a.snapshot_data, '$.form.endTime')), 10) &gt;= #{firstDate}
                OR LEFT(p.end_time, 10) &gt;= #{firstDate}))
-          <if test="workflow">
-              OR ((p.start_time IS NULL OR LEFT(p.start_time, 10) &lt;= #{lastDate})
-                  AND (p.end_time IS NULL OR LEFT(p.end_time, 10) &gt;= #{firstDate}))
-          </if>)
-        <choose>
-          <when test="channel == 'RETAIL'">
-            AND (d.goods_id, d.platform_code) IN
-            <foreach collection="scopes" item="s" open="(" separator="," close=")">(#{s.goodsId}, #{s.platformCode})</foreach>
-          </when>
-          <otherwise>
-            AND (d.spu_id, d.ram, d.rom, d.platform_code) IN
-            <foreach collection="scopes" item="s" open="(" separator="," close=")">(#{s.spuId}, #{s.ram}, #{s.rom}, #{s.platformCode})</foreach>
-          </otherwise>
-        </choose>
+              OR ((LEFT(p.start_time,10) &lt;= #{lastDate}<if test="workflow"> OR p.start_time IS NULL</if>)
+                  AND (LEFT(p.end_time,10) &gt;= #{firstDate}<if test="workflow"> OR p.end_time IS NULL</if>)))
+          AND (d.goods_id, d.platform_code) IN
+          <foreach collection="scopes" item="s" open="(" separator="," close=")">(#{s.goodsId}, #{s.platformCode})</foreach>
         </script>
         """)
     List<Long> overlappingAuditIds(
@@ -284,25 +326,31 @@ public interface PolicyReviewMapper {
         """)
     List<Long> lockScopeModels(List<Long> ids);
 
-    @Select(
-            "SELECT g.spu_id, g.ram, g.rom, b.name AS brand_name FROM goods g JOIN brand b ON b.id = g.brand_id WHERE g.id = #{goodsId}")
-    Configuration configuration(long goodsId);
-
-    record Configuration(long spuId, String ram, String rom, String brandName) {}
+    @Select("SELECT b.name FROM goods g JOIN brand b ON b.id = g.brand_id WHERE g.id = #{goodsId}")
+    String goodsBrandName(long goodsId);
 
     @Select("SELECT b.name FROM spu p JOIN brand b ON b.id = p.brand_id WHERE p.id = #{spuId}")
     String modelBrandName(long spuId);
 
     @Select(
-            "SELECT id FROM goods WHERE spu_id = #{spuId} AND ram = #{ram} AND rom = #{rom} ORDER BY id")
-    List<Long> configurationGoods(long spuId, String ram, String rom);
+            """
+        SELECT g.id AS goods_id, g.goods_name, c.color_name
+        FROM goods g JOIN color_dict c ON c.id = g.color_id
+        WHERE g.spu_id = #{spuId} AND g.ram = #{ram} AND g.rom = #{rom}
+        ORDER BY g.id
+        """)
+    List<ConfigurationProduct> configurationGoods(long spuId, String ram, String rom);
 
     // 只取原单日期和轮次索引，完整快照按命中的展示窗口分批读取。
     @Select(
             """
         <script>
         SELECT a.id,
-            LEFT(JSON_UNQUOTE(JSON_EXTRACT(a.snapshot_data, '$.form.startTime')), 10) AS first_date,
+            LEFT(JSON_UNQUOTE(JSON_EXTRACT(
+        """
+                    + PolicyAmendmentMapper.EXECUTION_SNAPSHOT
+                    + """
+            , '$.form.startTime')), 10) AS first_date,
             LEFT(COALESCE(p.end_time, JSON_UNQUOTE(JSON_EXTRACT(a.snapshot_data, '$.form.endTime'))), 10) AS last_date
         FROM policy_apply p
         JOIN policy_audit_log a ON a.policy_id = p.id AND a.version = p.current_version AND a.tenant_key = p.tenant_key
@@ -358,16 +406,27 @@ public interface PolicyReviewMapper {
             LocalDateTime now);
 
     String PURCHASE_SCOPE =
-            "<if test='buyerId != null'> AND EXISTS (SELECT 1 "
+            "<if test='!scope.company'> AND (<if test='!scope.approvedBrandIds.isEmpty()'>"
+                    + "(a.audit_status='APPROVED' AND a.brand_id IN "
+                    + MANAGED_BRAND_IDS
+                    + ") OR </if>EXISTS (SELECT 1 "
                     + PolicyPurchaseReviewMapper.VISIBLE_ASSIGNMENTS
-                    + " AND m.tenant_key=a.tenant_key AND m.policy_id=a.policy_id AND m.version=a.version AND m.user_id=#{buyerId})</if>";
+                    + " AND m.tenant_key=a.tenant_key AND m.policy_id=a.policy_id AND m.version=a.version AND m.user_id=#{scope.buyerId,jdbcType=BIGINT}))</if>";
 
     @Select(
             "<script>SELECT COUNT(*) FROM policy_audit_log a WHERE "
                     + PolicyApplyMapper.AUDIT_SCOPE
                     + PURCHASE_SCOPE
                     + "</script>")
-    long countVisibleAudits(long id, String tenantKey, Long buyerId);
+    long countVisibleAudits(long id, String tenantKey, Visibility scope);
+
+    @Select(
+            "<script>SELECT COUNT(*) FROM policy_audit_log a WHERE "
+                    + PolicyApplyMapper.AUDIT_SCOPE
+                    + " AND a.id=#{logId}"
+                    + PURCHASE_SCOPE
+                    + "</script>")
+    boolean canReadAudit(long id, String tenantKey, long logId, Visibility scope);
 
     @Select(
             "<script>SELECT "
@@ -377,7 +436,7 @@ public interface PolicyReviewMapper {
                     + PURCHASE_SCOPE
                     + " ORDER BY a.version DESC LIMIT #{size} OFFSET #{offset}</script>")
     List<PolicyAuditLog> visibleAudits(
-            long id, String tenantKey, Long buyerId, int size, long offset);
+            long id, String tenantKey, Visibility scope, int size, long offset);
 
     record StatusCount(String status, long total) {}
 }

@@ -1,10 +1,14 @@
 package com.company.policy.service.impl;
 
+import static com.company.policy.support.catalog.CatalogText.normalize;
+
+import com.company.policy.common.api.Pagination;
 import com.company.policy.common.config.JackyunProperties;
 import com.company.policy.common.exception.ApiException;
 import com.company.policy.dto.CatalogCleaningRequest.Decision;
 import com.company.policy.dto.CatalogCleaningRequest.Review;
 import com.company.policy.dto.CatalogCleaningRequest.Start;
+import com.company.policy.dto.CatalogCleaningRequest.Target;
 import com.company.policy.dto.JackyunGoodsQuery;
 import com.company.policy.entity.CatalogCleaningJob;
 import com.company.policy.entity.SourceGoodsItem;
@@ -230,7 +234,7 @@ public class CatalogCleaningServiceImpl implements CatalogCleaningService {
                                             size,
                                             offset)
                                     .stream()
-                                    .map(this::storedResult)
+                                    .map(this::sourceResult)
                                     .toList();
                     long count =
                             mapper.counts(account, brands, createdDate, false, search).stream()
@@ -278,7 +282,7 @@ public class CatalogCleaningServiceImpl implements CatalogCleaningService {
                                             size,
                                             offset)
                                     .stream()
-                                    .map(this::storedResult)
+                                    .map(this::sourceResult)
                                     .toList();
                     var counts = emptyCounts();
                     mapper.counts(account, brands, createdDate, unknownDate, search)
@@ -325,7 +329,7 @@ public class CatalogCleaningServiceImpl implements CatalogCleaningService {
                         throw conflict("CATALOG_SOURCE_CHANGED", "该商品尚无可审核的结果。");
                     }
                     var job = requireJob(source.getCleanJobId(), brands);
-                    var candidate = writer.readCandidate(source);
+                    var candidate = currentCandidate(source);
                     if (candidate == null)
                         throw conflict("CATALOG_SOURCE_CHANGED", "本次清洗候选缺失，请重新清洗后审核。");
                     var reason = request.decision() == Decision.APPROVE ? "审核通过" : "审核不通过";
@@ -343,15 +347,7 @@ public class CatalogCleaningServiceImpl implements CatalogCleaningService {
                                 || CatalogCleaningRule.DIRECT_EXCLUSION.equals(candidate.code())) {
                             throw conflict("CATALOG_CLEAN_RULE_EXCLUSION", "该商品命中政策排除规则。");
                         }
-                        candidate = CatalogCleaningRule.manual(request.target(), candidate);
-                        if (!candidate.seriesName().endsWith("系列")
-                                || candidate.seriesName().equals("系列")
-                                || candidate.modelName().isBlank()
-                                || candidate.spec().isBlank()
-                                || candidate.colorName().isBlank()
-                                || candidate.colorName().matches(".*[/、|].*")) {
-                            throw invalid("标准系列须以系列结尾，型号、配置和一个明确的颜色均须填写。");
-                        }
+                        candidate = confirmTarget(request.target(), candidate);
                         var mapping = writer.resolve(source, candidate, "MANUAL");
                         writer.persist(
                                 job,
@@ -364,6 +360,25 @@ public class CatalogCleaningServiceImpl implements CatalogCleaningService {
                     }
                     return toDetail(requireSource(id, false, brands));
                 });
+    }
+
+    private static Candidate confirmTarget(Target target, Candidate candidate) {
+        if (CatalogCleaningRule.CORRECT_SOURCE.equals(candidate.suggestedAction())) {
+            throw invalid(candidate.explanation());
+        }
+        var memory = CatalogCleaningRule.memory(normalize(target.spec()));
+        if (!target.seriesName().equals(candidate.seriesName())
+                || !normalize(target.modelName()).equals(normalize(candidate.modelName()))
+                || memory == null
+                || candidate.spec() == null
+                || !memory.equals(CatalogCleaningRule.memory(candidate.spec()))) {
+            throw invalid("审核的系列、机型和配置须与当前来源归类一致，请重新核对。");
+        }
+        String color = normalize(target.colorName());
+        if (color.isBlank() || color.length() > 64 || color.matches(".*[/、|].*")) {
+            throw invalid("请确认一个有效的颜色。");
+        }
+        return CatalogCleaningRule.confirmColor(color, candidate);
     }
 
     @Override
@@ -379,8 +394,8 @@ public class CatalogCleaningServiceImpl implements CatalogCleaningService {
                     var source = requireSource(id, true, List.of(desired.getBrandName()));
                     checkSource(source, version, Status.ERROR);
                     String importStatus = mapper.importStatus(source.getLastSeenJobId());
-                    if (!"SUCCEEDED".equals(importStatus) && !"CANCELLED".equals(importStatus)) {
-                        throw conflict("CATALOG_SOURCE_CHANGED", "该商品最近的导入尚未完成，请稍后再试。");
+                    if (!"SUCCEEDED".equals(importStatus)) {
+                        throw conflict("CATALOG_SOURCE_CHANGED", "该商品最近一次导入尚未成功，请核对后重试。");
                     }
                     checked(mapper.insertMember(desired.getId(), source));
                 });
@@ -448,7 +463,7 @@ public class CatalogCleaningServiceImpl implements CatalogCleaningService {
     }
 
     private Detail toDetail(SourceGoodsItem source) {
-        var candidate = writer.readCandidate(source);
+        var candidate = currentCandidate(source);
         return new Detail(
                 result(source, candidate),
                 source.original(),
@@ -461,8 +476,31 @@ public class CatalogCleaningServiceImpl implements CatalogCleaningService {
                 source.getReviewReason());
     }
 
-    private Result storedResult(SourceGoodsItem source) {
-        return result(source, writer.readCandidate(source));
+    private Result sourceResult(SourceGoodsItem source) {
+        return result(source, currentCandidate(source));
+    }
+
+    private Candidate currentCandidate(SourceGoodsItem source) {
+        var stored = writer.readCandidate(source);
+        if (stored == null || !Status.REVIEW_REQUIRED.name().equals(source.getCleanStatus())) {
+            return stored;
+        }
+        // 历史待审也按现行规则复核；建档时发现的目录冲突仍须展示给审核人。
+        var parsed = CatalogCleaningRule.parse(source);
+        if (CatalogCleaningResultWriter.SERIES_CONFLICT.equals(stored.code())
+                && (parsed.code() == null || "REVIEW".equals(parsed.suggestedAction()))) {
+            return CatalogCleaningRule.issue(
+                    parsed,
+                    stored.code(),
+                    stored.explanation(),
+                    CatalogCleaningRule.CORRECT_SOURCE);
+        }
+        if (parsed.code() == null
+                && stored.code() != null
+                && stored.code().startsWith("CATALOG_")) {
+            return CatalogCleaningRule.issue(parsed, stored.code(), stored.explanation(), "REVIEW");
+        }
+        return parsed;
     }
 
     private static Result result(SourceGoodsItem source, Candidate candidate) {
@@ -487,10 +525,7 @@ public class CatalogCleaningServiceImpl implements CatalogCleaningService {
     }
 
     private static long offset(int page, int size) {
-        if (page < 1 || size < 1 || size > 100) {
-            throw invalid("分页页码从 1 开始，每页支持 1 至 100 条。");
-        }
-        return (page - 1L) * size;
+        return Pagination.offset(page, size, () -> invalid("分页页码从 1 开始，每页支持 1 至 100 条。"));
     }
 
     private static String id(Long id) {

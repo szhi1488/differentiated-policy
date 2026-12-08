@@ -1,6 +1,7 @@
 import { reactive, toValue, watch } from 'vue'
 import { listMyPolicies, listPolicyAuditLogs, readPolicy } from '../api/policies'
 import { useLatestQuery } from './useLatestQuery'
+import { useSubsidyUpdates } from './useSubsidyUpdates'
 
 const pageSize = 20
 
@@ -23,6 +24,7 @@ export function usePolicySubmissions(load = listMyPolicies) {
   }
 
   watch(filters, refresh, { immediate: true })
+  useSubsidyUpdates(refresh)
   return { filters, setFilter, refresh, ...list }
 }
 
@@ -33,6 +35,7 @@ export function usePolicySubmissionDetail(id) {
     return detail.run((signal) => readPolicy(id, signal))
   }
 
+  useSubsidyUpdates(readDetail)
   return { detail, readDetail }
 }
 

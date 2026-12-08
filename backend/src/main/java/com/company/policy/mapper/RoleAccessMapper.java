@@ -5,15 +5,45 @@ import org.apache.ibatis.annotations.*;
 
 @Mapper
 public interface RoleAccessMapper {
-    String PERMISSION_START =
+    String MANAGE_APPROVED_POLICIES = "policy.execution.manage";
+    // 采购的已批政策办理权随岗位生效。会话、鉴权与岗位授权范围都读取同一份有效权限。
+    String EFFECTIVE_ROLE_GRANTS =
+            "(SELECT tenant_key,role_id,permission_code FROM sys_role_permission "
+                    + "WHERE tenant_key=#{tenant} AND permission_code != '"
+                    + MANAGE_APPROVED_POLICIES
+                    + "' UNION ALL SELECT tenant_key,id AS role_id,'"
+                    + MANAGE_APPROVED_POLICIES
+                    + "' AS permission_code FROM sys_role WHERE tenant_key=#{tenant} AND role_code='PURCHASE')";
+    String ACTIVE_ROLE =
+            """
+            EXISTS (SELECT 1 FROM sys_user_role ur JOIN sys_role r ON r.id=ur.role_id AND r.tenant_key=ur.tenant_key
+                    WHERE ur.user_id=u.id AND ur.tenant_key=u.tenant_key AND r.is_enabled=1 AND r.role_code=
+            """;
+    String ACTIVE_OPERATIONS = ACTIVE_ROLE + "'OPERATIONS')";
+    String USER_PERMISSION_QUERY =
             """
         EXISTS (SELECT 1 FROM sys_user_role ur JOIN sys_role r ON r.id=ur.role_id AND r.tenant_key=ur.tenant_key AND r.is_enabled=1
          WHERE ur.user_id=u.id AND ur.tenant_key=u.tenant_key AND (r.role_code='ADMIN'
-         OR EXISTS (SELECT 1 FROM sys_role_permission rp WHERE rp.tenant_key=r.tenant_key AND rp.role_id=r.id AND rp.permission_code=
+         OR EXISTS (SELECT 1 FROM
         """;
+    String PERMISSION_MATCH =
+            " rp WHERE rp.tenant_key=r.tenant_key AND rp.role_id=r.id AND rp.permission_code";
+    String PERMISSION_PREFIX = USER_PERMISSION_QUERY + "sys_role_permission" + PERMISSION_MATCH;
+    String PERMISSION_START = PERMISSION_PREFIX + "=";
     String PERMISSION_END = "))) ";
-    String PERMISSION_FOR_USER = PERMISSION_START + "#{permission}" + PERMISSION_END;
+    String PERMISSION_FOR_USER =
+            USER_PERMISSION_QUERY
+                    + EFFECTIVE_ROLE_GRANTS
+                    + PERMISSION_MATCH
+                    + "=#{permission}"
+                    + PERMISSION_END;
     String CAN_SUBMIT = PERMISSION_START + "'policy.apply'" + PERMISSION_END;
+    String CAN_JOIN_PLATFORM =
+            ACTIVE_OPERATIONS
+                    + " AND "
+                    + PERMISSION_PREFIX
+                    + " IN ('policy.apply','policy.read.platform_submitted','subsidy.read.platform')"
+                    + PERMISSION_END;
 
     @Select(
             "SELECT COUNT(*) FROM user_info u WHERE u.id=#{userId} AND u.tenant_key=#{tenant} AND u.is_deleted=0 AND "
@@ -22,10 +52,14 @@ public interface RoleAccessMapper {
 
     @Select(
             """
-        SELECT b.name FROM policy_review_brand_owner o JOIN brand b ON b.id=o.brand_id
-        WHERE o.tenant_key=#{tenant} AND o.purchase_user_id=#{userId} ORDER BY b.id
+        <script>
+        SELECT (SELECT b.name FROM brand b WHERE b.id=o.brand_id) AS brand_name
+        FROM policy_review_brand_owner o
+        WHERE o.tenant_key=#{tenant} AND o.purchase_user_id=#{userId} ORDER BY o.brand_id
+        <if test="lock">FOR UPDATE</if>
+        </script>
         """)
-    List<String> purchaseBrandNames(String tenant, long userId);
+    List<String> purchaseBrandNames(String tenant, long userId, boolean lock);
 
     @Select(
             """
@@ -51,7 +85,11 @@ public interface RoleAccessMapper {
     @Select(
             """
         SELECT DISTINCT p.permission_code FROM sys_user_role a JOIN sys_role r ON r.id=a.role_id AND r.tenant_key=a.tenant_key
-        JOIN sys_role_permission p ON p.role_id=r.id AND p.tenant_key=r.tenant_key WHERE a.tenant_key=#{tenant} AND a.user_id=#{id}
+        JOIN
+        """
+                    + EFFECTIVE_ROLE_GRANTS
+                    + """
+         p ON p.role_id=r.id AND p.tenant_key=r.tenant_key WHERE a.tenant_key=#{tenant} AND a.user_id=#{id}
         AND r.is_enabled=1 ORDER BY p.permission_code
         """)
     List<String> userPermissions(String tenant, long id);
@@ -84,7 +122,9 @@ public interface RoleAccessMapper {
     int updateRole(String tenant, long id, String name, boolean enabled, int version);
 
     @Select(
-            "SELECT permission_code FROM sys_role_permission WHERE tenant_key=#{tenant} AND role_id=#{id} ORDER BY permission_code")
+            "SELECT permission_code FROM "
+                    + EFFECTIVE_ROLE_GRANTS
+                    + " p WHERE p.role_id=#{id} ORDER BY permission_code")
     List<String> permissions(String tenant, long id);
 
     @Delete("DELETE FROM sys_role_permission WHERE tenant_key=#{tenant} AND role_id=#{id}")

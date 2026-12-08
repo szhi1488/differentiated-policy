@@ -3,24 +3,34 @@ import { roleSession } from '../fixtures/role-session'
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, expect, it, vi } from 'vitest'
 import App from '../../src/App.vue'
-import { createBrowserAuthorization, getFeishuConfig, getLoginSession } from '../../src/api/feishu'
+import {
+  createBrowserAuthorization,
+  getFeishuConfig,
+  getLoginSession,
+  logout,
+} from '../../src/api/feishu'
 import { completeBrowserLogin, startBrowserLogin } from '../../src/utils/feishu-browser-auth'
 import { loginWithFeishu } from '../../src/utils/feishu-auth'
 import { isFeishuClient } from '../../src/utils/feishu-sdk'
 import { createMemoryHistory } from 'vue-router'
 import { createWorkspaceRouter } from '../../src/router'
-import { authSession } from '../../src/composables/useAuthSession'
+import { authSession, createAuthSession } from '../../src/composables/useAuthSession'
 
 vi.mock('../../src/api/feishu', () => ({
   createBrowserAuthorization: vi.fn(),
   getFeishuConfig: vi.fn(),
   getLoginSession: vi.fn(),
+  logout: vi.fn(),
 }))
 vi.mock('../../src/utils/feishu-sdk', () => ({ isFeishuClient: vi.fn() }))
 vi.mock('../../src/utils/feishu-auth', () => ({ loginWithFeishu: vi.fn() }))
 // 本组验证会话与路由的联动，工作台和路由页内容各自在组件测试中覆盖。
-vi.mock('../../src/views/apply/PolicyApplicationPage.vue', () => ({ default: {} }))
-vi.mock('../../src/views/admin/catalog/CatalogCenterPage.vue', () => ({ default: {} }))
+vi.mock('../../src/views/apply/PolicyApplicationPage.vue', () => ({
+  default: { render: () => null },
+}))
+vi.mock('../../src/views/admin/catalog/CatalogCenterPage.vue', () => ({
+  default: { render: () => null },
+}))
 vi.mock('../../src/utils/feishu-browser-auth', async (importOriginal) => ({
   ...(await importOriginal()),
   completeBrowserLogin: vi.fn(),
@@ -28,24 +38,127 @@ vi.mock('../../src/utils/feishu-browser-auth', async (importOriginal) => ({
 }))
 
 beforeEach(() => {
-  vi.resetAllMocks()
+  vi.clearAllMocks()
+  isFeishuClient.mockReturnValue(false)
+  window.localStorage.clear()
   authSession.invalidate()
   getFeishuConfig.mockResolvedValue({ appId: 'app', sdkEnabled: true })
   getLoginSession.mockResolvedValue(null)
   completeBrowserLogin.mockResolvedValue(null)
 })
 
-function render(router = createWorkspaceRouter(createMemoryHistory())) {
+function render(
+  router = createWorkspaceRouter(createMemoryHistory()),
+  stubs = {
+    ApplicantLayout: { template: '<div>申请人工作台<input /></div>' },
+    AdminLayout: { template: '<div>管理员工作台</div>' },
+  },
+) {
   return mount(App, {
-    global: {
-      plugins: [router],
-      stubs: {
-        ApplicantLayout: { template: '<div>申请人工作台<input /></div>' },
-        AdminLayout: { template: '<div>管理员工作台</div>' },
-      },
-    },
+    attachTo: document.body,
+    global: { plugins: [router], stubs },
   })
 }
+
+it.each([
+  ['OPERATIONS', '/apply'],
+  ['ADMIN', '/admin/catalog/center'],
+])('%s 网页授权后从头像下拉菜单退出，返回原地址仍显示登录页', async (role, path) => {
+  const router = createWorkspaceRouter(createMemoryHistory())
+  await router.push(path)
+  completeBrowserLogin.mockResolvedValueOnce({
+    user: { id: '2', name: '李明', ...roleSession(role) },
+  })
+  const wrapper = render(router, {})
+  try {
+    await vi.waitFor(() => expect(wrapper.find('.workspace-topbar').exists()).toBe(true))
+    const topbar = wrapper.get('.workspace-topbar')
+    expect(topbar.text()).not.toContain('退出登录')
+    await topbar.get('button[aria-label="李明的账号菜单"]').trigger('click')
+    const logoutItem = () =>
+      Array.from(document.querySelectorAll('[role="menuitem"]')).find(
+        (item) => item.textContent.trim() === '退出登录',
+      )
+    await vi.waitFor(() => expect(logoutItem()).toBeDefined())
+    logoutItem().click()
+    await vi.waitFor(() => expect(wrapper.text()).toContain('已退出登录'))
+    expect(logout).toHaveBeenCalledOnce()
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/'))
+    await router.push(path)
+    expect(wrapper.find('.workspace-topbar').exists()).toBe(false)
+    expect(wrapper.text()).toContain('飞书网页授权登录')
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it('主动退出后新打开的飞书页面等待手动登录，重新登录后可正常恢复会话', async () => {
+  isFeishuClient.mockReturnValue(true)
+  const applicant = { user: { id: '2', ...roleSession('OPERATIONS') } }
+  loginWithFeishu.mockResolvedValue(applicant)
+  authSession.setLogin(applicant)
+  await authSession.logout()
+
+  const reopened = createAuthSession()
+  await reopened.connect()
+  expect(reopened.user.value).toBeNull()
+  expect(loginWithFeishu).not.toHaveBeenCalled()
+  await reopened.connect(true)
+  expect(reopened.user.value).toEqual(applicant.user)
+  getLoginSession.mockResolvedValue(applicant)
+  const next = createAuthSession()
+  await next.connect()
+  expect(next.user.value).toEqual(applicant.user)
+  expect(loginWithFeishu).toHaveBeenCalledOnce()
+})
+
+it('另一标签页确认退出后，迟到的会话响应不能恢复原账号', async () => {
+  const account = { user: { id: '2', ...roleSession('OPERATIONS') } }
+  authSession.setLogin(account)
+  let finishProbe
+  getLoginSession.mockImplementationOnce(() => new Promise((done) => (finishProbe = done)))
+  const checking = authSession.connect()
+  await flushPromises()
+
+  const otherTab = createAuthSession()
+  otherTab.setLogin(account)
+  await otherTab.logout()
+  finishProbe(account)
+  await checking
+  expect(authSession.user.value).toBeNull()
+  expect(authSession.message.value).toContain('已退出登录')
+})
+
+it('退出期间暂停登录，服务端退出失败后可从登录页重试', async () => {
+  getLoginSession.mockResolvedValueOnce({ user: { id: '2', ...roleSession('OPERATIONS') } })
+  let rejectLogout
+  logout.mockImplementationOnce(() => new Promise((_, reject) => (rejectLogout = reject)))
+  const wrapper = render()
+  try {
+    await vi.waitFor(() => expect(wrapper.text()).toContain('申请人工作台'))
+    const pending = authSession.logout()
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('申请人工作台')
+    expect(wrapper.text()).not.toContain('显示飞书二维码')
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+    document.dispatchEvent(new Event('visibilitychange'))
+    await authSession.logout()
+    await flushPromises()
+    expect(getLoginSession).toHaveBeenCalledTimes(1)
+    expect(logout).toHaveBeenCalledOnce()
+    rejectLogout(new Error('网络连接中断'))
+    await pending
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('已退出登录')
+    const retry = wrapper.get('button')
+    expect(retry.text()).toBe('重试退出')
+    await retry.trigger('click')
+    await vi.waitFor(() => expect(wrapper.text()).toContain('已退出登录'))
+    expect(logout).toHaveBeenCalledTimes(2)
+  } finally {
+    wrapper.unmount()
+  }
+})
 
 it.each(['端内免登', '网页回调'])(
   '%s 后恢复原轮和节点，会话过期后重新按当前账号读取',
@@ -106,7 +219,6 @@ it('creates the QR code on demand, refreshes it on expiry and releases it for we
     authorizationUrl: 'https://accounts.feishu.cn/open-apis/authen/v1/authorize?state=once',
   })
   const wrapper = render()
-  document.body.appendChild(wrapper.element)
   try {
     await flushPromises()
     await wrapper.get('button').trigger('click')

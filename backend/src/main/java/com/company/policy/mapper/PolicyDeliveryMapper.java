@@ -8,18 +8,43 @@ import org.apache.ibatis.annotations.Update;
 
 @Mapper
 public interface PolicyDeliveryMapper {
+    String WITHDRAWAL_CLOSURE =
+            """
+            EXISTS (SELECT 1 FROM policy_review_delivery closed
+              WHERE closed.tenant_key=d.tenant_key AND closed.policy_id=d.policy_id AND closed.version=d.version
+                AND closed.event_key='WITHDRAWN' AND closed.recipient_key=d.recipient_key
+                AND closed.action_type=CASE d.action_type WHEN 'SEND_CARD' THEN 'UPDATE_CARD' ELSE 'CLOSE_TASK' END)
+            """;
     String DUE =
             """
              ((d.delivery_status IN ('PENDING','RETRY') AND (d.next_attempt_at IS NULL OR d.next_attempt_at<=#{now}))
               OR (d.delivery_status='UNKNOWN' AND d.next_attempt_at<=#{now})
-              OR (d.delivery_status='SENDING' AND d.lease_until<=#{now}))
+              OR (d.delivery_status='SENDING' AND d.lease_until<=#{now})
+              OR (d.delivery_status='UNKNOWN' AND d.event_key='SUBMITTED'
+                AND d.action_type IN ('SEND_CARD','CREATE_TASK') AND
+            """
+                    + WITHDRAWAL_CLOSURE
+                    + """
+                AND ((d.next_attempt_at IS NULL AND JSON_EXTRACT(d.payload_json,'$.withdrawalReceiptState') IS NULL)
+                  OR JSON_EXTRACT(d.payload_json,'$.lateReceipt') IS NOT NULL
+                  OR (d.action_type='CREATE_TASK' AND EXISTS (SELECT 1 FROM policy_review_member m
+                    WHERE m.id=d.recipient_key AND m.tenant_key=d.tenant_key AND m.task_guid IS NOT NULL)))))
             """;
 
+    @Select("SELECT " + WITHDRAWAL_CLOSURE + " FROM policy_review_delivery d WHERE d.id=#{id}")
+    boolean hasWithdrawalClosure(long id);
+
+    // 同轮仍在审核时保留已排队的补提提醒，终审提交后才领取，沿用原投递编号。
     // 只锁一条投递登记。结办依赖本人的创建结果，其他成员或群的失败不阻塞它。
     @Select(
             "SELECT d.id FROM policy_review_delivery d WHERE d.tenant_key=#{tenant} AND "
                     + DUE
                     + """
+             AND (d.notice_key IS NULL OR d.notice_key NOT LIKE 'P/%/LATE_SUBMISSION/%' OR NOT EXISTS (
+               SELECT 1 FROM policy_apply p WHERE p.tenant_key=d.tenant_key AND p.is_deleted=0
+                 AND p.id=CAST(JSON_EXTRACT(d.payload_json,'$.policy') AS SIGNED)
+                 AND p.current_version=CAST(JSON_EXTRACT(d.payload_json,'$.version') AS SIGNED)
+                 AND p.status='PENDING'))
              AND (d.notice_key IS NULL OR d.notice_key NOT LIKE 'PL/%' OR NOT EXISTS (
                SELECT 1 FROM policy_review_delivery former WHERE former.tenant_key=d.tenant_key AND former.id<d.id
                  AND former.notice_key LIKE CONCAT(LEFT(d.notice_key,CHAR_LENGTH(d.notice_key)-36),'%')
@@ -133,6 +158,13 @@ public interface PolicyDeliveryMapper {
               lease_owner=NULL, lease_until=NULL, next_attempt_at=NULL WHERE id=#{id}
             """)
     int stopLocked(long id, String status, String reason);
+
+    @Update(
+            """
+            UPDATE policy_review_delivery SET delivery_status='UNKNOWN', lease_owner=NULL, lease_until=NULL,
+              next_attempt_at=#{next}, last_error=#{reason}, payload_json=#{payload} WHERE id=#{id}
+            """)
+    void awaitWithdrawalReceipt(long id, LocalDateTime next, String reason, String payload);
 
     @Update(
             """

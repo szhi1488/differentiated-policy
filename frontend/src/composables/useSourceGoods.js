@@ -11,7 +11,19 @@ import { useLatestQuery } from './useLatestQuery'
 import { useVisibleTaskPolling } from './useVisibleTaskPolling'
 
 const isActive = (job) => ['QUEUED', 'RUNNING', 'PAUSED'].includes(job.status)
-const hasSettled = (job) => ['PAUSED', 'CANCELLED', 'SUCCEEDED'].includes(job.status)
+const startScopeKey = (brandName, mode, date) => JSON.stringify([brandName, mode, date])
+
+export function restartScope(job) {
+  if (job?.status !== 'CANCELLED') {
+    return null
+  }
+  if (job.syncMode === 'FULL') {
+    return { brandName: job.brandName, mode: 'FULL', date: null }
+  }
+  return job.syncMode === 'CREATED' && job.syncDate
+    ? { brandName: job.brandName, mode: 'CREATED', date: job.syncDate }
+    : null
+}
 
 export function useSourceGoods() {
   const brand = ref('all')
@@ -28,6 +40,8 @@ export function useSourceGoods() {
   const configured = ref(false)
   const jobsError = ref('')
   const actionError = ref('')
+  const actionErrorBrand = ref('')
+  const actionErrorJobId = ref('')
   const action = ref('')
   const activeJob = computed(() => jobs.value?.find(isActive))
   const latest = computed(() =>
@@ -126,10 +140,23 @@ export function useSourceGoods() {
         jobs.value !== null &&
         result.jobs.some((job) => {
           const previous = latest.value[job.brandName]
-          return hasSettled(job) && (previous?.id !== job.id || previous?.status !== job.status)
+          return (
+            job.status === 'SUCCEEDED' &&
+            (previous?.id !== job.id || previous?.status !== job.status)
+          )
         })
       configured.value = result.configured
       jobs.value = result.jobs
+      if (
+        actionErrorJobId.value &&
+        result.jobs.some(
+          (job) =>
+            job.id === actionErrorJobId.value && ['CANCELLED', 'SUCCEEDED'].includes(job.status),
+        )
+      ) {
+        actionError.value = ''
+        actionErrorJobId.value = ''
+      }
       jobsError.value = ''
       jobsReady.value = true
       if (refreshTable) {
@@ -143,27 +170,37 @@ export function useSourceGoods() {
     }
   }
 
-  async function mutate(brandName, send) {
+  async function mutate(brandName, send, cancelId) {
     if (disposed || action.value) {
       return
     }
     stopPolling()
     action.value = brandName
     actionError.value = ''
+    actionErrorBrand.value = brandName
+    actionErrorJobId.value = cancelId ?? ''
     jobWrite = new AbortController()
     try {
       const result = await send(jobWrite.signal)
       if (disposed) {
         return
       }
+      if (
+        cancelId &&
+        (result?.id !== cancelId || result.brandName !== brandName || result.status !== 'CANCELLED')
+      ) {
+        throw new Error('取消回执与任务不符')
+      }
       jobs.value = [...jobs.value.filter((job) => job.brandName !== result.brandName), result]
-      if (hasSettled(result)) {
+      if (result.status === 'SUCCEEDED') {
         void loadGoods()
       }
     } catch (error) {
       if (!disposed) {
         actionError.value =
-          error.kind === 'business' ? error.message : '暂无法确认操作结果，请核对任务状态后再试。'
+          error.kind === 'business' && error.status < 500
+            ? error.message
+            : '暂无法确认操作结果，请核对任务状态后再试。'
       }
     } finally {
       if (!disposed) {
@@ -177,14 +214,37 @@ export function useSourceGoods() {
     if (!jobsReady.value || !configured.value || activeJob.value || (mode !== 'FULL' && !date)) {
       return
     }
-    const scopeKey = JSON.stringify([brandName, mode, date])
+    const scopeKey = startScopeKey(brandName, mode, date)
     return mutate(brandName, async (signal) => {
-      const idempotencyKey = requestKeys.get(scopeKey) ?? createRequestId()
-      requestKeys.set(scopeKey, idempotencyKey)
-      const result = await startGoodsJob({ brandName, idempotencyKey, mode, date }, signal)
+      const previous = latest.value[brandName]
+      let pending = requestKeys.get(scopeKey)
+      const cancelled = restartScope(previous)
+      // 重读仍是原任务时重放请求；同范围的新任务已经取消时，允许从主页重新发起。
+      if (
+        !pending ||
+        (cancelled?.mode === mode && cancelled.date === date && previous.id !== pending.previousId)
+      ) {
+        pending = { key: createRequestId(), previousId: previous?.id }
+        requestKeys.set(scopeKey, pending)
+      }
+      const result = await startGoodsJob(
+        { brandName, idempotencyKey: pending.key, mode, date },
+        signal,
+      )
       requestKeys.delete(scopeKey)
       return result
     })
+  }
+
+  function prepareRestart(job) {
+    const previous = latest.value[job.brandName]
+    const scope = restartScope(previous)
+    if (!scope || previous.id !== job.id) {
+      return null
+    }
+    // 用户明确要另建任务，原创建请求即使曾丢失回执也不再重放。
+    requestKeys.delete(startScopeKey(scope.brandName, scope.mode, scope.date))
+    return scope
   }
 
   function resume(job) {
@@ -195,10 +255,22 @@ export function useSourceGoods() {
   }
 
   function cancel(job) {
-    if (!jobsReady.value || job.status !== 'PAUSED') {
+    if (disposed || action.value) {
       return
     }
-    return mutate(job.brandName, (signal) => cancelGoodsJob(job, signal))
+    const current = latest.value[job.brandName]
+    if (
+      !jobsReady.value ||
+      current?.id !== job.id ||
+      current.recordVersion !== job.recordVersion ||
+      !isActive(current)
+    ) {
+      actionErrorBrand.value = job.brandName
+      actionErrorJobId.value = job.id
+      actionError.value = '未提交取消。请核对最新任务状态。'
+      return
+    }
+    return mutate(job.brandName, (signal) => cancelGoodsJob(job, signal), job.id)
   }
 
   void refreshJobs()
@@ -210,6 +282,7 @@ export function useSourceGoods() {
   return {
     brand,
     input,
+    keyword,
     createdDateInput,
     createdDate,
     page,
@@ -222,6 +295,8 @@ export function useSourceGoods() {
     configured,
     jobsError,
     actionError,
+    actionErrorBrand,
+    actionErrorJobId,
     action,
     loadGoods,
     search,
@@ -231,6 +306,7 @@ export function useSourceGoods() {
     resize,
     refreshJobs,
     start,
+    prepareRestart,
     resume,
     cancel,
   }

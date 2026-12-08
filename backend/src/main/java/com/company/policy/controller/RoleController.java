@@ -16,7 +16,9 @@ public class RoleController {
     private final AuthorizationService authorization;
     private final LoginSessionService sessions;
 
-    @io.swagger.v3.oas.annotations.Operation(summary = "读取角色与权限目录")
+    @io.swagger.v3.oas.annotations.Operation(
+            summary = "读取角色与权限目录",
+            description = "角色返回实际权限。目录中 fixed 为 true 的权限由岗位决定，在角色编辑中只读。")
     @GetMapping
     public AuthorizationRoles list(HttpServletRequest request) {
         return authorization.definitions(sessions.requireLogin(request).user());

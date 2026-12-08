@@ -5,9 +5,10 @@ export function subsidyText(plan) {
     return '未找到对应补贴方案'
   }
   if (plan.subsidyMode === 'FIXED') {
-    return `固定补贴 · ${plan.fixedAmount} 元${typeof plan.maxSubsidyAmount === 'string' ? ` · 上限 ${plan.maxSubsidyAmount} 元` : ''}`
+    return `固定补贴 · ${plan.fixedAmount} 元`
   }
-  return `比例补贴 · ${plan.ratio}% · ${PRICE_BASE_LABELS[plan.priceBase] ?? '—'}`
+  const cap = plan.maxSubsidyAmount ? `${plan.maxSubsidyAmount} 元` : '未填写'
+  return `比例补贴 · ${plan.ratio}% · ${PRICE_BASE_LABELS[plan.priceBase] ?? '—'} · 每台补贴上限 ${cap}`
 }
 
 const hundredths = (value) => {
@@ -18,23 +19,19 @@ const hundredths = (value) => {
   return BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'))
 }
 
-/** 比较补贴的业务参数，不受方案 key 或小数尾零影响；空上限与 0 保持不同。 */
+/** 按补贴方式比较业务参数，不受方案 key 或小数尾零影响。 */
 export function subsidySignature(plan) {
   if (!plan) {
     return null
   }
   if (plan.subsidyMode === 'FIXED') {
     const amount = hundredths(plan.fixedAmount)
-    const hasCap = plan.maxSubsidyAmount !== null && plan.maxSubsidyAmount !== undefined
-    const cap = hasCap ? hundredths(plan.maxSubsidyAmount) : null
-    if (amount === null || (hasCap && cap === null)) {
-      return null
-    }
-    return JSON.stringify(['FIXED', amount.toString(), cap?.toString() ?? null])
+    return amount !== null ? JSON.stringify(['FIXED', amount.toString()]) : null
   }
   const ratio = hundredths(plan.ratio)
-  return plan.subsidyMode === 'RATIO' && ratio !== null && plan.priceBase
-    ? JSON.stringify(['RATIO', ratio.toString(), plan.priceBase])
+  const cap = hundredths(plan.maxSubsidyAmount)
+  return plan.subsidyMode === 'RATIO' && ratio !== null && plan.priceBase && cap !== null
+    ? JSON.stringify(['RATIO', ratio.toString(), plan.priceBase, cap.toString()])
     : null
 }
 
@@ -60,19 +57,13 @@ export function subsidyChanges(before, after) {
   if (before.subsidyMode !== after.subsidyMode) {
     return ['补贴方式变更，金额与比例不直接比较']
   }
-  if (after.subsidyMode === 'RATIO') {
-    if (before.priceBase !== after.priceBase) {
-      return ['计算基数变更，比例不直接比较']
-    }
-    return [`补贴比例：${difference(before.ratio, after.ratio, '个百分点')}`]
+  if (after.subsidyMode === 'FIXED') {
+    return [`固定金额：${difference(before.fixedAmount, after.fixedAmount, '元')}`]
   }
-  const changes = [`固定金额：${difference(before.fixedAmount, after.fixedAmount, '元')}`]
-  const oldCap = before.maxSubsidyAmount,
-    newCap = after.maxSubsidyAmount
-  if (typeof oldCap === 'string' && typeof newCap === 'string') {
-    changes.push(`补贴上限：${difference(oldCap, newCap, '元')}`)
-  } else if (typeof oldCap === 'string' || typeof newCap === 'string') {
-    changes.push(`补贴上限：${oldCap ?? '未填写'} → ${newCap ?? '未填写'}`)
-  }
-  return changes
+  return [
+    before.priceBase === after.priceBase
+      ? `补贴比例：${difference(before.ratio, after.ratio, '个百分点')}`
+      : '计算基数变更，比例不直接比较',
+    `每台补贴上限：${difference(before.maxSubsidyAmount, after.maxSubsidyAmount, '元')}`,
+  ]
 }

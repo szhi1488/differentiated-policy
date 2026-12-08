@@ -80,7 +80,8 @@ public final class PolicySnapshotCodec {
                         storeForm(snapshot.form()),
                         map(snapshot.goods(), PolicySnapshotCodec::storeGoods),
                         snapshot.consent(),
-                        snapshot.wholeConfigurationSelection());
+                        snapshot.wholeConfigurationSelection(),
+                        snapshot.lateSubmission());
         try {
             return json.writeValueAsString(stored);
         } catch (JsonProcessingException error) {
@@ -124,7 +125,8 @@ public final class PolicySnapshotCodec {
                     map(stored.goods(), PolicySnapshotCodec::readGoods),
                     stored.consent(),
                     null,
-                    stored.wholeConfigurationSelection());
+                    stored.wholeConfigurationSelection(),
+                    stored.lateSubmission());
         } catch (JsonProcessingException error) {
             throw new IllegalStateException("无法读取政策提交快照。", error);
         }
@@ -141,6 +143,7 @@ public final class PolicySnapshotCodec {
                 value.verifyType(),
                 value.sceneTypes(),
                 value.estimated(),
+                value.contentScene(),
                 value.startTime(),
                 value.endTime(),
                 value.specialRemark(),
@@ -159,6 +162,7 @@ public final class PolicySnapshotCodec {
                 value.verifyType(),
                 value.sceneTypes(),
                 value.estimated(),
+                value.contentScene(),
                 value.startTime(),
                 value.endTime(),
                 value.specialRemark(),
@@ -261,7 +265,6 @@ public final class PolicySnapshotCodec {
                 value.seriesName(),
                 value.spuId(),
                 value.modelName(),
-                value.edition(),
                 value.ram(),
                 value.rom(),
                 value.goodsName(),
@@ -278,7 +281,6 @@ public final class PolicySnapshotCodec {
                 value.seriesName(),
                 value.spuId(),
                 value.modelName(),
-                value.edition(),
                 value.ram(),
                 value.rom(),
                 value.goodsName(),

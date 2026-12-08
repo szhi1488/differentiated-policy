@@ -59,7 +59,11 @@ export const MENU_PERMISSIONS = {
   'catalog-sources': ['catalog.import'],
   'catalog-cleaning': ['catalog.clean'],
   'catalog-center': ['catalog.manage', 'catalog.import'],
-  'admin-policies': ['policy.purchase.decide_assigned', 'policy.read.company_submitted'],
+  'admin-policies': [
+    'policy.purchase.decide_assigned',
+    'policy.read.company_submitted',
+    'policy.execution.manage',
+  ],
   'product-history': ['policy.product.read_own_decisions'],
   'admin-users': ['users.manage'],
   'admin-review-settings': ['review.manage'],

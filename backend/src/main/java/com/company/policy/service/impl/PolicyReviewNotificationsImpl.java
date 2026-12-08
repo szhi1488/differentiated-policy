@@ -91,6 +91,13 @@ class PolicyReviewNotificationsImpl implements PolicyReviewNotifications {
     }
 
     @Override
+    public void withdrawn(String tenant, long id, int version, LocalDateTime at) {
+        workflow.cancelUnsentInvitations(tenant, id, version);
+        workflow.registerWithdrawnClosures(
+                tenant, id, version, encode(Map.of("reason", "申请人已撤回本轮政策")), at);
+    }
+
+    @Override
     public void decided(
             String tenant,
             long id,

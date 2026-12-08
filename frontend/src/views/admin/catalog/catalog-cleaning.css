@@ -31,12 +31,68 @@
   flex-wrap: wrap;
 }
 
+.cleaning-work-card {
+  min-width: 0;
+  padding: 16px 20px;
+  border: 1px solid var(--erp-border);
+  border-radius: var(--erp-panel-radius);
+  background: var(--el-bg-color);
+}
+
+.cleaning-work-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.cleaning-work-card h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.cleaning-work-summary h2 strong {
+  margin-left: 5px;
+  font-size: 24px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cleaning-work-summary small,
+.cleaning-work-summary p,
+.cleaning-empty span {
+  color: var(--el-text-color-secondary);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.cleaning-work-summary p {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.cleaning-work-card .cleaning-job-progress {
+  margin-bottom: 0;
+}
+
+.cleaning-empty {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  padding: 24px 12px;
+  line-height: 1.6;
+}
+
+.cleaning-empty strong {
+  color: var(--el-text-color-primary);
+}
+
 .cleaning-card {
   min-width: 0;
   overflow: hidden;
   padding: 16px 18px 0;
-  border: 1px solid var(--el-border-color-light);
-  border-radius: 12px;
+  border: 1px solid var(--erp-border);
+  border-radius: var(--erp-panel-radius);
   background: var(--el-bg-color);
 }
 
@@ -120,7 +176,7 @@
   overflow: auto;
 }
 
-.cleaning-original .el-descriptions__content {
+.cleaning-detail-dialog .el-descriptions__content {
   overflow-wrap: anywhere;
 }
 

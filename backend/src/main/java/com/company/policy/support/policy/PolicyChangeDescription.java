@@ -21,27 +21,18 @@ public final class PolicyChangeDescription {
     private static final DateTimeFormatter TIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final Map<String, String> PLATFORMS =
-            Map.of(
-                    "JD",
-                    "京东",
-                    "PDD",
-                    "拼多多",
-                    "TAOBAO",
-                    "淘宝",
-                    "KUAISHOU",
-                    "快手",
-                    "DOUYIN",
-                    "抖音",
-                    "TMALL",
-                    "天猫",
-                    "ZHAOSHANG",
-                    "招商",
-                    "DEWU",
-                    "得物",
-                    "UNICOM",
-                    "联通",
-                    "GOV_ENTERPRISE",
-                    "政企");
+            Map.ofEntries(
+                    Map.entry("JD", "京东"),
+                    Map.entry("PDD", "拼多多"),
+                    Map.entry("TAOBAO", "淘宝"),
+                    Map.entry("KUAISHOU", "快手"),
+                    Map.entry("DOUYIN", "抖音"),
+                    Map.entry("TMALL", "天猫"),
+                    Map.entry("ZHAOSHANG", "招行"),
+                    Map.entry("DEWU", "得物"),
+                    Map.entry("UNICOM", "联通"),
+                    Map.entry("YUN_UNICOM", "云联通"),
+                    Map.entry("GOV_ENTERPRISE", "政企"));
     private static final Map<String, String> SCENES =
             Map.of("NATIONAL_SUB", "国补", "LOCAL_SUB", "地补", "SELF_SUB", "自补");
     private static final Map<String, String> BASES =
@@ -67,6 +58,18 @@ public final class PolicyChangeDescription {
 
     public static String sceneLabel(String code) {
         return SCENES.getOrDefault(code, code);
+    }
+
+    public static String sceneLabels(List<String> scenes, String separator) {
+        if (scenes == null) return "未记录";
+        if (scenes.isEmpty()) return "无";
+        return scenes.stream()
+                .map(PolicyChangeDescription::sceneLabel)
+                .collect(Collectors.joining(separator));
+    }
+
+    private static String shortSceneTerms(List<String> scenes) {
+        return scenes.isEmpty() ? "涉及场景：无" : sceneLabels(scenes, "+");
     }
 
     public static String verifyLabel(String code) {
@@ -113,7 +116,7 @@ public final class PolicyChangeDescription {
                 + TIME.format(through);
     }
 
-    /** 百亿按配置作决定，部分申报时在标题列实际申报的颜色，各单另列自身的商品范围。 */
+    /** 整组展示配置，部分采用时标明本段实际采用的颜色或商品编号。 */
     public static String cardScope(
             PolicyExecutionChange change,
             boolean wholeConfiguration,
@@ -196,11 +199,7 @@ public final class PolicyChangeDescription {
         if (rows.isBlank()) rows = "补贴参数未记录";
         if (!retail) return rows;
         var terms = new ArrayList<String>();
-        if (policy.sceneTypes() != null && !policy.sceneTypes().isEmpty())
-            terms.add(
-                    policy.sceneTypes().stream()
-                            .map(PolicyChangeDescription::sceneLabel)
-                            .collect(Collectors.joining("+")));
+        if (policy.sceneTypes() != null) terms.add(shortSceneTerms(policy.sceneTypes()));
         String type = policy.verifyType();
         terms.add("核销类型：" + (type == null || type.isBlank() ? "未记录" : verifyLabel(type)));
         terms.add(rows);
@@ -283,7 +282,6 @@ public final class PolicyChangeDescription {
         if (model == null || model.isBlank()) model = "机型 " + product.spuId();
         return Stream.of(
                         model,
-                        product.edition(),
                         product.ram() + "+" + product.rom(),
                         productRange != null
                                 ? productRange
@@ -304,18 +302,14 @@ public final class PolicyChangeDescription {
                         p -> {
                             var terms = new ArrayList<String>();
                             if ("RETAIL".equals(change.perspective())) {
-                                if (p.sceneTypes() != null && !p.sceneTypes().isEmpty()) {
-                                    terms.add(
-                                            p.sceneTypes().stream()
-                                                    .map(PolicyChangeDescription::sceneLabel)
-                                                    .collect(Collectors.joining("+")));
-                                }
+                                if (p.sceneTypes() != null)
+                                    terms.add(shortSceneTerms(p.sceneTypes()));
                                 if (p.verifyType() != null) terms.add(verifyLabel(p.verifyType()));
                             }
                             for (var selection : p.selections()) {
                                 String allocation = subsidy(selection, false, false);
                                 if ("BILLION".equals(change.perspective())) {
-                                    // 配置审核跨颜色，每条补贴仍要能回到这份原单实际申报的商品。
+                                    // 补贴和商品均来自本轮冻结的申报明细。
                                     String products =
                                             selection.products().stream()
                                                     .map(PolicyChangeDescription::colorOrId)
@@ -345,23 +339,23 @@ public final class PolicyChangeDescription {
             Selection selection, boolean forCard, boolean wholeConfiguration) {
         var plan = selection.subsidy();
         var fields = new ArrayList<String>();
-        if (plan == null) {
-            fields.add("补贴参数缺失");
+        if (plan != null
+                && "RATIO".equals(plan.subsidyMode())
+                && plan.ratio() != null
+                && plan.maxSubsidyAmount() != null) {
+            String base = plan.priceBase() == null ? "基数未填写" : priceBaseLabel(plan.priceBase());
+            String percent = decimal(new BigDecimal(plan.ratio())) + "%";
+            fields.add(forCard ? "比例补贴 " + base + " × " + percent : "按" + base + "的 " + percent);
+            fields.add("每台补贴上限 " + decimal(new BigDecimal(plan.maxSubsidyAmount())) + " 元");
+        } else if (plan != null
+                && "FIXED".equals(plan.subsidyMode())
+                && plan.fixedAmount() != null) {
+            fields.add(
+                    (forCard ? "固定金额 " : "")
+                            + decimal(new BigDecimal(plan.fixedAmount()))
+                            + " 元/台");
         } else {
-            if ("RATIO".equals(plan.subsidyMode()) && plan.ratio() != null) {
-                String base = plan.priceBase() == null ? "基数未填写" : priceBaseLabel(plan.priceBase());
-                String percent = decimal(new BigDecimal(plan.ratio())) + "%";
-                fields.add(
-                        forCard ? "比例补贴 " + base + " × " + percent : "按" + base + "的 " + percent);
-            } else if ("FIXED".equals(plan.subsidyMode()) && plan.fixedAmount() != null) {
-                fields.add(
-                        (forCard ? "固定金额 " : "")
-                                + decimal(new BigDecimal(plan.fixedAmount()))
-                                + " 元/台");
-            }
-            if (plan.maxSubsidyAmount() != null)
-                fields.add("上限 " + decimal(new BigDecimal(plan.maxSubsidyAmount())) + " 元");
-            if (fields.isEmpty()) fields.add("补贴参数缺失");
+            fields.add("补贴参数缺失");
         }
         if ("SPECIFIED".equals(selection.cardType())) {
             String label = wholeConfiguration ? "每件申报数量" : "数量";
@@ -378,12 +372,11 @@ public final class PolicyChangeDescription {
         return amount.stripTrailingZeros().toPlainString();
     }
 
-    /** 各单须为相同商品、核销和数量口径的一份固定额，且上限足以覆盖合计。 */
+    /** 各单须为相同商品、核销和数量口径的一份固定额。 */
     private static BigDecimal fixedTotal(List<Policy> policies) {
         if (policies.size() < 2) return null;
         Selection basis = null;
         BigDecimal sum = BigDecimal.ZERO;
-        BigDecimal lowestCap = null;
         for (var policy : policies) {
             if (policy.selections().size() != 1
                     || !Objects.equals(policy.verifyType(), policies.get(0).verifyType())
@@ -399,11 +392,7 @@ public final class PolicyChangeDescription {
             if (plan == null || !"FIXED".equals(plan.subsidyMode()) || plan.fixedAmount() == null)
                 return null;
             sum = sum.add(new BigDecimal(plan.fixedAmount()));
-            if (plan.maxSubsidyAmount() != null) {
-                var cap = new BigDecimal(plan.maxSubsidyAmount());
-                lowestCap = lowestCap == null ? cap : lowestCap.min(cap);
-            }
         }
-        return lowestCap == null || lowestCap.compareTo(sum) >= 0 ? sum : null;
+        return sum;
     }
 }

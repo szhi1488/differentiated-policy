@@ -2,7 +2,7 @@
 import { computed, onScopeDispose, reactive, ref, watch } from 'vue'
 import { deleteAttachment } from '../../../api/attachments'
 import AppIcon from '../../../components/AppIcon.vue'
-import { PLATFORM_LABELS } from '../../../constants/policy'
+import { CHANNEL_LABELS, PLATFORM_LABELS } from '../../../constants/policy'
 import {
   groupSubmissionScopes,
   retainSubmissionChoices,
@@ -17,15 +17,30 @@ const props = defineProps({
   choosingAdjustmentScope: Boolean,
 })
 const emit = defineEmits(['confirm', 'edit'])
+const lateReason = defineModel('lateReason', { type: String, default: '' })
 const recalculated = ref(null)
 const current = computed(() => recalculated.value ?? props.preview)
-const changes = ref(props.preview.previousAdjustments ?? [])
+const late = computed(
+  () => !props.choosingAdjustmentScope && current.value.lateSubmission?.required,
+)
+const reasonLength = computed(() => Array.from(lateReason.value.trim()).length)
+const lateIncomplete = computed(
+  () =>
+    late.value &&
+    (!current.value.lateSubmission.recipientConfigured ||
+      !reasonLength.value ||
+      reasonLength.value > 512),
+)
+const changes = ref([])
 let submittedFiles = false
 function discardRemovedFiles(previous, next) {
   const fileIds = (items) =>
     new Set(items.flatMap((item) => (item.attachmentInfo ?? []).map((file) => file.id)))
   const keep = fileIds(next)
-  // 预览尚未绑定文件。已被草稿或历史轮次引用的文件由服务端保留。
+  // 上轮正式提交的证明仍供审核历史下载，只清理本次编辑新传后又移除的文件。
+  for (const id of props.preview.savedAdjustmentFileIds ?? []) {
+    keep.add(id)
+  }
   return Promise.allSettled(
     [...fileIds(previous)].filter((id) => !keep.has(id)).map((id) => deleteAttachment(id)),
   )
@@ -35,8 +50,8 @@ onScopeDispose(() => {
     void discardRemovedFiles(changes.value, [])
   }
 })
-const needsAdjustmentReview = ref(Boolean(changes.value.length))
-const editingAdjustments = ref(needsAdjustmentReview.value)
+const needsAdjustmentReview = ref(false)
+const editingAdjustments = ref(false)
 const refreshedOptions = ref(null)
 const options = computed(
   () => refreshedOptions.value ?? current.value.options ?? props.preview.options ?? [],
@@ -48,7 +63,8 @@ const staleChanges = computed(() =>
         (option) =>
           option.target.policyId === target.policyId &&
           option.target.auditLogId === target.auditLogId &&
-          option.target.previousEnd === target.previousEnd,
+          option.target.previousEnd === target.previousEnd &&
+          option.target.recordVersion === target.recordVersion,
       ),
   ),
 )
@@ -64,9 +80,12 @@ async function recalculate(rows) {
     }
     throw error
   }
-  const kept = retainSubmissionChoices(current.value, next, choices, changes.value, rows)
-  choices.clear()
-  kept.forEach((value, key) => choices.set(key, value))
+  const previousChoices = new Map(choices)
+  for (const key of cleared) {
+    previousChoices.set(key, null)
+  }
+  const kept = retainSubmissionChoices(current.value, next, previousChoices, changes.value, rows)
+  loadChoices(next, kept)
   recalculated.value = next
   refreshedOptions.value = next.options ?? refreshedOptions.value
   void discardRemovedFiles(changes.value, rows)
@@ -75,10 +94,33 @@ async function recalculate(rows) {
   page.value = Math.max(1, Math.min(page.value, Math.ceil(cards.value.length / pageSize)))
 }
 const choices = reactive(new Map())
+const cleared = new Set()
+const groupingChoices = ref(new Map())
+function setChoice(key, value) {
+  if (value) {
+    choices.set(key, value)
+    cleared.delete(key)
+  } else {
+    choices.delete(key)
+    cleared.add(key)
+  }
+}
+function loadChoices(preview, kept = new Map()) {
+  choices.clear()
+  cleared.clear()
+  for (const range of preview.ranges) {
+    if (range.initialChoice) {
+      choices.set(range.key, range.initialChoice)
+    }
+  }
+  // 重新试算仍适用时，保留本次手动修改，也保留主动取消的最后一个勾选。
+  kept.forEach((value, key) => setChoice(key, value))
+  groupingChoices.value = new Map(choices)
+}
 const showSubmitConfirmation = ref(false)
 const page = ref(1)
 const pageSize = 10
-const cards = computed(() => groupSubmissionScopes(current.value.scopes))
+const cards = computed(() => groupSubmissionScopes(current.value.scopes, groupingChoices.value))
 const decisionGroups = computed(() => cards.value.flatMap((card) => card.ranges))
 const confirmedCount = computed(
   () =>
@@ -87,14 +129,21 @@ const confirmedCount = computed(
 )
 const visiblePlatforms = computed(() => {
   const grouped = new Map()
-  for (const scope of cards.value.slice((page.value - 1) * pageSize, page.value * pageSize)) {
-    const code = scope.scope.platformCode
-    if (!grouped.has(code)) {
-      grouped.set(code, [])
+  const multipleChannels = new Set(cards.value.map((card) => card.scope.perspective)).size > 1
+  for (const card of cards.value.slice((page.value - 1) * pageSize, page.value * pageSize)) {
+    const { perspective, platformCode } = card.scope
+    const key = JSON.stringify([perspective, platformCode])
+    if (!grouped.has(key)) {
+      const platform = PLATFORM_LABELS[platformCode] ?? platformCode
+      grouped.set(key, {
+        key,
+        title: multipleChannels ? CHANNEL_LABELS[perspective] + ' · ' + platform : platform,
+        scopes: [],
+      })
     }
-    grouped.get(code).push(scope)
+    grouped.get(key).scopes.push(card)
   }
-  return grouped
+  return [...grouped.values()]
 })
 watch(
   () => props.preview,
@@ -103,39 +152,28 @@ watch(
     recalculated.value = null
     submittedFiles = false
     changes.value = props.preview.previousAdjustments ?? []
-    needsAdjustmentReview.value = Boolean(changes.value.length)
+    needsAdjustmentReview.value =
+      props.preview.adjustmentsNeedReview ?? Boolean(changes.value.length)
     editingAdjustments.value = needsAdjustmentReview.value
     refreshedOptions.value = null
-    choices.clear()
+    loadChoices(props.preview)
     page.value = 1
   },
+  { immediate: true },
 )
-function choose(members, value) {
-  for (const { key } of members) {
-    if (value) {
-      choices.set(key, value)
-    } else {
-      choices.delete(key)
-    }
-  }
-}
 function groupChoice(members) {
   const first = choices.get(members[0].key)
   return members.every(({ key }) => JSON.stringify(choices.get(key)) === JSON.stringify(first))
     ? first
-    : ''
+    : undefined
 }
-function selectRetail(members, groupIds, id, checked) {
+function selectPolicy(members, replacedIds, id, checked) {
   for (const member of members) {
     const previous = choices.get(member.key) || []
     const selected = checked
-      ? [...previous.filter((value) => !groupIds.includes(value)), id].sort()
+      ? [...previous.filter((value) => value !== id && !replacedIds.includes(value)), id].sort()
       : previous.filter((value) => value !== id)
-    if (selected.length) {
-      choices.set(member.key, selected)
-    } else {
-      choices.delete(member.key)
-    }
+    setChoice(member.key, selected.length ? selected : null)
   }
 }
 function confirm() {
@@ -143,6 +181,7 @@ function confirm() {
     editingAdjustments.value ||
     needsAdjustmentReview.value ||
     staleChanges.value ||
+    lateIncomplete.value ||
     (!props.choosingAdjustmentScope && !direct.value && !showSubmitConfirmation.value) ||
     choices.size !== current.value.ranges.length
   ) {
@@ -153,7 +192,7 @@ function confirm() {
   submittedFiles = true
   emit(
     'confirm',
-    recalculated.value
+    recalculated.value || changes.value.length
       ? {
           decisions,
           confirmationToken: current.value.confirmationToken,
@@ -167,7 +206,7 @@ function confirm() {
 <template>
   <el-dialog
     :model-value="true"
-    title="确认政策适用范围"
+    :title="late && !current.ranges.length && !changes.length ? '填写补提原因' : '确认政策适用范围'"
     class="submission-coverage-dialog"
     :width="
       current.ranges.length ? 'min(1000px, calc(100% - 20px))' : 'min(600px, calc(100% - 24px))'
@@ -188,6 +227,13 @@ function confirm() {
       :closable="false"
       show-icon
     />
+    <p v-if="late">
+      {{
+        current.lateSubmission.periodEnded
+          ? '这张政策已结束。采购终审通过后，系统按原起止时间和本轮选择更新历史补贴及财经明细。'
+          : '采购终审通过后，从申报开始时间起按本轮确认的适用范围执行。'
+      }}
+    </p>
     <div v-if="options.length || changes.length" class="scope-adjustment-action">
       <div>
         <strong>其他政策</strong>
@@ -204,8 +250,8 @@ function confirm() {
         {{ changes.length ? '修改时间调整' : '调整政策时间' }}
       </el-button>
     </div>
-    <section v-for="[code, scopes] in visiblePlatforms" :key="code" class="scope-platform">
-      <h3>{{ PLATFORM_LABELS[code] || code }}</h3>
+    <section v-for="{ key, title, scopes } in visiblePlatforms" :key="key" class="scope-platform">
+      <h3>{{ title }}</h3>
       <div v-for="scope in scopes" :key="scope.key" class="scope-card">
         <header class="scope-heading">
           <strong>{{ scope.title }}</strong>
@@ -221,18 +267,39 @@ function confirm() {
             Boolean(scope.commonConfiguration) && range.members.length < scope.products.length
           "
           :choice="groupChoice(range.members)"
-          :retail-selections="range.members.map((member) => choices.get(member.key) || [])"
+          :member-selections="range.members.map((member) => choices.get(member.key) || [])"
           :partly-confirmed="
             range.members.some((member) => choices.has(member.key)) && !groupChoice(range.members)
           "
-          @choose="choose(range.members, $event)"
-          @select-retail="
-            (groupIds, id, checked) => selectRetail(range.members, groupIds, id, checked)
+          @select-policy="
+            (replacedIds, id, checked) => selectPolicy(range.members, replacedIds, id, checked)
           "
         />
       </div>
     </section>
-    <p v-if="!current.ranges.length" class="scope-direct">
+    <el-form v-if="late" label-position="top">
+      <el-form-item
+        label="补提原因"
+        required
+        :error="reasonLength > 512 ? '补提原因最多填写 512 字' : ''"
+      >
+        <el-input
+          v-model="lateReason"
+          type="textarea"
+          aria-label="补提原因"
+          :rows="3"
+          placeholder="请说明迟于政策开始时间提交的原因，最多 512 字"
+        />
+      </el-form-item>
+      <el-alert
+        v-if="!current.lateSubmission.recipientConfigured"
+        title="运营统筹人尚未配置或已失效，请联系管理员在政策审核设置中指定后再提交。"
+        type="warning"
+        :closable="false"
+        show-icon
+      />
+    </el-form>
+    <p v-if="!current.ranges.length && !late" class="scope-direct">
       <AppIcon name="check" :size="18" />
       {{
         changes.length ? '调整后没有交叉时段，可确认提交。' : '本次政策没有交叉时段，可直接提交。'
@@ -259,7 +326,10 @@ function confirm() {
           <el-button
             type="primary"
             :disabled="
-              needsAdjustmentReview || staleChanges || choices.size !== current.ranges.length
+              lateIncomplete ||
+              needsAdjustmentReview ||
+              staleChanges ||
+              choices.size !== current.ranges.length
             "
             @click="choosingAdjustmentScope || direct ? confirm() : (showSubmitConfirmation = true)"
           >

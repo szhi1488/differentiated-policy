@@ -6,6 +6,24 @@ import { createWorkspaceRouter } from '../../src/router/index'
 import { createAuthSession } from '../../src/composables/useAuthSession'
 import { visibleGroups } from '../../src/constants/navigation'
 
+it('只获执行管理权限的采购可从菜单或直达链接查看差异化政策和相应轮次', async () => {
+  const session = createAuthSession()
+  const user = { roleCodes: ['PURCHASE'], permissions: ['policy.execution.manage'] }
+  session.setLogin({ user })
+  const router = createWorkspaceRouter(createMemoryHistory(), session)
+  for (const path of [
+    '/admin/policies',
+    '/admin/policies?policyId=5&round=2',
+    '/reviews/5?round=2',
+  ]) {
+    await router.push(path)
+    expect(router.currentRoute.value.fullPath).toBe(path)
+  }
+  expect(visibleGroups(user).flatMap((group) => group.links.map((link) => link.name))).toEqual([
+    'admin-policies',
+  ])
+})
+
 it.each([
   ['OPERATIONS', '/apply'],
   ['ADMIN', '/admin/catalog/center'],
